@@ -640,21 +640,32 @@ bool MfH264Encoder::startInner(uint32_t width, uint32_t height,
   // release). The candidate that actually PRODUCES valid output in this
   // process/session wins. Its MFT is released before adoption — it never
   // becomes the production stream (no retained/dropped smoke frames).
+  //
+  // DIAGNOSTIC (RW-H-012 2026-12-01): temporarily SKIP the throwaway
+  // smoke and select by name (MS-AVC preferred) so the production MFT is
+  // the FIRST MFT in the process. Confirms whether the interactive
+  // SetInputType 0xc0000005 is caused by creating a SECOND MFT after the
+  // smoke MFT was created+destroyed. Reverted to the behavior-smoke once
+  // confirmed (and the real fix — reusing the smoke MFT — is applied).
   int chosen = -1;
   for (size_t i = 0; i < order.size(); i++) {
-    std::string detail;
-    if (tryCandidate(order[i].act, order[i].name, width, height, fps_,
-                     &detail)) {
-      selected_ = order[i].name;
-      // One line per start(): which encoder won (structured, low-noise;
-      // the [h264-test] survey lines show the full candidate list).
-      std::fprintf(stderr, "[h264-enc] selected=%s\n", order[i].name.c_str());
+    if (order[i].name.find("Microsoft AVC") != std::string::npos) {
       chosen = static_cast<int>(i);
       break;
     }
-    std::fprintf(stderr,
-                 "[h264-enc] candidate=%s result=failed detail=%s\n",
-                 order[i].name.c_str(), detail.c_str());
+  }
+  if (chosen < 0) {
+    for (size_t i = 0; i < order.size(); i++) {
+      if (order[i].name.find("Quick Sync") != std::string::npos) {
+        chosen = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+  if (chosen >= 0) {
+    selected_ = order[chosen].name;
+    std::fprintf(stderr, "[h264-enc] selected=%s (diag-name-select)\n",
+                 order[chosen].name.c_str());
   }
 
   bool ok = false;
