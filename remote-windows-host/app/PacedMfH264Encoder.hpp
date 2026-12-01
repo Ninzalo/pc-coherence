@@ -110,6 +110,7 @@ class PacedMfH264Encoder final : public core::IVideoEncoder {
   // wrapper knows when the current batch is fully delivered. Sink
   // calls arrive on the worker thread (the only pump thread).
   struct InnerSink final : public core::IEncodedFrameConsumer {
+    explicit InnerSink(PacedMfH264Encoder& o) : owner(o) {}
     PacedMfH264Encoder& owner;
     void onEncodedFrame(const core::EncodedFrame& frame) override {
       owner.delivered_this_session_++;
@@ -317,4 +318,5 @@ void PacedMfH264Encoder::stop() {
 
 }  // namespace remotewindows::app
 
+#endif  // _WIN32
 #endif  // RWH_APP_PACED_H264_ENCODER_HPP
