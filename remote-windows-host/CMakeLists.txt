@@ -41,8 +41,9 @@ add_library(rwh_network STATIC
   network/tcp_socket.cpp
   network/framing.cpp
   network/signaling_server.cpp
-  network/signaling_client.cpp)
-target_link_libraries(rwh_network PUBLIC rwh_core)
+  network/signaling_client.cpp
+  network/media_server.cpp)
+target_link_libraries(rwh_network PUBLIC rwh_core rwh_media)
 
 # --- portable media core (RW-H-007, PROTOCOL §9) --------------------------
 # Binary framing, per-window stream keys (§9.3), stream registry (§9.5),
@@ -128,9 +129,16 @@ if(WIN32)
     app/SessionAuth.cpp
     app/TrayController.cpp
     app/Logger.cpp
+    app/PairedKeyStore.cpp
+    app/LatestFrameStore.cpp
     app/resources/en-US.rc)
+  # RW-H-014: production media pipeline — the real MF H.264 backend
+  # (rwh_win32_video), WGC capture (rwh_win32_capture), window
+  # discovery (rwh_win32_windows), and the PROTOCOL §9 media channel
+  # (rwh_media: framing/keys/registry/AeadCng).
   target_link_libraries(rwh-host PRIVATE
-    rwh_network rwh_win32_catalog shell32 user32)
+    rwh_network rwh_media rwh_win32_catalog rwh_win32_capture
+    rwh_win32_video rwh_win32_windows bcrypt shell32 user32)
 endif()
 
 enable_testing()

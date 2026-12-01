@@ -1,0 +1,320 @@
+#ifndef RWH_APP_PACED_H264_ENCODER_HPP
+#define RWH_APP_PACED_H264_ENCODER_HPP
+
+// RW-H-014 (H-FOUND): app-layer frame pacing/backpressure for the
+// in-box Media Foundation H.264 encoder, implementing the MEASURED
+// MFT batch envelope (RW-H-012, 2026-11-28 / 2026-12-01, dev PC,
+// "Microsoft AVC DX12 Encoder") on top of the portable
+// core::IVideoEncoder seam:
+//
+//   MEASURED ENVELOPE: the one reliably healthy mode is an 8-frame
+//   burst -> 8 outputs -> END_OF_STREAM -> release. Pulling output #1
+//   early, a mid-stream COMMAND_FLUSH, a mid-lifetime EOS+SOS
+//   restart, or sustained input interleaved with pulling past ~24
+//   outputs all wedge the encoder (silent) or hard-kill the host.
+//
+// This wrapper therefore runs each MFT instance for EXACTLY ONE batch
+// (kBatchEnvelope = 8 source frames, the MFT's measured accept
+// limit): feed the batch, pump the outputs to the sink (the backend
+// owns no thread — caller-driven pumping is the only delivery path),
+// then RE-ESTABLISH: fully drain the batch, END_OF_STREAM + release
+// (the measured probe7e clean-release state), create a FRESH MFT
+// instance, whose first output is a new stream-start IDR with fresh
+// in-band SPS/PPS. The fresh MFT is the §9.5 resync point for the
+// media channel: after every batch boundary (and after every size
+// change / encoder error / minimize-resume) the client receives an
+// IDR it can resynchronize on.
+//
+// LEAK MODEL (bounded, H-MEDIA-owned, inherited): stop() of a
+// caller-driven MFT leaks its owned COM set — releasing a used MFT
+// after EOS+drain faults the host (measured 2026-12-01 on this
+// runner, SEH 0xc0000005 in mft_->Release(); the leak is the only
+// teardown that does not kill the process). The leak is bounded to
+// ONE MFT COM set per encoder session; in this wrapper one session =
+// one 8-frame batch, so the rate is one COM set per batch (recorded
+// in docs/STATUS.md). Leaked (never-released) MFT instances are also
+// why a NEW instance never faults in SetInputType: the measured
+// second-instance fault requires a previously RELEASED MFT instance
+// in the process (the throwaway-smoke sequence), which this design
+// never produces (see ReconfigureSizeMidStream: leaked predecessor +
+// fresh instance is green).
+//
+// requestKeyframe() without an in-flight stream is a no-op (a fresh
+// stream's first output is an IDR anyway — a post-START_OF_STREAM
+// empty COMMAND_FLUSH is measured to leave the encoder producing no
+// output); with data in flight it RE-ESTABLISHES (drain + EOS + fresh
+// MFT -> IDR) instead of the measured-wedge mid-stream flush.
+//
+// WIN32 ONLY (includes the Win32 MF backend); NOT RUN on macOS by
+// design (AGENTS.md). Follows the repo convention for Win32-only
+// headers (guarded by `#ifdef _WIN32`).
+
+#ifdef _WIN32
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "core/capture_encoder.hpp"
+#include "win32/video/h264_encoder_mf.hpp"
+
+namespace remotewindows::app {
+
+class PacedMfH264Encoder final : public core::IVideoEncoder {
+ public:
+  // The measured MFT batch envelope (RW-H-012): <=8 frames per MFT
+  // session.
+  static constexpr uint32_t kBatchEnvelope = 8;
+
+  // `sink` must outlive the encoder (seam contract).
+  PacedMfH264Encoder(std::string window_id,
+                     core::IEncodedFrameConsumer& sink);
+  ~PacedMfH264Encoder() override;
+
+  PacedMfH264Encoder(const PacedMfH264Encoder&) = delete;
+  PacedMfH264Encoder& operator=(const PacedMfH264Encoder&) = delete;
+
+  // Create + start the inner MFT session at the surface geometry.
+  // Called by the capture manager at session start; a second call on
+  // a live wrapper re-establishes the stream at the (possibly new)
+  // geometry (the manager itself recreates the wrapper on size
+  // change — this path is the defensive one).
+  bool start(uint32_t width, uint32_t height, uint32_t fps_hint) override;
+  // Encode one source frame (runs on the per-session capture worker
+  // thread — the only MFT caller). Enforces the batch envelope:
+  // after kBatchEnvelope inputs the current MFT is re-established
+  // (drain + EOS + fresh MFT) BEFORE the new input is fed. Bounded;
+  // returns false only when no working encoder can be (re)created.
+  bool encodeFrame(const core::CapturedFrame& frame) override;
+  // Force an IDR in the next encoded output. No-op on a fresh stream
+  // (its first output is an IDR anyway); with data in flight it
+  // re-establishes the stream (fresh MFT -> IDR) instead of the
+  // measured-wedge mid-stream COMMAND_FLUSH.
+  void requestKeyframe() override;
+  // Best-effort full drain (bounded), then EOS + release. Idempotent.
+  void stop() override;
+
+  // Diagnostics (structured values only — never payload content).
+  // Number of MFT instances created by this wrapper (= the bounded
+  // wedge-leak count for this capture session).
+  size_t encoderSessions() const { return sessions_; }
+  // Friendly name of the most recent inner MFT ("" if none started).
+  std::string selectedEncoder() const { return selected_; }
+  bool innerDead() const { return inner_ && inner_->dead(); }
+
+ private:
+  // Forwards every encoded frame to the real sink (the manager's
+  // counting sink) AND counts per-MFT-session deliveries, so the
+  // wrapper knows when the current batch is fully delivered. Sink
+  // calls arrive on the worker thread (the only pump thread).
+  struct InnerSink final : public core::IEncodedFrameConsumer {
+    PacedMfH264Encoder& owner;
+    void onEncodedFrame(const core::EncodedFrame& frame) override {
+      owner.delivered_this_session_++;
+      owner.real_sink_.onEncodedFrame(frame);
+    }
+    void onEncoderError(const std::string& window_id,
+                        const std::string& reason) override {
+      owner.real_sink_.onEncoderError(window_id, reason);
+    }
+  };
+
+  // Create + start a fresh inner MFT at the current geometry. The
+  // fresh MFT's first output is the new stream-start IDR.
+  bool ensureInner();
+  // Pump the current inner until this session's batch is fully
+  // delivered (or the MFT dies / the bound elapses). Caller-driven
+  // (worker thread only); pure pump-without-feed is the
+  // measured-safe pattern.
+  void drainLocked(uint32_t timeout_ms);
+  // Re-establish: fully drain the current session, EOS + release it
+  // (the bounded wedge-leak), create + start a fresh MFT (fresh
+  // IDR on its first output). Bounded; on failure `inner_` is null.
+  void recycle(uint32_t drain_timeout_ms);
+
+  // Bounded drain before the EOS teardown (measured: the first frame
+  // of a fresh stream takes several seconds; a full batch at the
+  // measured 1-2 fps takes well under this).
+  static constexpr uint32_t kRecycleDrainMs = 30000;
+  // Teardown drain (stop()): best-effort — the session ends anyway.
+  static constexpr uint32_t kStopDrainMs = 10000;
+
+  std::string window_id_;
+  core::IEncodedFrameConsumer& real_sink_;
+  InnerSink inner_sink_;
+  std::unique_ptr<win32::MfH264Encoder> inner_;
+  uint32_t width_ = 0;
+  uint32_t height_ = 0;
+  uint32_t fps_ = 0;
+  uint32_t batch_count_ = 0;  // inputs fed to the current inner (worker
+                              // thread only)
+  std::atomic<uint32_t> delivered_this_session_{0};
+  size_t sessions_ = 0;
+  std::string selected_;
+  bool started_ = false;
+};
+
+// core::IVideoEncoderFactory over PacedMfH264Encoder — the PRODUCTION
+// factory the app layer (H-FOUND) plugs into the capture pipeline in
+// place of any null/mock encoder.
+class PacedMfH264EncoderFactory final : public core::IVideoEncoderFactory {
+ public:
+  std::unique_ptr<core::IVideoEncoder> create(
+      const std::string& window_id,
+      core::IEncodedFrameConsumer& sink) override {
+    return std::make_unique<PacedMfH264Encoder>(window_id, sink);
+  }
+};
+
+// ------------------------------------------------------------- definition
+
+PacedMfH264Encoder::PacedMfH264Encoder(std::string window_id,
+                                       core::IEncodedFrameConsumer& sink)
+    : window_id_(std::move(window_id)), real_sink_(sink), inner_sink_(*this) {}
+
+PacedMfH264Encoder::~PacedMfH264Encoder() { stop(); }
+
+bool PacedMfH264Encoder::ensureInner() {
+  auto enc = std::make_unique<win32::MfH264Encoder>(window_id_, inner_sink_);
+  if (!enc->start(width_, height_, fps_)) return false;
+  selected_ = enc->selectedEncoder();
+  inner_ = std::move(enc);
+  ++sessions_;
+  return true;
+}
+
+void PacedMfH264Encoder::drainLocked(uint32_t timeout_ms) {
+  if (!inner_) return;
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(
+                            static_cast<int64_t>(timeout_ms));
+  for (;;) {
+    const uint64_t pending =
+        static_cast<uint64_t>(batch_count_) -
+        static_cast<uint64_t>(delivered_this_session_.load());
+    if (pending == 0) break;
+    if (inner_->dead()) break;  // MEError: nothing more will be delivered
+    if (std::chrono::steady_clock::now() >= deadline) break;
+    inner_->pumpUntil(100);
+  }
+}
+
+void PacedMfH264Encoder::recycle(uint32_t drain_timeout_ms) {
+  if (inner_) {
+    // Measured probe7e clean-release sequence: all outputs consumed,
+    // END_OF_STREAM, release. The release is the bounded wedge-leak
+    // (one MFT COM set per session — see the file header).
+    drainLocked(drain_timeout_ms);
+    inner_->stop();  // idempotent; safe on a dead MFT
+    inner_.reset();
+  }
+  batch_count_ = 0;
+  delivered_this_session_ = 0;
+  if (width_ != 0 && height_ != 0) ensureInner();  // fresh MFT -> fresh IDR
+}
+
+bool PacedMfH264Encoder::start(uint32_t width, uint32_t height,
+                               uint32_t fps_hint) {
+  if (width == 0 || height == 0) return false;
+  if (inner_) {
+    // Defensive re-start (the manager normally hands a fresh wrapper
+    // instance after a size change): re-establish at the new geometry.
+    inner_->stop();
+    inner_.reset();
+  }
+  width_ = width;
+  height_ = height;
+  fps_ = fps_hint;
+  batch_count_ = 0;
+  delivered_this_session_ = 0;
+  const bool ok = ensureInner();
+  started_ = ok;
+  if (ok) {
+    // Fresh stream: the first output is an IDR with in-band SPS/PPS
+    // anyway. The request is a no-op inside the backend (an empty
+    // post-START_OF_STREAM COMMAND_FLUSH is measured to leave the
+    // encoder producing no output) — call it for seam-contract
+    // parity.
+    inner_->requestKeyframe();
+  }
+  return ok;
+}
+
+bool PacedMfH264Encoder::encodeFrame(const core::CapturedFrame& frame) {
+  if (!started_ || width_ == 0 || height_ == 0) return false;
+  try {
+    if (!inner_) {
+      if (!ensureInner()) return false;
+    } else if (inner_->dead()) {
+      // MEError: the instance is unusable; re-establish (fresh MFT ->
+      // fresh IDR) before the next input.
+      recycle(kRecycleDrainMs);
+      if (!inner_) return false;
+    }
+    if (batch_count_ >= kBatchEnvelope) {
+      // The measured <=8-frame batch envelope: this MFT session is
+      // spent. Re-establish BEFORE feeding the next input (EOS ->
+      // fresh MFT -> IDR; the in-box MFT wedges on sustained
+      // interleaved input past the envelope).
+      recycle(kRecycleDrainMs);
+      if (!inner_) return false;
+    } else if (batch_count_ > delivered_this_session_.load()) {
+      // In-flight outputs: keep the pipeline drained between feeds.
+      // A pump with no concurrent ProcessInput (pure pump, as in the
+      // RW-H-012 test waits) is the measured-safe pattern; the
+      // per-instance output count stays <= the batch envelope, far
+      // below the measured ~24-output sustained-interleave wedge line.
+      inner_->pumpUntil(50);
+    }
+    const bool ok = inner_ && inner_->encodeFrame(frame);
+    if (ok) ++batch_count_;
+    return ok;
+  } catch (...) {
+    // An MFT C++ exception unwinding across the COM boundary must
+    // never take the host process down (measured 2026-11-28): contain
+    // it, report the failure (the pipeline counts it and keeps the
+    // session alive), and drop the dead instance.
+    if (inner_) {
+      inner_->stop();
+      inner_.reset();
+    }
+    real_sink_.onEncoderError(window_id_, "encode_exception");
+    batch_count_ = 0;
+    delivered_this_session_ = 0;
+    return false;
+  }
+}
+
+void PacedMfH264Encoder::requestKeyframe() {
+  if (!started_ || !inner_) return;
+  if (batch_count_ == 0) return;  // fresh stream: next output is an IDR
+  // Data in flight: re-establish instead of the measured-wedge
+  // mid-stream COMMAND_FLUSH (drain + EOS + fresh MFT -> the next
+  // output is a fresh stream-start IDR with in-band SPS/PPS).
+  try {
+    recycle(kRecycleDrainMs);
+  } catch (...) {
+    if (inner_) {
+      inner_->stop();
+      inner_.reset();
+    }
+    batch_count_ = 0;
+    delivered_this_session_ = 0;
+  }
+}
+
+void PacedMfH264Encoder::stop() {
+  if (inner_) {
+    drainLocked(kStopDrainMs);  // best-effort full drain on teardown
+    inner_->stop();  // EOS + bounded drain + (measured) wedge-leak
+    inner_.reset();
+  }
+  batch_count_ = 0;
+  started_ = false;
+}
+
+}  // namespace remotewindows::app
+
+#endif  // RWH_APP_PACED_H264_ENCODER_HPP

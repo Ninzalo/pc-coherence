@@ -1,30 +1,45 @@
 
 #include "app/AppController.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
 #include <optional>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "app/Logger.hpp"
+#include "app/LatestFrameStore.hpp"
+#include "app/PairedKeyStore.hpp"
 #include "app/SessionAuth.hpp"
 #include "app/TrayController.hpp"
 #include "core/catalog.hpp"
 #include "core/catalog_service.hpp"
+#include "core/capture_encoder.hpp"
 #include "core/pairing.hpp"
 #include "core/protocol_types.hpp"
+#include "media/hmac_sha256.hpp"
+#include "media/media_framing.hpp"
+#include "media/stream_registry.hpp"
+#include "network/media_server.hpp"
 #include "network/signaling_client.hpp"
 #include "network/signaling_server.hpp"
 
 #ifdef _WIN32
+#include "app/PacedMfH264Encoder.hpp"
 #include "app/Win32Env.hpp"
+#include "core/capture_session_manager.hpp"
+#include "core/window_registry.hpp"
+#include "media/aead_cng.hpp"
 #include "win32/catalog/StartMenuSource.hpp"
 #include "win32/catalog/Win32Launcher.hpp"
 #include "win32/catalog/Win32ProcessProbe.hpp"
+#include "win32/capture/WgcCaptureSource.hpp"
+#include "win32/windows/Win32WindowSource.hpp"
 #endif
 
 using namespace remotewindows;
@@ -54,12 +69,17 @@ void printSelftest(const remotewindows::app::SelftestResult& res) {
               "\"pairing\":\"%s\",\"reply_kinds\":\"%s\","
               "\"error\":\"%s\","
               "\"catalog_entries\":%zu,\"launch\":\"%s\","
-              "\"launch_unknown\":\"%s\"}\n",
+              "\"launch_unknown\":\"%s\","
+              "\"media_handshake\":\"%s\","
+              "\"media_handshake_reject\":\"%s\","
+              "\"media_keyframe\":\"%s\",\"media_packets\":%zu}\n",
               res.passed ? "true" : "false", res.stage.c_str(),
               (unsigned)res.port, res.reply_kind.c_str(), res.envelopes,
               res.pairing.c_str(), res.reply_kinds.c_str(),
               res.error.c_str(), res.catalog_entries, res.launch.c_str(),
-              res.launch_unknown.c_str());
+              res.launch_unknown.c_str(), res.media_handshake.c_str(),
+              res.media_handshake_reject.c_str(), res.media_keyframe.c_str(),
+              res.media_packets);
 }
 
 // SignalingServer::Handler is stateless with respect to connections
@@ -114,7 +134,241 @@ class SelftestProbe : public core::ProcessProbe {
   bool isAlive(uint32_t) override { return true; }  // always alive
 };
 
+// ---------------------------------------------------------------------------
+// RW-H-014 media-channel fakes + adapters (selftest + production wiring).
+// Deterministic, in-process, side-effect-free: the selftest NEVER touches
+// WGC capture or the MFT encoder (those are the consent-gated,
+// Windows-runner integration test's domain).
+
+// Deterministic fake AEAD for the channel-logic selftest: "seal" appends
+// a 16-byte tag of 0xA5; "open" verifies + strips it. The real AES-256-
+// GCM backend (media::AeadCng, WIN32) is verified by the RW-H-007 test
+// vectors + the win32_media_e2e_test integration test.
+class SelftestAead : public media::IAead {
+ public:
+  bool seal(const uint8_t*, const uint8_t*, const uint8_t* in, size_t in_len,
+            uint8_t* out, size_t& out_len) const override {
+    std::memcpy(out, in, in_len);
+    for (size_t i = 0; i < media::kMediaGcmTagBytes; i++)
+      out[in_len + i] = 0xA5;
+    out_len = in_len + media::kMediaGcmTagBytes;
+    return true;
+  }
+  bool open(const uint8_t*, const uint8_t*, const uint8_t* in, size_t in_len,
+            uint8_t* out, size_t& out_len) const override {
+    if (in_len < media::kMediaGcmTagBytes) return false;
+    for (size_t i = 0; i < media::kMediaGcmTagBytes; i++)
+      if (in[in_len - media::kMediaGcmTagBytes + i] != 0xA5) return false;
+    std::memcpy(out, in, in_len - media::kMediaGcmTagBytes);
+    out_len = in_len - media::kMediaGcmTagBytes;
+    return true;
+  }
+};
+
+// Fake encoded-frame source: one window ("selftest-win"), frame 0 is a
+// keyframe (§9.5), later frames advance frame_seq one per poll (a fresh
+// frame per tick — loopback clients always keep up).
+class SelftestMediaFrames : public net::IMediaFrameProvider {
+ public:
+  static constexpr const char* kWindow = "selftest-win";
+  std::optional<core::EncodedFrame> latest(
+      const std::string& window_id) const override {
+    if (window_id != kWindow) return std::nullopt;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (next_ == 0) {
+      core::EncodedFrame f;
+      f.window_id = kWindow;
+      f.frame_seq = 0;
+      f.keyframe = true;
+      // Fake annex-B access unit (SPS NAL prefix) — never real pixels.
+      f.payload = {0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1e};
+      next_ = 1;
+      return f;
+    }
+    core::EncodedFrame f;
+    f.window_id = kWindow;
+    f.frame_seq = next_++;
+    f.keyframe = false;
+    f.payload = {'m', 'e', 'd', 'i'};
+    return f;
+  }
+  std::vector<std::string> knownWindowIds() const override {
+    return {kWindow};
+  }
+
+ private:
+  mutable std::mutex mu_;
+  mutable uint32_t next_ = 0;
+};
+
+class SelftestMediaShared : public net::IMediaSharedProvider {
+ public:
+  std::vector<std::string> sharedWindowIds() const override {
+    return {SelftestMediaFrames::kWindow};
+  }
+};
+
+// Adapts the app-layer paired-key store to the media server's key view
+// (PROTOCOL §9.2 handshake verification + §9.3 stream-key derivation).
+class KeyStoreKeyProvider : public net::IMediaKeyProvider {
+ public:
+  explicit KeyStoreKeyProvider(const app::PairedKeyStore* store)
+      : store_(store) {}
+  std::string latestKey() const override {
+    return store_ ? store_->latestKey() : std::string();
+  }
+  std::vector<std::string> activeKeys() const override {
+    return store_ ? store_->activeKeys() : std::vector<std::string>{};
+  }
+
+ private:
+  const app::PairedKeyStore* store_;
+};
+
+// 16 random bytes per §9.2 host nonce (CSPRNG in production and
+// selftest; never logged).
+net::MediaServer::NonceSource mediaNonceSource() {
+  return []() -> std::array<uint8_t, 16> {
+    std::array<uint8_t, 16> n{};
+    std::random_device rd;
+    for (auto& b : n) b = static_cast<uint8_t>(rd());
+    return n;
+  };
+}
+
+// 64-char lowercase hex -> 32 raw bytes; false on any malformed input.
+bool hexTo32(const std::string& hex, std::array<uint8_t, 32>& out) {
+  if (hex.size() != 64) return false;
+  auto val = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+  };
+  for (size_t i = 0; i < 32; i++) {
+    const int hi = val(hex[2 * i]);
+    const int lo = val(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0) return false;
+    out[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+// Reads exactly `n` bytes (bounded deadline; false on timeout/close).
+bool readExact(net::TcpSocket& s, uint8_t* buf, size_t n,
+               std::chrono::milliseconds timeout, std::string& err) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  size_t got = 0;
+  while (got < n) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      err = "timeout";
+      return false;
+    }
+    std::int64_t rc = s.recvSome(buf + got, n - got, err);
+    if (rc <= 0) return false;
+    got += static_cast<size_t>(rc);
+  }
+  return true;
+}
+
 #ifdef _WIN32
+// RW-H-014 (H-FOUND): the production window-discovery sink. Forwards
+// every live top-level observation into the portable WindowRegistry
+// (FR-03: event-driven where possible + reconciliation scans) and
+// drives the capture pipeline off the resulting notifications:
+//
+//  * launch sessions are re-registered on every notification pass
+//    (LaunchService keeps the session table; the registry correlates
+//    windows to sessions — ADR-0006);
+//  * when a live launch session disappears, the windows that belonged
+//    to it are unshared (FR-04: release only that source's resources);
+//  * every announced/re-announced session-associated
+//    IndependentTopLevel window is explicitly shared (the manager's
+//    auto-share policy additionally covers session-correlated
+//    auxiliary windows — FR-03: dialogs appear without manual
+//    selection; FR-04: the parent stream stays alive).
+//
+// Callbacks arrive on the Win32WindowSource hook thread; all sinks
+// target thread-safe objects (registry, manager, launch service).
+// Stable structured token for the typed capture error (the app layer
+// logs the token only — never OS error text).
+const char* captureErrorToken(core::CaptureError e) {
+  switch (e) {
+    case core::CaptureError::None: return "none";
+    case core::CaptureError::ConsentRequired: return "consent_required";
+    case core::CaptureError::SourceClosed: return "source_closed";
+    case core::CaptureError::SourceUnavailable: return "source_unavailable";
+    case core::CaptureError::InternalError: return "internal_error";
+  }
+  return "unknown";
+}
+
+class ProductionWindowSink : public win32::WindowSourceSink {
+ public:
+  core::WindowRegistry* registry;
+  core::CaptureSessionManager* capture_mgr;
+  core::LaunchService* launch;
+  Logger* log;
+  std::set<std::string> live_sessions;  // last observed launch sessions
+
+  void onWindowEvent(const core::WindowEvent& event) override {
+    handleNotifications(registry->applyEvent(event));
+  }
+  void onScanStarted() override { scan_seq_ = registry->eventSequence(); }
+  void onScan(const std::vector<core::NativeWindowInfo>& scan) override {
+    handleNotifications(registry->reconcile(scan, scan_seq_));
+  }
+
+ private:
+  uint64_t scan_seq_ = 0;
+
+  void handleNotifications(const std::vector<core::RegistryNotification>& ns) {
+    syncLaunchSessions();
+    for (const core::RegistryNotification& n : ns) {
+      capture_mgr->onRegistryNotification(n);
+      if ((n.kind == core::RegistryNotificationKind::Announce ||
+           n.kind == core::RegistryNotificationKind::Reannounce) &&
+          !n.record.app_session_id.empty() && n.record.visible &&
+          !n.record.minimized &&
+          core::requiresOwnCaptureSurface(n.record)) {
+        // Explicit share of the anchor (and any session-associated
+        // independent top-level). Idempotent: re-asserts the session.
+        const core::CaptureError ce = capture_mgr->shareWindow(n.record);
+        if (log && ce != core::CaptureError::None) {
+          // Structured, secret-free: the typed error token only
+          // (ConsentRequired = the user must grant screen-capture
+          // access once — a USER ACTION, never logged with detail).
+          log->write(LogLevel::Info, "capture.share_failed",
+                     {{"reason", captureErrorToken(ce)}});
+        }
+      }
+    }
+  }
+
+  void syncLaunchSessions() {
+    if (!launch) return;
+    std::set<std::string> now;
+    for (const auto& [app_id, ls] : launch->sessions()) {
+      if (ls.state == protocol::LaunchState::STARTED &&
+          ls.application_session_id.empty() == false && ls.pid != 0) {
+        registry->registerSession(ls.application_session_id, ls.pid);
+        now.insert(ls.application_session_id);
+      }
+    }
+    // Sessions that disappeared (process exited): unshare their
+    // windows so their capture/encoder/transport resources release
+    // (FR-04: only those — other streams keep running).
+    for (const std::string& gone : live_sessions) {
+      if (now.count(gone) == 0) {
+        for (const core::WindowRecord& rec : registry->all()) {
+          if (rec.app_session_id == gone)
+            capture_mgr->unshareWindow(rec.window_id);
+        }
+      }
+    }
+    live_sessions = std::move(now);
+  }
+};
+
 // One-shot window-creation probe for the runProbeTray bisect: register
 // a fresh class (DefWindowProc), create a message-only window, report
 // "ok" or "null:<lasterror>", destroy the window.
@@ -261,7 +515,43 @@ int AppController::runGui(const Options& opts) {
               std::to_string(std::chrono::duration_cast<
                                  std::chrono::milliseconds>(t1 - t0)
                                  .count())}});
-  SignalingSessionHandler handler(hostName(), &log, &services);
+
+  // ---- RW-H-014: PRODUCTION capture -> encode -> media channel ----------
+  // Real seams only (no null/mock encoder on the production path):
+  //   Win32WindowSource -> WindowRegistry        (FR-03 discovery)
+  //   -> ProductionWindowSink auto-share         (FR-03/FR-04 policy)
+  //   -> CaptureSessionManager                   (per-window sessions;
+  //      RW-H-011) over the WgcCaptureSource (RW-H-011 Stage 2)
+  //   -> PacedMfH264Encoder (in-box MF H.264, RW-H-012 backend,
+  //      <=8-frame batch envelope, re-establish on change — RW-H-014)
+  //   -> LatestFrameStore (FR-06 drop-obsolete sink)
+  //   -> MediaServer over TCP 47988 (PROTOCOL §9, ADR-0008).
+  // Construction order = dependency order; destruction (reverse) keeps
+  // every provider alive while the consumers that reference it stop.
+  app::PairedKeyStore key_store;  // the handler acquires/release keys here
+  media::StreamRegistry stream_registry;
+  app::LatestFrameStore frame_store;
+  win32::WgcCaptureSource capture_source;
+  app::PacedMfH264EncoderFactory encoder_factory;
+  core::CaptureSessionManager capture_mgr(capture_source, encoder_factory,
+                                          frame_store);
+  core::WindowRegistry window_registry;
+  net::AeadCng media_aead;
+  win32::Win32WindowSource window_source;
+  ProductionWindowSink window_sink;
+  window_sink.registry = &window_registry;
+  window_sink.capture_mgr = &capture_mgr;
+  window_sink.launch = &launch;
+  window_sink.log = &log;
+  KeyStoreKeyProvider media_keys(&key_store);
+  struct SharedWindowsProvider : net::IMediaSharedProvider {
+    core::CaptureSessionManager* mgr;
+    std::vector<std::string> sharedWindowIds() const override {
+      return mgr ? mgr->sharedWindowIds() : std::vector<std::string>{};
+    }
+  } shared_windows{&capture_mgr};
+
+  SignalingSessionHandler handler(hostName(), &log, &services, &key_store);
 #else
   SignalingSessionHandler handler(hostName(), &log);
 #endif
@@ -276,6 +566,32 @@ int AppController::runGui(const Options& opts) {
   uint16_t actual = server.port(err);
   log.write(LogLevel::Info, "host.start",
             {{"addr", addr}, {"port", std::to_string(actual)}});
+
+#ifdef _WIN32
+  // Window discovery (FR-03) + the dedicated media channel (PROTOCOL §9,
+  // ADR-0008: TCP 47988). Both degrade gracefully: a media bind failure
+  // does not stop the signaling host (FR-10), and a window-hook failure
+  // is logged (the catalog/launch path keeps serving).
+  if (!window_source.start(window_sink))
+    log.write(LogLevel::Error, "host.window_source_failed", {});
+  net::MediaServer media_server(
+      media_aead, stream_registry, frame_store, media_keys, shared_windows,
+      mediaNonceSource(),
+      [&log](const std::string& event, const std::string& detail) {
+        // Structured, secret-free event tokens (never keys/nonces/bytes).
+        std::vector<std::pair<std::string, std::string>> fields;
+        if (!detail.empty()) fields.emplace_back("detail", detail);
+        log.write(LogLevel::Info, "media." + event, fields);
+      });
+  static constexpr uint16_t kMediaPort = 47988;  // ADR-0008 / PROTOCOL §9
+  if (!media_server.start(addr, kMediaPort, err)) {
+    log.write(LogLevel::Error, "host.media_start_failed",
+              {{"port", std::to_string(kMediaPort)}, {"error", err}});
+  } else {
+    log.write(LogLevel::Info, "host.media_start",
+              {{"port", std::to_string(media_server.port(err))}});
+  }
+#endif
 
   TrayController tray(
       [&server, &handler]() -> TrayStatus {
@@ -323,6 +639,15 @@ int AppController::runGui(const Options& opts) {
               {{"window", tray.windowKind()}});
   }
 
+#ifdef _WIN32
+  // Teardown order: media push workers first (they read frame_store /
+  // capture_mgr / key_store — all still alive), then the window hook
+  // (it drives capture_mgr via notifications), then the signaling
+  // server; the capture manager + source tear down last via scope
+  // destruction (reverse construction order).
+  media_server.stop();
+  window_source.stop();
+#endif
   server.stop();
   drainConnectionWorkers();
   log.write(LogLevel::Info, "host.stop",
@@ -471,6 +796,10 @@ int AppController::runSelftest(const Options& opts) {
   // RW-H-009 report defaults: the launch exchange was not reached.
   res.launch = "none";
   res.launch_unknown = "missed";
+  // RW-H-014 report defaults: the media exchange was not reached.
+  res.media_handshake = "none";
+  res.media_handshake_reject = "none";
+  res.media_keyframe = "none";
 
   // RW-H-009: fake-backed catalog + launch services. Deterministic and
   // side-effect-free: the selftest NEVER launches a real process (it must
@@ -482,7 +811,12 @@ int AppController::runSelftest(const Options& opts) {
   core::LaunchService launch(catalog, &fake_launcher, &fake_probe);
   ControlServices services{&catalog, &launch};
 
-  SignalingSessionHandler handler(hostName(), &log, &services);
+  // RW-H-014: the paired-session-key store the media channel (step 10)
+  // verifies §9.2 handshakes against; the handler acquires the derived
+  // session key here on pairing (PROTOCOL §9.7: no pairing, no key, no
+  // media).
+  app::PairedKeyStore key_store;
+  SignalingSessionHandler handler(hostName(), &log, &services, &key_store);
   net::SignalingServer server(&handler);
   if (!server.start("127.0.0.1", opts.port, err)) {
     res.stage = "start";
@@ -500,6 +834,9 @@ int AppController::runSelftest(const Options& opts) {
   // accept/worker threads itself):
   //   HELLO -> HELLO -> PAIRING_CHALLENGE -> PAIRING_RESULT(accepted)
   //          -> APP_CATALOG_REQUEST -> APP_CATALOG(empty)
+  // The pairing code + host name are captured for the §9 media key
+  // derivation in step 10 (the same derivation the handler performs).
+  std::string pairing_code, media_host;
   {
     net::SignalingClient client;
     if (client.connectTo("127.0.0.1", res.port, err)) {
@@ -553,6 +890,7 @@ int AppController::runSelftest(const Options& opts) {
             nonce = pc->challenge_nonce.value_or("");
             echoed_host = pc->host_name.value_or("");
           }
+          media_host = echoed_host;
           if (nonce.empty()) {
             res.stage = "exchange";
             res.error = "challenge without nonce";
@@ -566,7 +904,8 @@ int AppController::runSelftest(const Options& opts) {
           protocol::Envelope attempt;
           attempt.kind = "pairing_challenge";
           protocol::PairingChallenge pc;
-          pc.one_time_code = handler.currentPairingCode();
+          pairing_code = handler.currentPairingCode();
+          pc.one_time_code = pairing_code;
           pc.challenge_nonce = nonce;
           pc.host_name = echoed_host;
           attempt.payload = pc;
@@ -706,11 +1045,131 @@ int AppController::runSelftest(const Options& opts) {
     }
   }
 
+  // 10. RW-H-014: media channel exchange (PROTOCOL §9.2/§9.4/§9.5) —
+  //     fake-backed + deterministic (no capture, no MFT: those are the
+  //     consent-gated Windows integration test's domain). The paired
+  //     session key was acquired into key_store in step 4; the media
+  //     server must (a) reject a handshake proof under a wrong key
+  //     (the §9.2 gate — no paired key match, no media) and (b)
+  //     accept the proof under the real session key, then push
+  //     keyframe-first §9.4-framed packets.
+  if (res.passed && !pairing_code.empty() && !media_host.empty()) {
+    const std::string session_key =
+        core::PairingManager::deriveSessionKey(pairing_code, media_host);
+    media::StreamRegistry media_streams;
+    SelftestAead media_aead;
+    SelftestMediaFrames media_frames;
+    SelftestMediaShared media_shared;
+    KeyStoreKeyProvider media_keys(&key_store);
+    net::MediaServer media_server(media_aead, media_streams, media_frames,
+                                  media_keys, media_shared,
+                                  mediaNonceSource(), nullptr);
+    if (media_server.start("127.0.0.1", 0, err)) {
+      const uint16_t mport = media_server.port(err);
+
+      // 10a. Wrong key -> 0x00 reject (§9.2).
+      {
+        net::TcpSocket s;
+        uint8_t result_byte = 0;
+        if (s.connectTo("127.0.0.1", mport, err)) {
+          uint8_t nonce16[16] = {0};
+          if (readExact(s, nonce16, 16, std::chrono::milliseconds(3000),
+                        err)) {
+            uint8_t msg[29];
+            std::memcpy(msg, "rwh-media-v1|", 13);
+            std::memcpy(msg + 13, nonce16, 16);
+            const std::array<uint8_t, 32> zero_key{};
+            const auto mac = media::hmacSha256(zero_key.data(), 32, msg, 29);
+            if (s.sendAll(mac.data(), mac.size(), err))
+              if (readExact(s, &result_byte, 1,
+                            std::chrono::milliseconds(3000), err))
+                res.media_handshake_reject =
+                    (result_byte == 0x00) ? "rejected" : "unexpected";
+          }
+        }
+        s.close();
+      }
+
+      // 10b. Paired key -> 0x01 accept + keyframe-first packets (§9.5).
+      {
+        net::TcpSocket sock;
+        uint8_t result_byte = 0;
+        bool hs_ok = false;
+        if (sock.connectTo("127.0.0.1", mport, err)) {
+          uint8_t nonce16[16] = {0};
+          if (readExact(sock, nonce16, 16,
+                        std::chrono::milliseconds(3000), err)) {
+            uint8_t msg[29];
+            std::memcpy(msg, "rwh-media-v1|", 13);
+            std::memcpy(msg + 13, nonce16, 16);
+            std::array<uint8_t, 32> key_bytes{};
+            if (hexTo32(session_key, key_bytes)) {
+              const auto mac =
+                  media::hmacSha256(key_bytes.data(), 32, msg, 29);
+              if (sock.sendAll(mac.data(), mac.size(), err))
+                hs_ok = readExact(sock, &result_byte, 1,
+                                  std::chrono::milliseconds(3000), err);
+            }
+          }
+        }
+        if (hs_ok && result_byte == 0x01) {
+          res.media_handshake = "accepted";
+          const uint8_t dummy[32] = {0};
+          uint16_t want_id = 0;
+          media::streamIdFor(SelftestMediaFrames::kWindow, want_id);
+          for (int i = 0; i < 3; i++) {
+            uint8_t hbuf[media::kMediaHeaderBytes];
+            if (!readExact(sock, hbuf, sizeof(hbuf),
+                           std::chrono::milliseconds(2000), err))
+              break;
+            media::MediaHeader h;
+            if (!media::parseHeader(hbuf, sizeof(hbuf), h) ||
+                h.stream_id != want_id)
+              break;
+            if (h.payload_len < media::kMediaGcmTagBytes) break;
+            std::vector<uint8_t> ct(h.payload_len);
+            if (!readExact(sock, ct.data(), ct.size(),
+                           std::chrono::milliseconds(2000), err))
+              break;
+            std::vector<uint8_t> pt(h.payload_len -
+                                    media::kMediaGcmTagBytes);
+            size_t pt_len = pt.size();
+            if (!media_aead.open(dummy, dummy, ct.data(), ct.size(),
+                                 pt.data(), pt_len) ||
+                pt_len == 0)
+              break;
+            res.media_packets++;
+            if (i == 0)
+              res.media_keyframe = (h.flags & media::kFlagKeyframe)
+                                       ? "received"
+                                       : "missing";
+          }
+        }
+        sock.close();
+      }
+      media_server.stop();
+    }
+  }
+
   res.envelopes = server.envelopesReceived();
   // RW-H-009: pass requires the pre-existing conditions AND the
-  // fake-backed catalog + launch exchange.
+  // fake-backed catalog + launch exchange. RW-H-014 adds the media
+  // channel exchange (handshake gate + keyframe-first push).
   res.passed = res.passed && res.catalog_entries == 3 &&
-               res.launch == "started" && res.launch_unknown == "rejected";
+               res.launch == "started" && res.launch_unknown == "rejected" &&
+               res.media_handshake == "accepted" &&
+               res.media_handshake_reject == "rejected" &&
+               res.media_keyframe == "received" && res.media_packets >= 1;
+  if (!res.passed && res.stage != "start" && res.stage != "exchange" &&
+      (res.media_handshake != "accepted" ||
+       res.media_handshake_reject != "rejected" ||
+       res.media_keyframe != "received")) {
+    res.stage = "media";
+    res.error = "media channel exchange: handshake=" + res.media_handshake +
+                " reject=" + res.media_handshake_reject +
+                " keyframe=" + res.media_keyframe + " packets=" +
+                std::to_string(res.media_packets);
+  }
   server.stop();
   drainConnectionWorkers();
   if (res.passed) {

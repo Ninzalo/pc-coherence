@@ -19,12 +19,18 @@ set(RWH_TESTS
   authorization_test
   framing_test
   signaling_e2e_test
-  session_auth_test)
+  session_auth_test
+  media_server_test)
 
 # session_auth_test additionally compiles the portable app-layer session
 # state machine + logger (RW-H-004) so the full handler is testable on
-# any host. Other tests leave ${<t>_sources} empty.
-set(session_auth_test_sources ../app/SessionAuth.cpp ../app/Logger.cpp)
+# any host. media_server_test compiles the portable app-layer media
+# stores (RW-H-014: PairedKeyStore + LatestFrameStore). Other tests
+# leave ${<t>_sources} empty.
+set(session_auth_test_sources
+    ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp)
+set(media_server_test_sources
+    ../app/PairedKeyStore.cpp ../app/LatestFrameStore.cpp)
 
 foreach(t ${RWH_TESTS})
   add_executable(${t} ${t}.cpp ${${t}_sources})
@@ -136,4 +142,34 @@ if(WIN32)
     GTest::gtest_main
     Threads::Threads)
   gtest_discover_tests(win32_h264_encoder_test DISCOVERY_TIMEOUT 30)
+endif()
+
+# Win32 production-path media integration test (RW-H-014, H-FOUND).
+# Created ONLY on Windows: win32/capture + win32/video + the Win32 MFT
+# wrapper (and this test) must NOT compile on macOS. Hermetic +
+# consent-gated + session-context aware: the process creates its OWN
+# top-level window and drives the REAL production pipeline (WGC
+# capture -> paced in-box MF H.264 -> PROTOCOL §9 media channel with
+# real CNG AES-256-GCM); if consent is not granted (a USER ACTION,
+# B4) or WGC delivers no frames in this session context (headless
+# session 0), the live assertions GTEST_SKIP with the measured reason.
+# All waits are bounded (the test can never hang on UI or the MFT).
+if(WIN32)
+  add_executable(win32_media_e2e_test
+    win32_media_e2e_test.cpp
+    ../app/PairedKeyStore.cpp
+    ../app/LatestFrameStore.cpp)
+  target_link_libraries(win32_media_e2e_test PRIVATE
+    rwh_network
+    rwh_media
+    rwh_win32_capture
+    rwh_win32_video
+    rwh_win32_windows
+    bcrypt
+    GTest::gtest
+    GTest::gtest_main
+    Threads::Threads
+    gdi32
+    user32)
+  gtest_discover_tests(win32_media_e2e_test DISCOVERY_TIMEOUT 60)
 endif()

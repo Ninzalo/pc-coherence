@@ -373,8 +373,10 @@ std::vector<protocol::Envelope> SessionAuth::handle(
 
 SignalingSessionHandler::SignalingSessionHandler(std::string host_name,
                                                  Logger* log,
-                                                 ControlServices* services)
-    : host_name_(std::move(host_name)), log_(log), services_(services) {
+                                                 ControlServices* services,
+                                                 PairedKeyStore* keys)
+    : host_name_(std::move(host_name)), log_(log), services_(services),
+      keys_(keys) {
   pairing_.beginEpoch(nowMs());
   if (log_)
     log_->write(LogLevel::Info, "host.pairing_epoch",
@@ -409,6 +411,22 @@ bool SignalingSessionHandler::onEnvelope(net::Connection& c,
                                          const protocol::Envelope& e) {
   auto session = sessionFor(&c);
   std::vector<protocol::Envelope> replies = session->handle(e);
+
+  // RW-H-014: hand the paired session key to the media channel
+  // (PROTOCOL §9.2/§9.3) — refcounted per connection: acquire when
+  // this connection reaches Paired, and re-acquire (releasing the old
+  // key first) if a later re-pairing derives a new key. The key itself
+  // is never logged; only the state transition is observed.
+  if (keys_ && session->state() == SessionState::Paired) {
+    const std::string key = session->sessionKey();
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = paired_keys_.find(&c);
+    if (it == paired_keys_.end() || it->second != key) {
+      if (it != paired_keys_.end()) keys_->release(it->second);
+      keys_->acquire(key);
+      paired_keys_[&c] = key;
+    }
+  }
 
   if (log_) {
     // Structured, secret-free audit log: peer, kind, state, and stable
@@ -480,6 +498,13 @@ void SignalingSessionHandler::onDisconnection(net::Connection& c) {
     if (it != sessions_.end()) {
       session = it->second;
       sessions_.erase(it);
+      if (keys_) {
+        auto kit = paired_keys_.find(&c);
+        if (kit != paired_keys_.end()) {
+          keys_->release(kit->second);
+          paired_keys_.erase(kit);
+        }
+      }
     }
   }
   if (log_ && session)

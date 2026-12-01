@@ -22,6 +22,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "app/PairedKeyStore.hpp"
 #include "core/pairing.hpp"
 #include "core/protocol_types.hpp"
 #include "network/signaling_server.hpp"
@@ -129,7 +130,7 @@ class SessionAuth {
   std::vector<protocol::Envelope> handle(const protocol::Envelope& in);
 
  private:
-  uint64_t nowMs() const;
+ uint64_t nowMs() const;
   protocol::Envelope helloReply() const;
   protocol::Envelope challengeReply() const;
   protocol::Envelope pairingReply(bool accepted, const std::string& error_code,
@@ -151,8 +152,16 @@ class SessionAuth {
 // tests) and only receives structured, secret-free fields.
 class SignalingSessionHandler : public net::SignalingServer::Handler {
  public:
+  // `keys` (RW-H-014, optional): the host-side store of currently-
+  // paired session keys. On a session's transition to Paired its
+  // derived session key is acquired there (refcounted per connection);
+  // on disconnection (or re-pairing) it is released. The media channel
+  // (PROTOCOL §9.2/§9.3) verifies handshakes against the store and
+  // derives per-window stream keys from it. nullptr = legacy
+  // behavior (no media key sharing).
   explicit SignalingSessionHandler(std::string host_name, Logger* log = nullptr,
-                                   ControlServices* services = nullptr);
+                                   ControlServices* services = nullptr,
+                                   PairedKeyStore* keys = nullptr);
 
   bool onEnvelope(net::Connection& c,
                   const protocol::Envelope& e) override;
@@ -178,9 +187,13 @@ class SignalingSessionHandler : public net::SignalingServer::Handler {
   std::string host_name_;
   Logger* log_;
   ControlServices* services_;  // RW-H-008; passed to every SessionAuth
+  PairedKeyStore* keys_;       // RW-H-014; nullptr = no media key sharing
   mutable std::mutex mu_;
   std::unordered_map<const net::Connection*, std::shared_ptr<SessionAuth>>
       sessions_;
+  // RW-H-014: derived session key (hex) currently held in the paired
+  // key store for each connection (released on disconnect/re-pair).
+  std::unordered_map<const net::Connection*, std::string> paired_keys_;
   static uint64_t nowMs();
 };
 

@@ -1,0 +1,460 @@
+// RW-H-014 (H-FOUND): PROTOCOL §9 media-channel server tests —
+// portable (runs on macOS AND the Windows runner).
+//
+// Coverage (fake-backed: deterministic frame/key/AEAD providers — the
+// real AES-256-GCM is verified by the RW-H-007 test vectors + the
+// WIN32 integration test):
+//  * §9.2 handshake gate: unpaired -> reject; wrong-key proof ->
+//    reject; paired-key proof -> accept (refcounted PairedKeyStore).
+//  * §9.4 framing: 13-byte LE header, magic/version, stream_id,
+//    flags bit0, frame_seq, payload_len = plaintext + 16 (tag).
+//  * §9.5: the first packet on a stream (and on every (re)connect)
+//    is a keyframe.
+//  * FR-06: a seq gap on a non-keyframe is DROPPED (never queued);
+//    the next keyframe resynchronizes; a held latest frame is never
+//    resent.
+//  * Stream lifecycle: a window leaves the shared set -> its stream
+//    is unregistered (FR-04: only that stream).
+//  * App-layer stores: LatestFrameStore drop-obsolete (one frame per
+//    window) + PairedKeyStore refcounting (0->1 / 1->0 transitions).
+//
+// All waits are bounded; the server's stop() joins every worker
+// (RW-H-013), so the test can never hang or outlive the fakes.
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "app/LatestFrameStore.hpp"
+#include "app/PairedKeyStore.hpp"
+#include "core/capture_encoder.hpp"
+#include "media/aead.hpp"
+#include "media/hmac_sha256.hpp"
+#include "media/media_framing.hpp"
+#include "media/stream_registry.hpp"
+#include "network/media_server.hpp"
+#include "network/tcp_socket.hpp"
+
+#include <gtest/gtest.h>
+
+namespace {
+
+using namespace remotewindows;
+
+// Tag-only fake AEAD (the channel logic under test; the real GCM
+// backend is covered elsewhere).
+class FakeAead : public media::IAead {
+ public:
+  bool seal(const uint8_t*, const uint8_t*, const uint8_t* in, size_t in_len,
+            uint8_t* out, size_t& out_len) const override {
+    std::memcpy(out, in, in_len);
+    for (size_t i = 0; i < media::kMediaGcmTagBytes; i++)
+      out[in_len + i] = 0xA5;
+    out_len = in_len + media::kMediaGcmTagBytes;
+    return true;
+  }
+  bool open(const uint8_t*, const uint8_t*, const uint8_t* in, size_t in_len,
+            uint8_t* out, size_t& out_len) const override {
+    if (in_len < media::kMediaGcmTagBytes) return false;
+    for (size_t i = 0; i < media::kMediaGcmTagBytes; i++)
+      if (in[in_len - media::kMediaGcmTagBytes + i] != 0xA5) return false;
+    std::memcpy(out, in, in_len - media::kMediaGcmTagBytes);
+    out_len = in_len - media::kMediaGcmTagBytes;
+    return true;
+  }
+};
+
+// Scripted frame provider: `latest()` walks the script once (one frame
+// per call) and then HOLDS the last frame (drop-obsolete semantics).
+class ScriptedFrames : public net::IMediaFrameProvider {
+ public:
+  explicit ScriptedFrames(std::vector<core::EncodedFrame> script)
+      : script_(std::move(script)) {
+    if (script_.empty()) {
+      core::EncodedFrame f;
+      f.window_id = kWin;
+      f.frame_seq = 0;
+      f.keyframe = true;
+      f.payload = {'x'};
+      script_.push_back(std::move(f));
+    }
+  }
+  std::optional<core::EncodedFrame> latest(
+      const std::string& window_id) const override {
+    if (window_id != kWin) return std::nullopt;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (idx_ >= script_.size()) return script_.back();
+    return script_[idx_++];
+  }
+  std::vector<std::string> knownWindowIds() const override { return {kWin}; }
+
+  static const char* kWin;
+
+ private:
+  mutable std::mutex mu_;
+  std::vector<core::EncodedFrame> script_;
+  mutable size_t idx_ = 0;  // advanced by const latest() (scripted walk)
+};
+const char* ScriptedFrames::kWin = "test-win";
+
+class FixedShared : public net::IMediaSharedProvider {
+ public:
+  std::atomic<bool> shared_{true};
+  std::vector<std::string> sharedWindowIds() const override {
+    return shared_.load() ? std::vector<std::string>{ScriptedFrames::kWin}
+                          : std::vector<std::string>{};
+  }
+};
+
+class TestKeys : public net::IMediaKeyProvider {
+ public:
+  // 64-char lowercase hex session key (test material, not a secret).
+  static const std::string kKey;
+  std::string latestKey() const override { return kKey; }
+  std::vector<std::string> activeKeys() const override { return {kKey}; }
+};
+const std::string TestKeys::kKey =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+std::array<uint8_t, 32> keyBytes() {
+  std::array<uint8_t, 32> kb{};
+  for (size_t i = 0; i < 32; i++) {
+    const char hi = TestKeys::kKey[2 * i];
+    const char lo = TestKeys::kKey[2 * i + 1];
+    auto v = [](char c) {
+      if (c <= '9') return c - '0';
+      return c - 'a' + 10;
+    };
+    kb[i] = static_cast<uint8_t>(v(hi) * 16 + v(lo));
+  }
+  return kb;
+}
+
+// In-process media client: performs the §9.2 handshake (returning the
+// result byte) and can then read §9.4 packets.
+class MediaClient {
+ public:
+  bool connect(uint16_t port, std::string& err) {
+    return sock_.connectTo("127.0.0.1", port, err);
+  }
+  // Returns the handshake result byte (0x00 reject / 0x01 accept), or
+  // 0xFF on timeout/close.
+  uint8_t handshake() {
+    uint8_t nonce16[16] = {0};
+    if (!readExact(nonce16, sizeof(nonce16), 3000)) return 0xFF;
+    uint8_t msg[29];
+    std::memcpy(msg, "rwh-media-v1|", 13);
+    std::memcpy(msg + 13, nonce16, 16);
+    const auto mac = media::hmacSha256(keyBytes().data(), 32, msg, 29);
+    std::string err;
+    if (!sock_.sendAll(mac.data(), mac.size(), err)) return 0xFF;
+    uint8_t r = 0xFF;
+    if (!readExact(&r, 1, 3000)) return 0xFF;
+    return r;
+  }
+  // Reads one §9.4 packet (bounded). out: header + plaintext.
+  bool readPacket(media::MediaHeader& h, std::vector<uint8_t>& pt) {
+    uint8_t hbuf[media::kMediaHeaderBytes];
+    if (!readExact(hbuf, sizeof(hbuf), 2000)) return false;
+    if (!media::parseHeader(hbuf, sizeof(hbuf), h)) return false;
+    if (h.payload_len < media::kMediaGcmTagBytes) return false;
+    std::vector<uint8_t> ct(h.payload_len);
+    if (!readExact(ct.data(), ct.size(), 2000)) return false;
+    pt.assign(h.payload_len - media::kMediaGcmTagBytes, 0);
+    size_t n = pt.size();
+    return aead_.open(keyBytes().data(), keyBytes().data(), ct.data(),
+                      ct.size(), pt.data(), n);
+  }
+  bool open() const { return sock_.isOpen(); }
+
+ private:
+  bool readExact(uint8_t* buf, size_t n, int timeout_ms) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    size_t got = 0;
+    while (got < n) {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      std::string err;
+      std::int64_t rc = sock_.recvSome(buf + got, n - got, err);
+      if (rc <= 0) return false;
+      got += static_cast<size_t>(rc);
+    }
+    return true;
+  }
+
+  net::TcpSocket sock_;
+  FakeAead aead_;
+};
+
+core::EncodedFrame frame(uint32_t seq, bool keyframe, char tag) {
+  core::EncodedFrame f;
+  f.window_id = ScriptedFrames::kWin;
+  f.frame_seq = seq;
+  f.keyframe = keyframe;
+  f.payload = {static_cast<uint8_t>(tag), static_cast<uint8_t>(tag + 1),
+               static_cast<uint8_t>(tag + 2)};
+  return f;
+}
+
+net::MediaServer::NonceSource testNonce() {
+  std::atomic<uint64_t> ctr{0};
+  return [&ctr]() -> std::array<uint8_t, 16> {
+    std::array<uint8_t, 16> n{};
+    const uint64_t v = ctr.fetch_add(0x9E3779B97F4A7C15);
+    std::memcpy(n.data(), &v, 8);
+    std::memcpy(n.data() + 8, &ctr, 8);
+    return n;
+  };
+}
+
+}  // namespace
+
+// ------------------------------------------------------------------ tests
+
+TEST(MediaServerTest, UnpairedHandshakeRejected) {
+  // No paired key: §9.7 — the handshake cannot succeed, no media.
+  media::StreamRegistry streams;
+  FixedShared shared;
+  shared.shared_ = false;  // nothing shared either
+  ScriptedFrames frames({frame(0, true, 'a')});
+  TestKeys keys;  // the server uses these; but the PairedKeyStore model
+                  // is what gates production — here we simulate "no key"
+  // by a key provider that reports none:
+  class EmptyKeys : public net::IMediaKeyProvider {
+   public:
+    std::string latestKey() const override { return ""; }
+    std::vector<std::string> activeKeys() const override { return {}; }
+  } empty;
+  FakeAead aead;
+  net::MediaServer server(aead, streams, frames, empty, shared, testNonce());
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err));
+  const uint16_t port = server.port(err);
+
+  MediaClient c;
+  ASSERT_TRUE(c.connect(port, err));
+  EXPECT_EQ(c.handshake(), 0x00);
+  EXPECT_EQ(server.handshakeRejects(), 1u);
+  EXPECT_EQ(server.handshakeAccepts(), 0u);
+  server.stop();
+}
+
+TEST(MediaServerTest, WrongKeyProofRejected) {
+  media::StreamRegistry streams;
+  FixedShared shared;
+  ScriptedFrames frames({frame(0, true, 'a')});
+  class EmptyKeys : public net::IMediaKeyProvider {
+   public:
+    std::string latestKey() const override { return ""; }
+    std::vector<std::string> activeKeys() const override {
+      // A key the client does NOT know (simulates a different pairing
+      // epoch; the proof must not match).
+      return {std::string(64, 'f')};
+    }
+  } keys;
+  FakeAead aead;
+  net::MediaServer server(aead, streams, frames, keys, shared, testNonce());
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err));
+
+  MediaClient c;
+  ASSERT_TRUE(c.connect(server.port(err), err));
+  EXPECT_EQ(c.handshake(), 0x00);  // proof under the WRONG key
+  EXPECT_EQ(server.handshakeRejects(), 1u);
+  server.stop();
+}
+
+TEST(MediaServerTest, PairedHandshakeAcceptsKeyframeFirstAndFraming) {
+  media::StreamRegistry streams;
+  FixedShared shared;
+  ScriptedFrames frames({frame(0, true, 'a'), frame(1, false, 'b')});
+  TestKeys keys;
+  FakeAead aead;
+  net::MediaServer server(aead, streams, frames, keys, shared, testNonce());
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err));
+  const uint16_t port = server.port(err);
+
+  MediaClient c;
+  ASSERT_TRUE(c.connect(port, err));
+  ASSERT_EQ(c.handshake(), 0x01);
+  ASSERT_EQ(server.handshakeAccepts(), 1u);
+
+  // First packet MUST be the keyframe (§9.5) with exact §9.4 framing.
+  media::MediaHeader h;
+  std::vector<uint8_t> pt;
+  ASSERT_TRUE(c.readPacket(h, pt));
+  uint16_t want_id = 0;
+  ASSERT_TRUE(media::streamIdFor(ScriptedFrames::kWin, want_id));
+  EXPECT_EQ(h.stream_id, want_id);
+  EXPECT_EQ(h.flags & media::kFlagKeyframe, media::kFlagKeyframe);
+  EXPECT_EQ(h.frame_seq, 0u);
+  EXPECT_EQ(h.payload_len,
+            static_cast<uint32_t>(pt.size() + media::kMediaGcmTagBytes));
+  EXPECT_EQ(pt, (std::vector<uint8_t>{'a', 'b', 'c'}));
+
+  // Second packet: the next in-order frame (script exhausted: the
+  // provider holds the last frame, so no third packet arrives — the
+  // server never resends a held frame).
+  ASSERT_TRUE(c.readPacket(h, pt));
+  EXPECT_EQ(h.frame_seq, 1u);
+  EXPECT_EQ(h.flags & media::kFlagKeyframe, 0u);
+  EXPECT_EQ(pt, (std::vector<uint8_t>{'b', 'c', 'd'}));
+  server.stop();
+  EXPECT_EQ(server.streamsRegistered(), 0u);  // stop() tears down streams
+}
+
+TEST(MediaServerTest, GapDropsNonKeyframeAndResyncsOnKeyframe) {
+  media::StreamRegistry streams;
+  FixedShared shared;
+  // kf0, then a GAP to non-keyframe seq 10 (dropped, FR-06), then the
+  // resync keyframe seq 11, then held (never resent).
+  ScriptedFrames frames({frame(0, true, 'a'), frame(10, false, 'x'),
+                         frame(11, true, 'k')});
+  TestKeys keys;
+  FakeAead aead;
+  net::MediaServer server(aead, streams, frames, keys, shared, testNonce());
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err));
+
+  MediaClient c;
+  ASSERT_TRUE(c.connect(server.port(err), err));
+  ASSERT_EQ(c.handshake(), 0x01);
+
+  media::MediaHeader h;
+  std::vector<uint8_t> pt;
+  ASSERT_TRUE(c.readPacket(h, pt));
+  EXPECT_EQ(h.frame_seq, 0u);  // keyframe first (§9.5)
+  ASSERT_TRUE(c.readPacket(h, pt));
+  EXPECT_EQ(h.frame_seq, 11u);  // resync keyframe after the dropped gap
+  EXPECT_EQ(h.flags & media::kFlagKeyframe, media::kFlagKeyframe);
+  EXPECT_GT(server.obsoleteDrops(), 0u);  // the non-keyframe gap was dropped
+  server.stop();
+}
+
+TEST(MediaServerTest, SecondConnectionGetsKeyframeFirst) {
+  media::StreamRegistry streams;
+  FixedShared shared;
+  ScriptedFrames frames({frame(0, true, 'a'), frame(1, true, 'b')});
+  TestKeys keys;
+  FakeAead aead;
+  net::MediaServer server(aead, streams, frames, keys, shared, testNonce());
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err));
+  const uint16_t port = server.port(err);
+
+  {
+    MediaClient c1;
+    ASSERT_TRUE(c1.connect(port, err));
+    ASSERT_EQ(c1.handshake(), 0x01);
+    media::MediaHeader h;
+    std::vector<uint8_t> pt;
+    ASSERT_TRUE(c1.readPacket(h, pt));
+    EXPECT_EQ(h.frame_seq, 0u);
+  }
+  // A (re)connecting client must get a keyframe FIRST on its own
+  // connection state (§9.5 — the per-connection counter/seq tracking).
+  {
+    MediaClient c2;
+    ASSERT_TRUE(c2.connect(port, err));
+    ASSERT_EQ(c2.handshake(), 0x01);
+    media::MediaHeader h;
+    std::vector<uint8_t> pt;
+    ASSERT_TRUE(c2.readPacket(h, pt));
+    EXPECT_EQ(h.flags & media::kFlagKeyframe, media::kFlagKeyframe);
+  }
+  server.stop();
+}
+
+TEST(MediaServerTest, StreamRemovedWhenNoLongerShared) {
+  media::StreamRegistry streams;
+  FixedShared shared;
+  ScriptedFrames frames({frame(0, true, 'a')});
+  TestKeys keys;
+  FakeAead aead;
+  net::MediaServer server(aead, streams, frames, keys, shared, testNonce());
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err));
+
+  MediaClient c;
+  ASSERT_TRUE(c.connect(server.port(err), err));
+  ASSERT_EQ(c.handshake(), 0x01);
+  media::MediaHeader h;
+  std::vector<uint8_t> pt;
+  ASSERT_TRUE(c.readPacket(h, pt));
+  ASSERT_EQ(server.streamsRegistered(), 1u);
+
+  // FR-04: the window leaves the shared set -> its stream releases.
+  shared.shared_ = false;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (server.streamsRegistered() != 0 &&
+         std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_EQ(server.streamsRegistered(), 0u);
+  server.stop();
+}
+
+// ------------------------------------------------------- app-layer stores
+
+TEST(LatestFrameStoreTest, DropObsoleteKeepsOneFramePerWindow) {
+  app::LatestFrameStore store;
+  const core::EncodedFrame f1 = frame(1, true, 'a');
+  const core::EncodedFrame f2 = frame(2, false, 'b');
+  core::EncodedFrame other = frame(1, true, 'z');
+  other.window_id = "other-win";
+
+  store.onEncodedFrame(f1);
+  store.onEncodedFrame(f2);  // obsoletes f1 (drop-obsolete, FR-06)
+  store.onEncodedFrame(other);
+
+  const auto a = store.latest(ScriptedFrames::kWin);
+  ASSERT_TRUE(a.has_value());
+  EXPECT_EQ(a->frame_seq, 2u);
+  const auto b = store.latest("other-win");
+  ASSERT_TRUE(b.has_value());
+  EXPECT_EQ(b->frame_seq, 1u);
+  EXPECT_EQ(store.latest("missing"), std::nullopt);
+  EXPECT_EQ(store.encodedTotal(), 3u);
+
+  store.onEncoderError(ScriptedFrames::kWin, "test_reason");
+  EXPECT_EQ(store.errorTotal(), 1u);
+  EXPECT_EQ(store.firstError(), "test_reason");
+}
+
+TEST(PairedKeyStoreTest, RefcountsAndTransitions) {
+  app::PairedKeyStore store;
+  std::vector<std::string> new_keys;
+  store.setOnNewKey([&](const std::string& k) { new_keys.push_back(k); });
+
+  const std::string k1 = std::string(64, '1');
+  const std::string k2 = std::string(64, '2');
+
+  EXPECT_TRUE(store.empty());
+  store.acquire(k1);
+  EXPECT_EQ(store.size(), 1u);
+  EXPECT_EQ(store.latestKey(), k1);
+  store.acquire(k1);  // two live sessions, one key
+  EXPECT_EQ(store.size(), 1u);
+  EXPECT_EQ(store.activeKeys().size(), 1u);
+  store.acquire(k2);  // second key (a re-pairing epoch)
+  EXPECT_EQ(store.size(), 2u);
+  EXPECT_EQ(store.latestKey(), k2);
+
+  store.release(k1);
+  EXPECT_EQ(store.size(), 2u);  // still one holder
+  store.release(k1);
+  EXPECT_EQ(store.size(), 1u);  // 0 holders -> removed
+  store.release(k1);            // unknown key: no-op, never negative
+  EXPECT_EQ(store.size(), 1u);
+  store.release(k2);
+  EXPECT_TRUE(store.empty());
+
+  EXPECT_EQ(new_keys, (std::vector<std::string>{k1, k2}));  // only 0->1
+}

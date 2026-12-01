@@ -35,6 +35,9 @@ class TcpSocket {
   // MSVC in C++ mode; Windows recv/send return int and convert cleanly).
   std::int64_t recvSome(uint8_t* data, size_t len, std::string& err);
   bool setRecvTimeoutMs(int ms, std::string& err);
+  // RW-H-014: bounded sends (the media push loop must not hang on a
+  // stalled client; a timed-out send reports failure like any other).
+  bool setSendTimeoutMs(int ms, std::string& err);
   bool close();
   bool isOpen() const;
   std::string peerName() const;

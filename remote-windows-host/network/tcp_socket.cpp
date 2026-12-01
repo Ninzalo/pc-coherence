@@ -198,6 +198,27 @@ bool TcpSocket::setRecvTimeoutMs(int ms, std::string& err) {
   return true;
 }
 
+bool TcpSocket::setSendTimeoutMs(int ms, std::string& err) {
+#ifdef _WIN32
+  DWORD timeout = (DWORD)ms;
+  if (setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO,
+                 reinterpret_cast<const char*>(&timeout), sizeof(timeout)) != 0) {
+    err = std::string("setsockopt: ") + errnoStr();
+    return false;
+  }
+#else
+  timeval tv;
+  tv.tv_sec = ms / 1000;
+  tv.tv_usec = (ms % 1000) * 1000;
+  if (setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO,
+                 reinterpret_cast<const char*>(&tv), sizeof(tv)) != 0) {
+    err = std::string("setsockopt: ") + errnoStr();
+    return false;
+  }
+#endif
+  return true;
+}
+
 bool TcpSocket::close() {
   if (fd_ < 0) return true;
   int fd = fd_;

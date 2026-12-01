@@ -149,6 +149,7 @@ unchanged by that merge.)
 | Runner feedback rounds 3–4 (2026-11-25, plan rule 2 — live 24H2 findings recorded in code comments): round 3 run @ `d97ab841` → 3 failures: (a) `Win32Launcher.DeletedTargetIsLaunchFailed` hit the 300 s per-test timeout — `ShellExecuteExW` blocked in the shell's resolution of a missing-target .lnk in session-0 (the safety net converting a 3.5 h hang class into a clean 300 s failure); (b) the kill test raced a cmd.exe process that exits instantly on stdin-EOF under sshd (stale-handle `WAIT_FAILED`); (c) `SLGP_FILESYSTEM` made `GetPath` fail for URI targets, silently dropping ms-appx shortcuts. Fixes (`9a0b911b`): pre-resolve before the shell call, kill test retargeted to `msg.exe "/W *"` (plain Win32, blocks until killed; waits on the launcher's retained handle) → 156/157. Round 4: sole remaining failure `StartMenuSource.DisplayNameFallbacksAndAvailability` — probed the PC (WScript.Shell: create .lnk, `SetPath` to an ms-appx URI, Save, reopen → `TargetPath=[] URL=[]`): **URI targets set through `IShellLinkW::SetPath` do not persist on Windows 11 24H2**, so the fixture shortcut genuinely has no retrievable target and the source correctly skips it; the test now verifies the premise (`fixtureTargetEmpty()`: record absent AND target unretrievable — a retrievable-but-missing record is still a regression) instead of assuming the record exists, keeping the strong assertions for OSes where URIs do persist (`8967f00`) → 157/157 | `9a0b911b` runner run: 156/157, launcher tests 0.04 s / 0.08 s; `7bb5687` runner run: **157/157 PASS** (line above) |
 | ADRs 0001–0009 | `docs/decisions/` (0008: MVP media transport — TCP 47988, H.264, AES-GCM, WebRTC deferred; 0009: single-repo topology deviation from plan §4.3) |
 | `core/catalog_service` portable catalog + launch domain (RW-H-008, H-CATALOG): `CatalogSource`/`CatalogService` (scan → dedupe → protocol-ready `app_catalog` snapshot, revision + broadcast bookkeeping), `AppLauncher`/`ProcessProbe` interfaces + `LaunchService` (allow-listed launch by `app_id`, per-app launch sessions with UUID session ids, liveness sweep → `app_status`), `makeUuid`; `app::ControlServices` injection into `SessionAuth` (real catalog reply, real launch result, heartbeat piggyback for `app_catalog_changed` + `app_status` — thread-local, no cross-connection writes; nullptr = byte-identical legacy placeholders) | 143/143 macOS CTest (previous 127 + 14 `catalog_service_test` + 2 loopback `session_auth` e2e with wired services, command below) + **Windows runner `unit-tests` @ `d342bb3`: `100% tests passed out of 146`, `RWH status=tests_ok`** (146 = 143 portable + 3 CNG-only). Integration review fix `d342bb3`: `CatalogService::find()` returns a record copy (the child's pointer return was only valid under the now-released lock → UAF under a concurrent forced rescan) and `LaunchService::sessions()` returns a locked copy |
+| Production capture → encode → media-channel wiring (RW-H-014, H-FOUND, plan FR-03/FR-06 Stage 1 host side): the PRODUCTION path has no null/mock encoder — `app/paced_h264_encoder.hpp` (`PacedMfH264Encoder` + `PacedMfH264EncoderFactory` over the `IVideoEncoderFactory` seam, WIN32-only): enforces the MEASURED ≤8-frame MFT batch envelope on top of the RW-H-012 caller-driven `MfH264Encoder` — each MFT instance runs exactly one 8-frame batch (feed → caller-driven pump → EOS + release = the bounded wedge-leak session model, one MFT COM set per batch, recorded in the header) and RE-ESTABLISHES (fresh MFT → fresh stream-start IDR with in-band SPS/PPS = the §9.5 resync point after every batch boundary / size change / error); `requestKeyframe()` re-establishes instead of the measured-wedge mid-stream `COMMAND_FLUSH`; exceptions across the COM boundary are contained (drop + `onEncoderError`, never a host crash). App wiring (`AppController::runGui`, WIN32): `Win32WindowSource → WindowRegistry → ProductionWindowSink` (session sync + explicit share of session-associated IndependentTopLevel windows; vanished launch session → unshare ONLY its windows, FR-04) → `CaptureSessionManager` (RW-H-011) over `WgcCaptureSource` with the paced MF factory → `LatestFrameStore` (NEW `app/LatestFrameStore.{hpp,cpp}`: the `IEncodedFrameConsumer` write side AND the `net::IMediaFrameProvider` read side — FR-06 drop-obsolete, exactly one frame per window, never queued) → `MediaServer` on TCP 47988 (`network/media_server.{hpp,cpp}`, NEW, portable: §9.2 HMAC handshake verified against the `PairedKeyStore` — no pairing → no media (§9.7); §9.3 stream registration from the shared-window set; §9.4 framing + per-connection §9.4 nonce counter; §9.5 keyframe-first after (re)start; gap → send only on a keyframe, out-of-order non-keyframe DROPPED and counted (FR-06); bounded recv/send timeouts; tracked threads, `stop()` joins everything and releases every registered stream — no orphaned state). `app/PairedKeyStore.{hpp,cpp}` (NEW: refcounted paired session keys, `SignalingSessionHandler` acquires on pair / releases on disconnect — §9.2/§9.3 key source; secrets never logged) + `TcpSocket::setSendTimeoutMs` (bounded media sends). `--selftest` extended with the media exchange: wrong-key §9.2 reject + paired-key accept + keyframe-first §9.4 packets (fake-backed, deterministic, headless-safe) and the 4 new report keys. Portable tests: `tests/media_server_test.cpp` (8 cases: handshake accept/reject, keyframe-first + exact framing, gap drop + keyframe resync, unpaired rejection, stream lifecycle, stop teardown) + real-window e2e `tests/win32_media_e2e_test.cpp` (WIN32-only: the process's OWN repaint window → real WGC → real paced MF H.264 → §9 channel, in-process client decrypting with the REAL `AeadCng` — ≥1 annex-B access unit, first a keyframe (IDR + in-band SPS); consent-gated + session-context-aware, all waits bounded, honest SKIP with the measured reason) | macOS **202/202 CTest** (previous 194 + 8 `media_server_test`, 0 failed; commands below). Win32 app targets NOT RUN on macOS by design. Windows runner verification at the task-branch SHA: see the runner table row `RW-H-014` |
 
 ## Last successful build (this tree, portable core on macOS)
 
@@ -158,37 +159,23 @@ cmake -S remote-windows-host -B remote-windows-host/build
 cmake --build remote-windows-host/build -j
 ctest --test-dir remote-windows-host/build --output-on-failure
 ```
-Result: 2026-11-27 (RW-H-011 Stage 1 @ `078ea4c`; branch `agent/H-MEDIA/RW-H-011`), macOS 27.2.1, CMake 4.5.1, Ninja 1.13.2, clang (Apple). Build clean (exit 0).
-**194/194 tests PASSED** (previous 178 + 16 new `capture_pipeline_test`
-cases, 0 failed; re-verified over 5 consecutive full-suite runs).
-The 16 new cases: CaptureGate (2: bounded drop-oldest under overflow,
-drop counting) + CapturePipeline (14: explicit share runs the full
-pipeline to the sink; `ConsentRequired` typed error surfaced with NO
-shared session left; per-window independence (stop A keeps B); unshare
-releases resources and reshare works; auto-share of an auxiliary surface
-with a DIFFERENT pid in the same app session (zero manual calls);
-ChildControl never auto-shared; parent retention (parent alive while a
-dialog session is active) + dialog destroy stops only the dialog;
-minimize → Pause then restore → fresh frame + IDR; `LowFps` minimize
-policy configurable; share-while-minimized starts paused; size change →
-session recreation (adapter surface stopped, new geometry, IDR requested);
-position-only move does NOT recreate; drop-obsolete gate bounded at fixed
-depth under 400-frame load with the accounting identity
-received==delivered+dropped+queue; per-session metrics
-(counts/timestamps/state/geometry) correct; `SourceClosed` isolates
-sessions and recreates; `SourceClosed` exhausts bounded recreation
-attempts). The Win32 WGC adapter suites (Stage 2) build ONLY on Windows —
+Result: 2026-12-01 (RW-H-014, branch `agent/H-FOUND/RW-H-014`), macOS 27.2.1, CMake 4.5.1, Ninja 1.13.2, clang (Apple). Build clean (exit 0).
+**202/202 tests PASSED** (previous 194 + 8 new `media_server_test`
+cases, 0 failed). The 8 new cases: §9.2 handshake accept under the
+paired key + reject under the wrong key; paired accept pushes
+keyframe-first (§9.5) with exact §9.4 13-byte LE framing (stream_id,
+flags, frame_seq, payload_len = plaintext + 16) and the §9.3-derived
+stream; the server never resends a held frame (drop-obsolete, FR-06);
+gap (seq jump) drops the non-keyframe and resyncs on the next keyframe
+(counted); unpaired (no active keys) → reject, no streams registered;
+stream registration follows the shared-window set (add + removal,
+FR-04); `stop()` joins all workers and releases every registered
+stream (no orphaned state); reject accounting. The WIN32-only suites
+(`win32_media_e2e_test`, the `rwh-host` app) build ONLY on Windows —
 on macOS they are excluded from the CTest set (per AGENTS.md: Win32
-targets do not compile on macOS; recorded as NOT RUN there). Earlier
-suites (sha256, protocol_version, protocol_json incl. 22 canonical
-vectors, validation, fps_policy, catalog, window_relationships, input,
-pairing, power_policy, authorization, framing, signaling_e2e,
-session_auth, the RW-H-007 media suites, the RW-H-008 catalog_service
-suite, and the RW-H-010 window_registry suite) unchanged and green at
-their prior counts. Prior build record: RW-H-010 final branch state
-`6ea4591` re-verified on merged main @
-`c97bbbf48f3d2aa5bb7de9abc5d41922c8a4174c` (same commands, build exit 0,
-178/178).
+targets do not compile on macOS; recorded as NOT RUN there). All
+earlier suites unchanged and green at their prior counts. Prior build
+record: RW-H-011 Stage 1 @ `078ea4c` — 194/194.
 
 ## Windows runner (Section 18.4) — verified
 

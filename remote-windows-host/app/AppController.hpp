@@ -46,6 +46,11 @@ struct SelftestResult {
   std::size_t catalog_entries = 0;  // entries in the received app_catalog
   std::string launch;          // "none" | "started" | "failed"
   std::string launch_unknown;  // "missed" | "rejected"
+  // RW-H-014: media channel exchange (PROTOCOL §9, fake-backed).
+  std::string media_handshake;         // "none" | "accepted"
+  std::string media_handshake_reject;  // "none" | "rejected"
+  std::string media_keyframe;          // "none" | "received" | "missing"
+  std::size_t media_packets = 0;
 };
 
 class AppController {
