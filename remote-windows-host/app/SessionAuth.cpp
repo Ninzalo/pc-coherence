@@ -116,11 +116,17 @@ protocol::Envelope SessionAuth::helloReply() const {
   protocol::Hello h;
   h.product_name = "windows-host";
   h.app_version = "0.1.0";
+  // RW-H-017 capability honesty: advertise only what is implemented.
+  // MULTI_WINDOW + AUXILIARY_WINDOWS are now real (the host emits
+  // window_announce / window_remove to paired clients — the window
+  // lifecycle emission path, incl. session-correlated auxiliary
+  // dialogs). INPUT and RESIZE are NOT advertised: input_event is
+  // still dropped (controlReply below) and resize_request still
+  // answers not_implemented — until H-INPUT (T5) and the resize task
+  // (T10) land.
   h.capabilities = {protocol::Capability::APP_CATALOG,
                     protocol::Capability::LAUNCH,
                     protocol::Capability::MULTI_WINDOW,
-                    protocol::Capability::INPUT,
-                    protocol::Capability::RESIZE,
                     protocol::Capability::POWER,
                     protocol::Capability::AUXILIARY_WINDOWS};
   reply.payload = h;
@@ -413,6 +419,36 @@ std::shared_ptr<SessionAuth> SignalingSessionHandler::sessionFor(
     it = sessions_.emplace(c, std::move(s)).first;
   }
   return it->second;
+}
+
+size_t SignalingSessionHandler::broadcastToPaired(
+    const protocol::Envelope& envelope) {
+  net::SignalingServer* server = server_;
+  if (!server) return 0;
+  // shared_ptr copies keep every Connection alive for the whole
+  // iteration, even if a per-connection worker concurrently closes and
+  // deregisters it (its send then fails and is simply not counted).
+  const std::vector<std::shared_ptr<net::Connection>> live =
+      server->liveConnections();
+  std::vector<net::Connection*> paired;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& c : live) {
+      const auto it = sessions_.find(c.get());
+      if (it != sessions_.end() &&
+          it->second->state() == SessionState::Paired)
+        paired.push_back(c.get());
+    }
+  }
+  size_t reached = 0;
+  for (net::Connection* c : paired) {
+    std::string err;
+    // Fire-and-forget: a failed send can only mean the connection is
+    // closing (the worker deregisters the session); the next
+    // notification re-announces anyway (idempotent upserts).
+    if (c->sendEnvelope(envelope, err)) ++reached;
+  }
+  return reached;
 }
 
 size_t SignalingSessionHandler::sessionCount() const {

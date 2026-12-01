@@ -13,6 +13,10 @@ constexpr int kMaxConsecutiveMalformed = 10;
 
 bool Connection::sendEnvelope(const remotewindows::protocol::Envelope& e,
                               std::string& err) {
+  // RW-H-017: frame-atomic even when a push (host->client window
+  // lifecycle envelopes) and this worker's reply interleave on the
+  // same socket (see the send_mutex_ note in signaling_server.hpp).
+  std::lock_guard<std::mutex> lk(send_mutex_);
   std::string json;
   if (!remotewindows::protocol::encodeEnvelopeSafe(e, json)) {
     err = "encode_failed";
@@ -75,6 +79,12 @@ size_t SignalingServer::connectionCount() const {
 
 uint64_t SignalingServer::malformedFrames() const { return malformed_; }
 uint64_t SignalingServer::envelopesReceived() const { return envelopes_; }
+
+std::vector<std::shared_ptr<Connection>>
+SignalingServer::liveConnections() const {
+  std::lock_guard<std::mutex> lk(conns_mutex_);
+  return conns_;  // copies of the shared_ptr keep each Connection alive
+}
 
 void SignalingServer::acceptLoop() {
   while (running_) {

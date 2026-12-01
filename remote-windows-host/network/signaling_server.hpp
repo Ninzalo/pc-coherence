@@ -49,6 +49,13 @@ class SignalingServer {
   size_t connectionCount() const;
   uint64_t malformedFrames() const;
   uint64_t envelopesReceived() const;
+  // RW-H-017 (host->client push channel): a snapshot of the currently
+  // live connections. Callers get COPIES of the shared_ptr, so each
+  // Connection stays alive for the duration of the caller's iteration
+  // even if a per-connection worker concurrently closes and
+  // deregisters it. Sending to a closing socket simply fails (isOpen()
+  // / sendAll() report it); the caller must tolerate that.
+  std::vector<std::shared_ptr<Connection>> liveConnections() const;
 
  private:
   void acceptLoop();
@@ -84,6 +91,14 @@ class Connection {
   friend class SignalingServer;
   TcpSocket socket_;
   SignalingServer* server_;
+  // RW-H-017 (host->client push channel): the app layer may now send
+  // envelopes on a connection from the registry-notification thread
+  // (window_announce / window_remove) while the per-connection worker
+  // thread concurrently sends replies on the SAME socket. Without
+  // serialization the two sendAll() calls interleave and corrupt the
+  // length-prefixed framing. This mutex makes every sendEnvelope()
+  // frame-atomic regardless of the calling thread.
+  std::mutex send_mutex_;
 };
 
 }  // namespace remotewindows::net

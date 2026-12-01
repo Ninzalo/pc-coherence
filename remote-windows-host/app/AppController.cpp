@@ -17,6 +17,7 @@
 #include "app/PairedKeyStore.hpp"
 #include "app/SessionAuth.hpp"
 #include "app/TrayController.hpp"
+#include "app/window_emitter.hpp"
 #include "core/catalog.hpp"
 #include "core/catalog_service.hpp"
 #include "core/capture_encoder.hpp"
@@ -311,6 +312,12 @@ class ProductionWindowSink : public win32::WindowSourceSink {
   core::CaptureSessionManager* capture_mgr;
   core::LaunchService* launch;
   app::Logger* log;  // app-qualified: this struct is at global scope
+  // RW-H-017 (H-WINDOWS): window lifecycle EMISSION — turns every
+  // registry notification into window_announce / window_remove
+  // envelopes (Update/Reannounce ride the documented re-announce
+  // workaround) and pushes them to the PAIRED signaling connections
+  // only. nullptr = no emission (pre-RW-H-017 behavior).
+  app::WindowSignalEmitter* emitter;
   std::set<std::string> live_sessions;  // last observed launch sessions
 
   void onWindowEvent(const core::WindowEvent& event) override {
@@ -328,6 +335,9 @@ class ProductionWindowSink : public win32::WindowSourceSink {
     syncLaunchSessions();
     for (const core::RegistryNotification& n : ns) {
       capture_mgr->onRegistryNotification(n);
+      // RW-H-017: emit the window lifecycle to paired clients (the
+      // capture path above is unchanged).
+      if (emitter) emitter->onNotification(n);
       if ((n.kind == core::RegistryNotificationKind::Announce ||
            n.kind == core::RegistryNotificationKind::Reannounce) &&
           !n.record.app_session_id.empty() && n.record.visible &&
@@ -571,6 +581,18 @@ int AppController::runGui(const Options& opts) {
   SignalingSessionHandler handler(hostName(), &log);
 #endif
   net::SignalingServer server(&handler);
+#ifdef _WIN32
+  // RW-H-017 (H-WINDOWS): host->client window lifecycle emission.
+  // Every registry notification (via ProductionWindowSink) becomes a
+  // window_announce / window_remove envelope (Update/Reannounce ride
+  // the documented re-announce workaround) and is pushed to the PAIRED
+  // signaling connections only — through the session handler, which
+  // owns the per-connection pairing state. Must be wired before
+  // window_source.start() below so no notification can outrun it.
+  app::WindowSignalEmitter window_emitter(&handler);
+  window_sink.emitter = &window_emitter;
+  handler.setSignalingServer(&server);
+#endif
   const std::string addr = opts.addr.empty() ? "0.0.0.0" : opts.addr;
   if (!server.start(addr, opts.port, err)) {
     log.write(LogLevel::Error, "host.start_failed",

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "app/PairedKeyStore.hpp"
+#include "app/window_emitter.hpp"
 #include "core/pairing.hpp"
 #include "core/protocol_types.hpp"
 #include "network/signaling_server.hpp"
@@ -155,7 +156,14 @@ class SessionAuth {
 // SignalingServer::Handler that maintains one SessionAuth per connection
 // and routes envelopes through it. `log` is optional (nullptr in unit
 // tests) and only receives structured, secret-free fields.
-class SignalingSessionHandler : public net::SignalingServer::Handler {
+//
+// RW-H-017 (H-WINDOWS): also implements app::WindowPushSink — the
+// host->client window lifecycle emission (window_announce /
+// window_remove from app::WindowSignalEmitter) broadcasts to every
+// PAIRED connection and ONLY those (PROTOCOL §6: unpaired clients
+// receive no window state).
+class SignalingSessionHandler : public net::SignalingServer::Handler,
+                                public WindowPushSink {
  public:
   // `keys` (RW-H-014, optional): the host-side store of currently-
   // paired session keys. On a session's transition to Paired its
@@ -171,6 +179,24 @@ class SignalingSessionHandler : public net::SignalingServer::Handler {
   bool onEnvelope(net::Connection& c,
                   const protocol::Envelope& e) override;
   void onDisconnection(net::Connection& c) override;
+
+  // RW-H-017 (H-WINDOWS): the host->client push channel. Sends
+  // `envelope` to every connection whose session is Paired (never to
+  // unpaired ones — PROTOCOL §6). Returns the number of paired
+  // connections reached. Safe to call from any thread (the
+  // registry-notification thread) concurrently with worker-thread
+  // replies: per-connection send serialization lives in
+  // net::Connection, and the connection snapshot keeps each
+  // Connection alive for the duration of the send.
+  size_t broadcastToPaired(const protocol::Envelope& envelope) override;
+
+  // The signaling server owning the live connections (RW-H-017). Set
+  // right after server construction, before the window-discovery source
+  // starts, so no notification can arrive before this is set. nullptr
+  // = no push channel (pre-RW-H-017 behavior). The server outlives
+  // this handler in the app shell (the handler is a local declared
+  // before the server; locals destruct in reverse order).
+  void setSignalingServer(net::SignalingServer* server) { server_ = server; }
 
   // In-process access to the current one-time code (selftest only;
   // never logged).
@@ -193,6 +219,10 @@ class SignalingSessionHandler : public net::SignalingServer::Handler {
   Logger* log_;
   ControlServices* services_;  // RW-H-008; passed to every SessionAuth
   PairedKeyStore* keys_;       // RW-H-014; nullptr = no media key sharing
+  // RW-H-017: the signaling server (connection snapshots for the push
+  // channel); nullptr = no push channel. Set once before the window
+  // source starts (see setSignalingServer).
+  net::SignalingServer* server_ = nullptr;
   mutable std::mutex mu_;
   std::unordered_map<const net::Connection*, std::shared_ptr<SessionAuth>>
       sessions_;

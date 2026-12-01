@@ -21,12 +21,17 @@ set(RWH_TESTS
   framing_test
   signaling_e2e_test
   session_auth_test
+  window_emission_test
   media_server_test
   media_key_lifecycle_test)
 
 # session_auth_test additionally compiles the portable app-layer session
 # state machine + logger (RW-H-004) so the full handler is testable on
-# any host. media_server_test compiles the portable app-layer media
+# any host. window_emission_test (RW-H-017) compiles the same app-layer
+# session state machine + the window lifecycle emitter so the REAL
+# host->client push path (window_announce / window_remove to PAIRED
+# signaling connections; unpaired clients receive nothing) is testable
+# on any host. media_server_test compiles the portable app-layer media
 # stores (RW-H-014: PairedKeyStore + LatestFrameStore).
 # media_key_lifecycle_test (T2-DEBUG-1) compiles the portable app-layer
 # session state machine + stores + logger so the REAL §9.2 paired-key
@@ -37,6 +42,9 @@ set(session_auth_test_sources
     ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp)
 set(media_server_test_sources
     ../app/PairedKeyStore.cpp ../app/LatestFrameStore.cpp)
+set(window_emission_test_sources
+    ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp
+    ../app/window_emitter.cpp)
 set(media_key_lifecycle_test_sources
     ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp
     ../app/LatestFrameStore.cpp)

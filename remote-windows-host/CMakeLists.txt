@@ -149,6 +149,7 @@ if(WIN32)
     app/Logger.cpp
     app/PairedKeyStore.cpp
     app/LatestFrameStore.cpp
+    app/window_emitter.cpp
     app/resources/en-US.rc)
   # RW-H-014: production media pipeline — the real MF H.264 backend
   # (rwh_win32_video), WGC capture (rwh_win32_capture), window

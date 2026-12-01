@@ -1,6 +1,63 @@
 # Windows Host — STATUS
 
-Last updated: 2026-12-01 (RW-H-014 — **MERGED to main @
+Last updated: 2026-12-01 (RW-H-017, H-WINDOWS — branch
+`agent/H-WINDOWS/RW-H-017` @ base main @ `2571ae3`, **NOT merged**):
+**host->client window lifecycle EMISSION — the Stage 3A MVP blocker —
+IMPLEMENTED.** The host had the window registry, relationships,
+independent per-window captures, and auto capture-share, but NO
+production code constructed or sent WindowAnnounce/WindowUpdate/
+WindowRemove envelopes and the signaling handler was reply-only — a
+paired client could never see ANY window. This change adds: (1) a
+minimal thread-safe PUSH channel — `net::Connection` gains a per-
+connection send mutex (a push from the registry-notification thread
+and a worker-thread reply on the same socket no longer interleave and
+corrupt the length-prefixed framing) and `SignalingServer::
+liveConnections()` returns a shared_ptr snapshot (each Connection stays
+alive through a concurrent close + deregistration); (2) the envelope
+construction — NEW portable `app/window_emitter.{hpp,cpp}`:
+`WindowSignalEmitter` builds `window_announce` from the registry
+`WindowRecord` (durable UUID window_id, app_session_id, RESOLVED
+parent/owner remote ids — never HWNDs, role via `toProtocolRole`,
+modal = WindowModal OR AppModal, visible, z_order, title, DPI-aware
+physical-pixel geometry, state) and `window_remove` (window_id +
+reason); (3) the documented workaround is used for ALL updates:
+Update AND Reannounce re-send `window_announce` (idempotent upsert on
+window_id — the wire WindowUpdate has no parent/owner/session/role
+fields, schema v0.1.0 CONTRACT gap); `window_remove` is sent only for
+windows the emitter previously announced; (4) wiring —
+`ProductionWindowSink::handleNotifications` now ALSO feeds every
+registry notification to the emitter (next to the capture manager,
+which is unchanged), and `SignalingSessionHandler` implements the
+`WindowPushSink` interface: `broadcastToPaired()` sends to every
+connection whose session is Paired and ONLY those (PROTOCOL §6:
+unpaired clients receive no window state). (5) CAPABILITY HONESTY:
+the HELLO capabilities no longer overclaim — INPUT and RESIZE are
+REMOVED from the advertised set (input_event is still dropped,
+resize_request still answers not_implemented — until H-INPUT/T5 and
+the resize task land); MULTI_WINDOW + AUXILIARY_WINDOWS remain
+advertised and are now REAL (emission works, incl. session-correlated
+auxiliary dialogs). NO protocol change (the existing
+WindowAnnounce/Update/Remove types + codec + validation are consumed
+as-is). (6) TESTS: NEW portable `tests/window_emission_test.cpp`
+(6 cases) on the existing in-process harness (real SignalingServer +
+SignalingClient loopback, scripted registry events, NO live WGC):
+paired client receives window_announce with all record fields
+correct; Update (title change) and late-owner Reannounce both re-send
+window_announce (upsert, resolved REMOTE owner id); window_remove on
+destroy (and NO remove for a never-announced window); unpaired client
+receives NO emission; modal/hidden/minimized wire-state mapping;
+builder rejections (empty session / zero geometry / out-of-range DPI /
+overlong title) + removal-reason mapping. **macOS: 222/222 CTest**
+(216 baseline + 6 new, exit 0, deterministic — the new suite re-run
+×3 green). Windows runner verification: see the runner section of the
+integration report (build_ok + full unit-tests + selftest on the
+branch SHA). The `rwh-host --selftest` does NOT exercise window
+emission (the selftest is deterministic and never starts the Win32
+window source — no real windows exist there); production emission is
+verified by the portable test suite + code wiring. Win32 app targets
+NOT RUN on macOS by design (AGENTS.md).
+
+Earlier header state (2026-12-01, RW-H-014 — **MERGED to main @
 `c93ccfb4b310ff6952d6e1d72d46bc612d1ad2c7`**): the PRODUCTION
 capture → encode → stream media path (plan FR-03/FR-06 Stage 1 host
 side) + the two debug fixes are merged into main. The two fixes:
@@ -199,7 +256,16 @@ cmake -S remote-windows-host -B remote-windows-host/build
 cmake --build remote-windows-host/build -j
 ctest --test-dir remote-windows-host/build --output-on-failure
 ```
-Result: 2026-12-01 (RW-H-015, **MERGED main @
+Result: 2026-12-01 (RW-H-017, H-WINDOWS, branch
+`agent/H-WINDOWS/RW-H-017`, base main @ `2571ae3`, **NOT merged**),
+macOS 27.2.1, CMake 4.5.1, Ninja 1.13.2, clang (Apple).
+Build clean (exit 0).
+**222/222 tests PASSED** (216 baseline @ `2571ae3` + 6 new
+portable `WindowEmission.*` emission tests; the new suite re-run ×3
+= deterministic; the 2 WIN32-only `Win32PowerSmoke.*` cases and all
+other WIN32 targets are NOT RUN on macOS by design). Prior record:
+216/216 @ `2571ae3` (RW-H-016 merged main @ `f69f969`).
+Earlier: 2026-12-01 (RW-H-015, **MERGED main @
 `003bcd8365e9c5d424d80356f361177fd567abce`**), macOS 27.2.1, CMake
 4.5.1, Ninja 1.13.2, clang (Apple).
 Build clean (exit 0).
