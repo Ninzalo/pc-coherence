@@ -49,13 +49,24 @@ receives NO emission; modal/hidden/minimized wire-state mapping;
 builder rejections (empty session / zero geometry / out-of-range DPI /
 overlong title) + removal-reason mapping. **macOS: 222/222 CTest**
 (216 baseline + 6 new, exit 0, deterministic — the new suite re-run
-×3 green). Windows runner verification: see the runner section of the
-integration report (build_ok + full unit-tests + selftest on the
-branch SHA). The `rwh-host --selftest` does NOT exercise window
-emission (the selftest is deterministic and never starts the Win32
-window source — no real windows exist there); production emission is
-verified by the portable test suite + code wiring. Win32 app targets
-NOT RUN on macOS by design (AGENTS.md).
+×3 green). **Windows runner** (DESKTOP-PC, MSVC 14.51.36231 / Windows
+SDK 10.0.26100.0 / CMake 4.5.1 / Ninja 1.13.2 / git 2.54.0; runner
+`prepare 2571ae3` (pre-task baseline) then branch checkout, verified
+`git rev-parse HEAD` = branch SHA; allow-listed actions): `build` →
+`RWH status=build_ok` (MSVC compiles the new code clean on first
+pass); `unit-tests` → **`100% tests passed out of 251`** (245
+baseline @ `2571ae3` + 6 new `WindowEmission.*`, all six green on
+MSVC), `Total Test time (real) = 52.12 s`, `RWH ctest_exit=0`, `RWH
+status=tests_ok` (the 6 live-WGC/MF members skip by design in session
+0, same set as baseline); `selftest` → `RWH selftest_exit=0`, `RWH
+status=selftest_ok`, JSON `passed:true pairing:accepted
+launch:started launch_unknown:rejected media_handshake:accepted
+media_keyframe:received media_packets:3`. Runner confirmed alive at
+the end (`RWH status=ok`). The `rwh-host --selftest` does NOT
+exercise window emission (the selftest is deterministic and never
+starts the Win32 window source — no real windows exist there);
+production emission is verified by the portable test suite + code
+wiring. Win32 app targets NOT RUN on macOS by design (AGENTS.md).
 
 Earlier header state (2026-12-01, RW-H-014 — **MERGED to main @
 `c93ccfb4b310ff6952d6e1d72d46bc612d1ad2c7`**): the PRODUCTION
