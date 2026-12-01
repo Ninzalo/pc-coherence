@@ -563,6 +563,21 @@ void MfH264Encoder::stop() {
         markMftAbort();
       }
       h264_diag("stop:postpump");
+      // RW-H-012 2026-12-01 (interactive session, Microsoft AVC DX12,
+      // Win11 26H2 build 26300): releasing this MFT after a caller-driven
+      // encode+drain FAULTS the host (SEH 0xc0000005 / std::terminate,
+      // exit 3, no WER) — the MFT's async worker thread races its own
+      // destruction (measured: the AV is in mft_->Release() itself,
+      // independent of the companion release order and of whether the
+      // D3D12 device is kept alive). The throwaway smoke MFT (pulled via
+      // pull_one_output, caller idle at release) tears down cleanly, so
+      // the fault is specific to the caller-driven pump lifecycle. The
+      // wedge-leak (do not release the owned COM set) is the only
+      // teardown that does not kill the host: bounded — one MFT set per
+      // encoder session. The session is over either way (stop() is
+      // terminal); the app layer recreates the encoder on the next
+      // session/size change.
+      wedged_leaked_ = true;
     }
   }
   h264_diag("stop:releaseOwned:start");
