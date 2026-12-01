@@ -334,14 +334,20 @@ TEST(H264EncoderMf, OnDemandKeyframe) {
                     "context; keyframe assertions NOT RUN headless.";
   }
   enc->requestKeyframe();  // no-op (fresh stream)
-  feedBurst(*enc, 320, 200, 0, 5);
-  ASSERT_TRUE(waitForFrames(*enc, sink, 5, 30000))
-      << "no 5-frame burst (firstError: " << sink.firstError() << ")";
-  // Mid-stream IDR request (data in flight: the 5th frame may still be
+  // Measured 2026-12-01 (this PC, Microsoft AVC DX12): the MFT has a
+  // lookahead buffer of ~6-8 frames — a sub-lookahead burst (e.g. 5
+  // frames) is accepted (ProcessInput S_OK) but produces NO output
+  // (silent, no MEError). Feed 8 (the measured probe7e burst) so the
+  // initial outputs are actually produced before the mid-stream IDR
+  // request.
+  feedBurst(*enc, 320, 200, 0, 8);
+  ASSERT_TRUE(waitForFrames(*enc, sink, 8, 30000))
+      << "no 8-frame burst (firstError: " << sink.firstError() << ")";
+  // Mid-stream IDR request (data in flight: the 8th frame may still be
   // encoded when the request lands).
   enc->requestKeyframe();
-  ASSERT_TRUE(enc->encodeFrame(makeFrame(320, 200, 5)));
-  const bool got_keyframe_frame = waitForFrames(*enc, sink, 6, 20000);
+  ASSERT_TRUE(enc->encodeFrame(makeFrame(320, 200, 8)));
+  const bool got_keyframe_frame = waitForFrames(*enc, sink, 9, 20000);
   if (!got_keyframe_frame) {
     enc->stop();
     // Measured 2026-11-28 (dev PC, Microsoft AVC DX12): a mid-stream
@@ -355,7 +361,7 @@ TEST(H264EncoderMf, OnDemandKeyframe) {
                     "within 20 s — keyframe-after-flush assertions "
                     "NOT RUN in this environment.";
   }
-  const auto fk = sink.at(5);
+  const auto fk = sink.at(8);
   EXPECT_TRUE(fk.keyframe) << "the frame after requestKeyframe() must be "
                               "an IDR (flush -> new stream start)";
   EXPECT_TRUE(fk.has_idr) << "requested keyframe payload lacks an IDR slice";
