@@ -132,7 +132,16 @@ protocol::Envelope SessionAuth::challengeReply() const {
   challenge.kind = "pairing_challenge";
   protocol::PairingChallenge pc;
   pc.host_name = host_name_;
-  pc.challenge_nonce = core::makeChallengeNonce(nowMs());
+  // The challenge MUST carry the same nonce the server verifies the client's
+  // echo against: the nonce_ member, which the hello handler assigns on the
+  // line immediately before this is called. The previous behavior regenerated
+  // a nonce here via makeChallengeNonce(nowMs()), so the challenge carried a
+  // DIFFERENT nonce than nonce_ whenever the two nowMs() calls straddled a
+  // millisecond boundary. The client then echoed the challenge's nonce, which
+  // never matched nonce_, and pairing was rejected with invalid_code -- the
+  // load-dependent async-loopback timing flake. Use the stored nonce.
+  // RW-H-016.
+  pc.challenge_nonce = nonce_;
   challenge.payload = pc;
   return challenge;
 }

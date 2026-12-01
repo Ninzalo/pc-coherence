@@ -186,13 +186,27 @@ bool MediaServer::handshake(std::shared_ptr<Conn> conn) {
   }
   if (!accepted) {
     // 0x00 and close (no paired key, or proof mismatch).
+    // Record the decision BEFORE the result byte is sent (RW-H-016):
+    // the peer observes 0x00 as soon as sendAll delivers it, so the
+    // counter must already count the decision at that moment
+    // (happens-before via the socket: rejects_++ -> sendAll -> the
+    // peer's recv). The previous ordering (sendAll then rejects_++)
+    // left a window where the peer had already received the reject but
+    // the counter still read 0 (the async loopback timing flake:
+    // handshakeRejects()==0 in ~1/3 Windows-runner runs).
+    rejects_++;
     const uint8_t reject = 0x00;
     conn->socket.sendAll(&reject, 1, err);
     if (on_event_) on_event_("handshake_reject",
                             keys.empty() ? "unpaired" : "proof_mismatch");
-    rejects_++;
     return false;
   }
+  // The accept decision is final: record it BEFORE the result byte is
+  // sent (RW-H-016, same reasoning as the reject path) so a peer that
+  // has observed 0x01 can read a counter that already counts it. A
+  // later send/timeout failure is a delivery fault (tracked by the
+  // "handshake_failed" event), not a different decision.
+  accepts_++;
   const uint8_t accept = 0x01;
   if (!conn->socket.sendAll(&accept, 1, err)) {
     if (on_event_) on_event_("handshake_failed", "accept_send");
@@ -205,7 +219,6 @@ bool MediaServer::handshake(std::shared_ptr<Conn> conn) {
     return false;
   }
   if (on_event_) on_event_("handshake_accept", "");
-  accepts_++;
   return true;
 }
 

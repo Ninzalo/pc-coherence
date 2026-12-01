@@ -350,7 +350,8 @@ TEST(MediaKeyLifecycle, NewPairingSupersedesPreviousKey) {
     const auto r3 = read();
     ASSERT_TRUE(r3 && r3->kind == "pairing_result");
     const auto* pr = std::get_if<protocol::PairingResult>(&r3->payload);
-    ASSERT_TRUE(pr && pr->accepted) << "pairing rejected";
+    ASSERT_TRUE(pr && pr->accepted)
+        << "pairing rejected: " << (pr ? pr->error_code : std::string("null"));
     client.close();
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(2);

@@ -268,6 +268,66 @@ TEST(SessionAuth, NonceMismatchRejected) {
   EXPECT_NE(h.session->state(), app::SessionState::Paired);
 }
 
+TEST(SessionAuth, ChallengeNonceEqualsStoredNonceAcrossMsBoundary) {
+  // RW-H-016 regression: the pairing challenge must carry the SAME nonce the
+  // server verifies the client's echo against (the stored nonce_). The
+  // previous challengeReply() regenerated the nonce via
+  // makeChallengeNonce(nowMs()), so whenever the hello handler's nonce
+  // assignment and the challenge generation straddled a millisecond boundary
+  // (two nowMs() calls landing in different milliseconds), the challenge
+  // carried a DIFFERENT nonce than nonce_. The client echoed the challenge's
+  // nonce, which never matched nonce_, and pairing was rejected with
+  // invalid_code -- the load-dependent async-loopback timing flake observed
+  // in MediaKeyLifecycle.NewPairingSupersedesPreviousKey.
+  //
+  // Inject a clock that returns a DISTINCT value on every nowMs() call so the
+  // two nowMs() calls in the hello path are guaranteed to straddle a
+  // millisecond boundary. With the fix, the challenge reuses the stored
+  // nonce_ and pairing succeeds; with the bug, the nonces differ and pairing
+  // is rejected with invalid_code.
+  app::PairingHost host;
+  const uint64_t base = kT0;
+  host.beginEpoch(base);
+  const std::string code = host.currentCode();
+  ASSERT_EQ(code.size(), 6u);
+  uint64_t tick = 0;
+  app::SessionAuth session(
+      &host, "DESKTOP-PC",
+      [&base, &tick]() -> uint64_t { return base + tick++; });
+
+  proto::Envelope hello;
+  hello.kind = "hello";
+  proto::Hello h;
+  h.product_name = "macos-client";
+  h.app_version = "0.1.0";
+  hello.payload = h;
+  auto o1 = session.handle(hello);
+  std::string n;
+  for (const auto& e : o1) {
+    if (e.kind != "pairing_challenge") continue;
+    if (const auto* pc = std::get_if<proto::PairingChallenge>(&e.payload))
+      if (pc->challenge_nonce.has_value()) n = *pc->challenge_nonce;
+  }
+  ASSERT_FALSE(n.empty());
+
+  proto::Envelope attempt;
+  attempt.kind = "pairing_challenge";
+  proto::PairingChallenge pc;
+  pc.one_time_code = code;
+  pc.challenge_nonce = n;
+  pc.host_name = "DESKTOP-PC";
+  attempt.payload = pc;
+  auto o2 = session.handle(attempt);
+  ASSERT_EQ(o2.size(), 1u);
+  EXPECT_EQ(o2[0].kind, "pairing_result");
+  const auto* pr = std::get_if<proto::PairingResult>(&o2[0].payload);
+  ASSERT_NE(pr, nullptr);
+  EXPECT_TRUE(pr->accepted)
+      << "challenge nonce must equal the stored nonce_ (error="
+      << pr->error_code << ")";
+  EXPECT_EQ(session.state(), app::SessionState::Paired);
+}
+
 TEST(SessionAuth, PairingAttemptBeforeHelloIsInvalidState) {
   Harness h;
   auto out = h.session->handle(

@@ -218,6 +218,55 @@ net::MediaServer::NonceSource testNonce() {
   };
 }
 
+// 64-char lowercase hex -> 32 raw bytes; false on any malformed input.
+bool hexTo32(const std::string& hex, std::array<uint8_t, 32>& out) {
+  if (hex.size() != 64) return false;
+  auto val = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+  };
+  for (size_t i = 0; i < 32; i++) {
+    const int hi = val(hex[2 * i]);
+    const int lo = val(hex[2 * i + 1]);
+    if (hi < 0 || lo < 0) return false;
+    out[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+// Performs a §9.2 handshake against `port` under `key_hex` and returns
+// the result byte (0x00 reject / 0x01 accept), or 0xFF on
+// timeout/close. (RW-H-016 regression harness: lets one test drive a
+// handshake under an arbitrary key — e.g. a key the server does NOT
+// hold, to exercise the reject path — while MediaClient is fixed to
+// TestKeys::kKey for the accept path.) All waits are bounded.
+uint8_t doHandshake(uint16_t port, const std::string& key_hex) {
+  net::TcpSocket s;
+  std::string err;
+  if (!s.connectTo("127.0.0.1", port, err)) return 0xFF;
+  if (!s.setRecvTimeoutMs(3000, err)) return 0xFF;
+  uint8_t nonce16[16] = {0};
+  size_t got = 0;
+  while (got < sizeof(nonce16)) {
+    const std::int64_t rc = s.recvSome(nonce16 + got, sizeof(nonce16) - got, err);
+    if (rc <= 0) return 0xFF;
+    got += static_cast<size_t>(rc);
+  }
+  uint8_t msg[29];
+  std::memcpy(msg, "rwh-media-v1|", 13);
+  std::memcpy(msg + 13, nonce16, 16);
+  std::array<uint8_t, 32> kb{};
+  if (!hexTo32(key_hex, kb)) return 0xFF;
+  const auto mac = media::hmacSha256(kb.data(), 32, msg, 29);
+  if (!s.sendAll(mac.data(), mac.size(), err)) return 0xFF;
+  uint8_t r = 0xFF;
+  const std::int64_t rc = s.recvSome(&r, 1, err);
+  s.close();
+  if (rc != 1) return 0xFF;
+  return r;
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------ tests
@@ -403,6 +452,52 @@ TEST(MediaServerTest, StreamRemovedWhenNoLongerShared) {
          std::chrono::steady_clock::now() < deadline)
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   EXPECT_EQ(server.streamsRegistered(), 0u);
+  server.stop();
+}
+
+// RW-H-016 regression: the §9.2 diagnostic counters (handshakeAccepts /
+// handshakeRejects) must reflect the decision BEFORE the result byte
+// becomes observable to the peer. A peer that has just read the result
+// byte must be able to read a counter that already counts that decision
+// (happens-before via the socket: counter++ -> sendAll(result) -> the
+// peer's recv). The pre-fix ordering (sendAll(result) THEN counter++)
+// left a window in which the peer had already observed the byte but the
+// counter still read 0 — the async loopback timing flake:
+// handshakeAccepts()/handshakeRejects()==0, ~1/3 of Windows-runner full
+// suite runs (reproduced 3/10 targeted runs on base 1348998). This tight
+// loop hammers the window: on the old code it fails within a few
+// iterations; with the fix it is deterministic. No assertion is weakened
+// — the observed result byte is still asserted first, then the counter.
+TEST(MediaServerTest, CountersReflectDecisionBeforePeerObserves) {
+  media::StreamRegistry streams;
+  FixedShared shared;
+  ScriptedFrames frames({frame(0, true, 'a')});
+  TestKeys keys;
+  FakeAead aead;
+  net::MediaServer server(aead, streams, frames, keys, shared, testNonce());
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err));
+  const uint16_t port = server.port(err);
+
+  const std::string wrong_key(64, '0');  // a key the server does NOT hold
+  const int N = 25;
+  for (int i = 1; i <= N; ++i) {
+    // Accept handshake under the paired key: the peer observes 0x01.
+    MediaClient c_ok;
+    ASSERT_TRUE(c_ok.connect(port, err)) << "iteration " << i;
+    ASSERT_EQ(c_ok.handshake(), 0x01) << "iteration " << i;
+    // The peer just observed 0x01: the accept counter MUST already count
+    // it (no counter lag behind the observable result).
+    EXPECT_EQ(server.handshakeAccepts(), static_cast<uint64_t>(i))
+        << "accept counter lagged the observed result at iteration " << i;
+    // Reject handshake under a key the server does not hold: the peer
+    // observes 0x00.
+    ASSERT_EQ(doHandshake(port, wrong_key), 0x00) << "iteration " << i;
+    EXPECT_EQ(server.handshakeRejects(), static_cast<uint64_t>(i))
+        << "reject counter lagged the observed result at iteration " << i;
+  }
+  EXPECT_EQ(server.handshakeAccepts(), static_cast<uint64_t>(N));
+  EXPECT_EQ(server.handshakeRejects(), static_cast<uint64_t>(N));
   server.stop();
 }
 
