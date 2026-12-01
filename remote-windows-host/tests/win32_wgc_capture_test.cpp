@@ -926,7 +926,9 @@ TEST(WgcCaptureH264, LiveWgcEncodeToMediaChannel) {
                        RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
       }
       const std::int64_t n = sock.recvSome(hbuf + got, sizeof(hbuf) - got, err);
-      if (n <= 0) break;  // closed: stop collecting
+      if (n < 0) continue;  // recv TIMEOUT (idle channel): keep collecting
+                            // (deadline-bounded) — a timeout is NOT a close
+      if (n == 0) break;  // peer closed: stop collecting
       got += static_cast<size_t>(n);
       if (got == sizeof(hbuf)) have_header = true;
     }
@@ -943,7 +945,8 @@ TEST(WgcCaptureH264, LiveWgcEncodeToMediaChannel) {
       if (std::chrono::steady_clock::now() >= collect_deadline) break;
       const std::int64_t n =
           sock.recvSome(ct.data() + got, h.payload_len - got, err);
-      if (n <= 0) break;
+      if (n < 0) continue;  // recv timeout: keep collecting (bounded)
+      if (n == 0) break;  // peer closed
       got += static_cast<size_t>(n);
       if (got == h.payload_len) have_ct = true;
     }
