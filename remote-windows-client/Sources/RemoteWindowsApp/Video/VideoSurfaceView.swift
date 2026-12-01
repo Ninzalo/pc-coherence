@@ -1,6 +1,7 @@
 import AppKit
-import Metal
 import CoreVideo
+import Metal
+import RemoteWindowsCore
 
 /// One real NSWindow per host `window_id`, hosting a `CAMetalLayer` and
 /// (when a Metal device exists) a `CVMetalTextureCache` for the
@@ -13,7 +14,7 @@ import CoreVideo
 /// Xcode/CLT-free; on machines with no Metal device (headless) the
 /// surface still exists but presents nothing — pixel output is
 /// environment-dependent, construction is always real.
-final class VideoSurfaceView {
+final class VideoSurfaceView: VideoFrameSink {
     let window: NSWindow
     let layer: CAMetalLayer
     /// Nil when no Metal device is available (headless) — then

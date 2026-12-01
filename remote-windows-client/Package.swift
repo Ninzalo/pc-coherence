@@ -44,5 +44,21 @@ let package = Package(
                 .swiftLanguageMode(.v5),
             ],
         ),
+        // Headless media decode probe (task RW-C-006, role C-CONNECTION):
+        // connects to a REAL host (signaling pairing or a pre-derived
+        // session key), receives the section-9 media channel, decodes H.264
+        // through the shared production `VideoPipeline` (decode-only, no
+        // GUI), and reports machine-parseable decode metrics. `--loopback`
+        // proves the decode path against an in-process fake media server
+        // with an embedded H.264 fixture (no real host required — the real
+        // LAN E2E is separately HUMAN-gated on WGC consent).
+        .executableTarget(
+            name: "RemoteWindowsMediaProbe",
+            dependencies: ["RemoteWindowsCore"],
+            path: "Sources/RemoteWindowsMediaProbe",
+            swiftSettings: [
+                .swiftLanguageMode(.v5),
+            ],
+        ),
     ],
 )

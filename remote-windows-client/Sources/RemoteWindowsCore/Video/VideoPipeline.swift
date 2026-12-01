@@ -1,11 +1,30 @@
-import AppKit
+import Foundation
 import CoreMedia
+import CoreVideo
 import VideoToolbox
+
+/// Decode-side sink for decoded pixels (task RW-C-006). The GUI app's
+/// `VideoSurfaceView` (App target, NSWindow + CAMetalLayer) conforms to
+/// this; the headless `RemoteWindowsMediaProbe` passes `nil` — decode
+/// and counter accounting run without any display (the
+/// `VTDecompressionSession` is display-independent).
+public protocol VideoFrameSink: AnyObject {
+    /// Present one decoded pixel buffer (main thread).
+    func present(pixelBuffer: CVPixelBuffer)
+    /// Release the sink's resources (main thread).
+    func close()
+}
 
 /// Per-stream H.264 decode (PROTOCOL §9.1/§9.5): one
 /// `VTDecompressionSession` per `window_id`, fed with the decrypted
 /// H.264 NAL payloads delivered by `MediaChannel`, rendered through the
-/// stream's `VideoSurfaceView`.
+/// stream's `VideoFrameSink`.
+///
+/// Lives in `RemoteWindowsCore` (moved from the App target by RW-C-006)
+/// so the headless `RemoteWindowsMediaProbe` executable can reuse the
+/// exact production decode pipeline without GUI coupling. Display-
+/// independent: pixel presentation is delegated to the sink; with a
+/// `nil` sink the pipeline decodes and counts only.
 ///
 /// The wire payload is Annex-B (start-code delimited) NAL units. The
 /// Host's first packet on a stream MUST be a keyframe (§9.5); the
@@ -32,9 +51,9 @@ import VideoToolbox
 ///
 /// Content policy: frame payloads are never logged; only counters
 /// (decoded/dropped/decode-error) and stream IDs are tracked.
-/// Decoded pixels are delivered on the main thread (AppKit).
-/// Pixel output itself is environment-dependent (NOT RUN headless).
-final class VideoPipeline {
+/// Decoded pixels are delivered on the main thread.
+public final class VideoPipeline {
+    /// One stream's decode state + counters.
     final class StreamSession {
         let windowID: String
         var session: VTDecompressionSession?
@@ -60,53 +79,93 @@ final class VideoPipeline {
         }
     }
 
+    /// Snapshot of one stream's decode counters (RW-C-006: exposed so
+    /// the headless probe can report them; content-free by design —
+    /// counters only, no pixels, no payloads).
+    public struct StreamMetrics: Equatable {
+        public let windowID: String
+        public var decodedFrameCount: UInt64
+        public var droppedFrameCount: UInt64
+        public var decodeErrorCount: UInt64
+
+        public init(windowID: String, decodedFrameCount: UInt64,
+                    droppedFrameCount: UInt64, decodeErrorCount: UInt64) {
+            self.windowID = windowID
+            self.decodedFrameCount = decodedFrameCount
+            self.droppedFrameCount = droppedFrameCount
+            self.decodeErrorCount = decodeErrorCount
+        }
+    }
+
     private let lock = NSLock()
     private var sessions: [String: StreamSession] = [:]
-    private var surfaces: [String: VideoSurfaceView] = [:]
+    private var sinks: [String: VideoFrameSink] = [:]
 
-    init() {}
+    public init() {}
+
+    // MARK: Public counters (RW-C-006)
+
+    /// Number of registered streams.
+    public var registeredStreamCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return sessions.count
+    }
+
+    /// One metrics snapshot per registered window, sorted by windowID.
+    /// Safe to call from any thread (snapshot under the pipeline lock).
+    public func metrics() -> [StreamMetrics] {
+        lock.lock(); defer { lock.unlock() }
+        return sessions.values
+            .sorted { $0.windowID < $1.windowID }
+            .map { StreamMetrics(windowID: $0.windowID,
+                                 decodedFrameCount: $0.decodedFrameCount,
+                                 droppedFrameCount: $0.droppedFrameCount,
+                                 decodeErrorCount: $0.decodeErrorCount) }
+    }
 
     // MARK: Stream lifecycle
 
     /// Register (or re-register) a stream: frees any previous session
     /// for the window (re-registration = fresh decode state, §9.5) and
-    /// opens the surface. A re-announce (e.g. window resize) replaces
-    /// the surface — the old window is closed, never leaked.
+    /// installs the presentation sink. `nil` sink = decode-only (the
+    /// headless probe): counters still update, nothing is presented.
+    /// A re-announce (e.g. window resize) replaces the sink — the old
+    /// one is closed, never leaked.
     @discardableResult
-    func register(windowID: String, surface: VideoSurfaceView) -> Bool {
+    public func register(windowID: String, surface: VideoFrameSink? = nil) -> Bool {
         lock.lock()
         let existing = sessions[windowID]
         let session = existing ?? StreamSession(windowID: windowID)
         if existing == nil { sessions[windowID] = session }
-        let oldSurface = surfaces[windowID]
-        surfaces[windowID] = surface
+        let oldSink = sinks[windowID]
+        sinks[windowID] = surface
         lock.unlock()
         if let existing { releaseSession(existing) }
-        if let oldSurface, oldSurface !== surface { oldSurface.close() }
+        if let oldSink, oldSink !== surface { oldSink.close() }
         return true
     }
 
     /// Remove a stream: release the `VTDecompressionSession` and the
-    /// surface (idempotent).
-    func remove(windowID: String) {
+    /// sink (idempotent).
+    public func remove(windowID: String) {
         lock.lock()
         let session = sessions.removeValue(forKey: windowID)
-        let surface = surfaces.removeValue(forKey: windowID)
+        let sink = sinks.removeValue(forKey: windowID)
         lock.unlock()
         releaseSession(session)
-        surface?.close()
+        sink?.close()
     }
 
     /// Release every stream (signaling disconnect/reset).
-    func removeAll() {
+    public func removeAll() {
         lock.lock()
         let toRelease = Array(sessions.values)
         sessions.removeAll()
-        let surfaceList = Array(surfaces.values)
-        surfaces.removeAll()
+        let sinkList = Array(sinks.values)
+        sinks.removeAll()
         lock.unlock()
         for session in toRelease { releaseSession(session) }
-        for surface in surfaceList { surface.close() }
+        for sink in sinkList { sink.close() }
     }
 
     /// Release one stream's VideoToolbox objects (takes the lock).
@@ -121,8 +180,8 @@ final class VideoPipeline {
     // MARK: Feed (called on the main thread, from MediaChannel.onFrame)
 
     /// Feed one decrypted H.264 Annex-B access unit to the stream.
-    func feed(windowID: String, payload: Data, isKeyframe: Bool,
-              frameSeq: UInt32) {
+    public func feed(windowID: String, payload: Data, isKeyframe: Bool,
+                     frameSeq: UInt32) {
         lock.lock()
         guard let session = sessions[windowID] else {
             lock.unlock()
@@ -311,15 +370,15 @@ final class VideoPipeline {
 
     // MARK: Result routing (main thread)
 
-    private func noteDecode(windowID: String, pixelBuffer: CVImageBuffer?,
+    private func noteDecode(windowID: String, pixelBuffer: CVPixelBuffer?,
                             dropped: Bool, isError: Bool) {
         lock.lock()
-        let surface = surfaces[windowID]
+        let sink = sinks[windowID]
         let session = sessions[windowID]
         session?.noteDecodedOrNothing(dropped: dropped, isError: isError)
         lock.unlock()
         guard !dropped, !isError, let pixelBuffer else { return }
-        surface?.present(pixelBuffer: pixelBuffer)
+        sink?.present(pixelBuffer: pixelBuffer)
     }
 
     // MARK: NAL parsing (test surface)
@@ -336,12 +395,21 @@ final class VideoPipeline {
     static func parseNalUnits(_ payload: Data) -> ParsedNAL {
         var result = ParsedNAL(hasIDR: false)
         var bytes = [UInt8](payload)
-        // Normalize 4-byte start codes (0x00000001) to 3-byte (0x000001).
-        if let idx = bytes.indices.first(where: { i in
-            i + 3 < bytes.count && bytes[i] == 0 && bytes[i + 1] == 0
-                && bytes[i + 2] == 0 && bytes[i + 3] == 1
-        }) {
-            bytes.remove(at: idx + 2)
+        // Normalize EVERY 4-byte start code (0x00000001) to 3-byte
+        // (0x000001): the 3-byte scan below matches the LAST 3 bytes of
+        // a 4-byte code, which would otherwise leave the code's leading
+        // zero inside the preceding NAL — corrupting the SPS/PPS the
+        // format description is built from (the host's encoder emits
+        // 4-byte start codes; RW-C-006). Emulation prevention makes an
+        // in-band 0x00000001 impossible, so every occurrence is a
+        // genuine start code.
+        var scan = 0
+        while scan + 3 < bytes.count {
+            if bytes[scan] == 0 && bytes[scan + 1] == 0
+                && bytes[scan + 2] == 0 && bytes[scan + 3] == 1 {
+                bytes.remove(at: scan + 2)
+            }
+            scan += 1
         }
         var current: [UInt8]?
         var type: UInt8 = 0
