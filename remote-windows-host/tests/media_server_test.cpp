@@ -141,7 +141,12 @@ std::array<uint8_t, 32> keyBytes() {
 class MediaClient {
  public:
   bool connect(uint16_t port, std::string& err) {
-    return sock_.connectTo("127.0.0.1", port, err);
+    const bool ok = sock_.connectTo("127.0.0.1", port, err);
+    // A bounded receive (readExact's deadline only applies BETWEEN
+    // recvSome calls; without SO_RCVTIMEO a silent server blocks the
+    // first call forever — the live client sets this too).
+    if (ok && !sock_.setRecvTimeoutMs(1000, err)) return false;
+    return ok;
   }
   // Returns the handshake result byte (0x00 reject / 0x01 accept), or
   // 0xFF on timeout/close.
@@ -426,6 +431,97 @@ TEST(LatestFrameStoreTest, DropObsoleteKeepsOneFramePerWindow) {
   store.onEncoderError(ScriptedFrames::kWin, "test_reason");
   EXPECT_EQ(store.errorTotal(), 1u);
   EXPECT_EQ(store.firstError(), "test_reason");
+}
+
+// T2-DEBUG-2 (RW-H-014): portable store+gate harness for the LIVE
+// push-loop 0-packets defect. Drives the REAL LatestFrameStore + the
+// REAL MediaServer push loop with a synthetic feed that models the
+// production encoder's MEASURED behavior (PacedMfH264Encoder: keyframes
+// only at batch boundaries, frame_seq restarts at 0 on every batch
+// re-establish) and the live timing (the capture/encoder pipeline runs
+// BEFORE the media client connects — in production shareWindow() starts
+// the session, the media handshake comes later).
+//
+// MEASURED (2026-12-01, macOS): with the store's latest() slot holding
+// a non-keyframe at connect time, the §9.5 gate waits for the next
+// keyframe to BECOME the latest — the first packet is only delivered
+// when batch 2's boundary keyframe arrives. §9.5 + the resync contract
+// require exactly that: a keyframe IS delivered, first, in bounded time.
+// Bounded waits throughout (the client socket has a bounded receive,
+// mirroring the live client).
+TEST(MediaServerTest, RealStoreEncoderLikeFeedFirstPacketKeyframe) {
+  media::StreamRegistry streams;
+  FixedShared shared;
+  app::LatestFrameStore store;  // the REAL drop-obsolete store
+  TestKeys keys;
+  FakeAead aead;
+  net::MediaServer server(aead, streams, store, keys, shared, testNonce());
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err));
+  const uint16_t port = server.port(err);
+
+  std::thread feed_thread([&] {
+    // Batch 1 (BEFORE the client connects, as in production): kf(0)
+    // then non-keyframes, ~30ms apart (the live encoder's measured
+    // 1-2 fps order). By the time the client connects, the drop-
+    // obsolete latest() slot holds a NON-keyframe — batch 1's IDR was
+    // overwritten between ticks (the measured 0-packets mode: the §9.5
+    // gate starves until the next batch-boundary keyframe becomes the
+    // latest frame).
+    store.onEncodedFrame(frame(0, true, 'a'));
+    store.onEncodedFrame(frame(1, false, 'a'));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    store.onEncodedFrame(frame(2, false, 'a'));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    store.onEncodedFrame(frame(3, false, 'a'));
+  });
+  feed_thread.join();
+
+  // Connect AFTER batch 1 (the live ordering), once the push loop has
+  // ticked against a non-keyframe latest.
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
+  MediaClient c;
+  ASSERT_TRUE(c.connect(port, err));
+  ASSERT_EQ(c.handshake(), 0x01);
+
+  // Batch 2 (MFT re-establish: frame_seq restarts at 0, fresh IDR with
+  // in-band SPS/PPS — the §9.5 resync point the gate waits for), fed
+  // while the client collects.
+  std::thread feed2([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    store.onEncodedFrame(frame(0, true, 'b'));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    store.onEncodedFrame(frame(1, false, 'b'));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    store.onEncodedFrame(frame(2, false, 'b'));
+  });
+
+  // Collect a few packets (bounded): the first MUST be a keyframe
+  // (§9.5), even though the store's latest slot held a non-keyframe
+  // at connect time.
+  media::MediaHeader h;
+  std::vector<uint8_t> pt;
+  bool first = true;
+  bool first_was_keyframe = false;
+  int au = 0;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (au < 3 && std::chrono::steady_clock::now() < deadline) {
+    if (!c.readPacket(h, pt)) break;
+    au++;
+    if (first) {
+      first = false;
+      first_was_keyframe = (h.flags & media::kFlagKeyframe) != 0;
+    }
+  }
+  feed2.join();
+  EXPECT_GE(au, 1)
+      << "no packet on the media channel: the drop-obsolete store + "
+         "§9.5 gate starved (live 0-packets mode)";
+  EXPECT_TRUE(first_was_keyframe)
+      << "PROTOCOL §9.5: the first packet MUST be a keyframe even when "
+         "the encoder started before the client connected";
+  server.stop();
 }
 
 TEST(PairedKeyStoreTest, RefcountsAndTransitions) {

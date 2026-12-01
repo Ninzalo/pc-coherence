@@ -1,11 +1,21 @@
 #include "app/LatestFrameStore.hpp"
 
+#include <cstdio>
+
 namespace remotewindows::app {
 
 void LatestFrameStore::onEncodedFrame(const core::EncodedFrame& frame) {
   std::lock_guard<std::mutex> lk(mu_);
   encoded_total_++;
   latest_[frame.window_id] = frame;  // drop-obsolete: one frame per window
+  // TEMP (T2-DEBUG-2, remove before merge): structured write log —
+  // the keyframe flag + frame_seq per write (drop-point measurement).
+  std::fprintf(stderr, "[STOREDIAG] win=%s seq=%llu kf=%d total=%llu\n",
+               frame.window_id.c_str(),
+               static_cast<unsigned long long>(frame.frame_seq),
+               frame.keyframe ? 1 : 0,
+               static_cast<unsigned long long>(encoded_total_));
+  std::fflush(stderr);
 }
 
 void LatestFrameStore::onEncoderError(const std::string& window_id,
