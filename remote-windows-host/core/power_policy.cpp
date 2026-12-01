@@ -5,8 +5,9 @@
 
 namespace remotewindows::core {
 
-PowerController::PowerController(PowerExecutor executor)
-    : executor_(std::move(executor)) {}
+PowerController::PowerController(PowerExecutor executor,
+                                 PrivilegeChecker* privilege)
+    : executor_(std::move(executor)), privilege_(privilege) {}
 
 PowerOutcome PowerController::request(const PowerRequest& req,
                                       std::string& error_code,
@@ -26,6 +27,18 @@ PowerOutcome PowerController::request(const PowerRequest& req,
     error_code = "not_authorized";
     safe_message = "Client is not authorized for power control";
     return PowerOutcome::DENIED;
+  }
+  if (privilege_) {
+    // FR-08 / ADR-0004: SE_SHUTDOWN_NAME gate. Runs only for a
+    // paired+authorized+valid request (no privilege-state leak to
+    // unpaired clients). Insufficient privilege => typed DENIED; the
+    // executor is NEVER invoked and nothing escalates (no UAC/runas).
+    std::string priv_err;
+    if (!privilege_->hasShutdownPrivilege(priv_err)) {
+      error_code = priv_err.empty() ? "privilege_denied" : priv_err;
+      safe_message = "The host does not have shutdown privilege";
+      return PowerOutcome::DENIED;
+    }
   }
   if (!executor_.execute) {
     error_code = "no_executor";

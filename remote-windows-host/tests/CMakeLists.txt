@@ -16,6 +16,7 @@ set(RWH_TESTS
   input_test
   pairing_test
   power_policy_test
+  power_adapter_test
   authorization_test
   framing_test
   signaling_e2e_test
@@ -156,6 +157,22 @@ if(WIN32)
     GTest::gtest_main
     Threads::Threads)
   gtest_discover_tests(win32_h264_encoder_test DISCOVERY_TIMEOUT 30)
+endif()
+
+# Win32 power adapter smoke test (RW-H-015, H-POWER, FR-08). Created
+# ONLY on Windows: win32/power/*.cpp (and this test) must NOT compile
+# on macOS. SAFETY: constructs the real adapters and runs the privilege
+# check (a token query on the test process only) but NEVER invokes a
+# real power action — the request flow is covered by the portable
+# power_adapter_test with a mocked executor.
+if(WIN32)
+  add_executable(win32_power_smoke_test win32_power_smoke_test.cpp)
+  target_link_libraries(win32_power_smoke_test PRIVATE
+    rwh_win32_power
+    GTest::gtest
+    GTest::gtest_main
+    Threads::Threads)
+  gtest_discover_tests(win32_power_smoke_test DISCOVERY_TIMEOUT 30)
 endif()
 
 # Win32 production-path media integration test (RW-H-014, H-FOUND).

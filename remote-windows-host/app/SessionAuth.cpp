@@ -6,6 +6,7 @@
 
 #include "app/Logger.hpp"
 #include "core/catalog_service.hpp"
+#include "core/power_service.hpp"
 
 namespace remotewindows::app {
 
@@ -253,9 +254,18 @@ std::vector<protocol::Envelope> SessionAuth::controlReply(
     if (const auto* sp =
             std::get_if<protocol::SystemPowerRequest>(&in.payload))
       spr.action = sp->action;
-    spr.state = protocol::PowerResultState::DENIED;
-    spr.error_code = paired ? "not_implemented" : "not_paired";
-    spr.safe_message = safeMessageFor(spr.error_code);
+    if (paired && services_ && services_->power) {
+      // RW-H-015 (FR-08): the typed power adapter — on Windows this is
+      // the real path (SE_SHUTDOWN_NAME gate, then SetSuspendState /
+      // InitiateSystemShutdownExW behind the injected executor). It
+      // validates the enum (SLEEP/SHUTDOWN only), never auto-retries,
+      // and reports accepted/denied/failed (ADR-0004).
+      spr = services_->power->handleRequest(spr.action, /*paired=*/true);
+    } else {
+      spr.state = protocol::PowerResultState::DENIED;
+      spr.error_code = paired ? "not_implemented" : "not_paired";
+      spr.safe_message = safeMessageFor(spr.error_code);
+    }
     out.payload = spr;
     return {out};
   }
@@ -478,6 +488,23 @@ bool SignalingSessionHandler::onEnvelope(net::Connection& c,
           fields.push_back({"state", protocol::launchStateName(lr->state)});
           if (!lr->error_code.empty())
             fields.push_back({"error", lr->error_code});
+        }
+    } else if (e.kind == "system_power_request" &&
+               session->state() == SessionState::Paired) {
+      // RW-H-015: typed power result. Stable fields only (action enum
+      // name, result state, error code) — never typed text or OS error
+      // detail.
+      event = "session.power";
+      if (const auto* req =
+              std::get_if<protocol::SystemPowerRequest>(&e.payload))
+        fields.push_back({"action", protocol::powerActionName(req->action)});
+      if (!replies.empty() && replies[0].kind == "system_power_result")
+        if (const auto* r =
+                std::get_if<protocol::SystemPowerResult>(&replies[0].payload)) {
+          fields.push_back(
+              {"state", protocol::powerResultStateName(r->state)});
+          if (!r->error_code.empty())
+            fields.push_back({"error", r->error_code});
         }
     } else if (isGatedControlKind(e.kind) &&
                session->state() != SessionState::Paired) {

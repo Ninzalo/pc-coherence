@@ -33,12 +33,15 @@
 #include "app/PacedMfH264Encoder.hpp"
 #include "app/Win32Env.hpp"
 #include "core/capture_session_manager.hpp"
+#include "core/power_service.hpp"
 #include "core/window_registry.hpp"
 #include "media/aead_cng.hpp"
 #include "win32/catalog/StartMenuSource.hpp"
 #include "win32/catalog/Win32Launcher.hpp"
 #include "win32/catalog/Win32ProcessProbe.hpp"
 #include "win32/capture/WgcCaptureSource.hpp"
+#include "win32/power/Win32PowerAction.hpp"
+#include "win32/power/Win32PrivilegeChecker.hpp"
 #include "win32/windows/Win32WindowSource.hpp"
 #endif
 
@@ -502,7 +505,18 @@ int AppController::runGui(const Options& opts) {
   win32::Win32ProcessProbe probe;
   core::CatalogService catalog(&start_menu_source);
   core::LaunchService launch(catalog, &launcher, &probe);
+  // RW-H-015 (FR-08): the real typed power path — SE_SHUTDOWN_NAME gate
+  // (Win32PrivilegeChecker) + the documented Win32 power actions
+  // (Win32PowerAction: SetSuspendState / InitiateSystemShutdownExW),
+  // behind the portable adapter. The adapter never auto-retries and is
+  // only reached by a paired client (PROTOCOL §6/§10, ADR-0004).
+  // Declared before `services`/the handler so it outlives both.
+  win32::Win32PrivilegeChecker power_privilege;
+  win32::Win32PowerAction power_action;
+  core::PowerService power(
+      core::PowerService::Config{power_action.executor(), &power_privilege});
   ControlServices services{&catalog, &launch};
+  services.power = &power;
   // catalog.ready: entry count + revision + duration_ms ONLY — never
   // names or paths (structured log discipline).
   const auto t0 = std::chrono::steady_clock::now();
@@ -811,6 +825,11 @@ int AppController::runSelftest(const Options& opts) {
   core::CatalogService catalog(&fake_source);
   core::LaunchService launch(catalog, &fake_launcher, &fake_probe);
   ControlServices services{&catalog, &launch};
+  // RW-H-015: the selftest deliberately does NOT wire a power service —
+  // it must stay safe on any machine (incl. non-interactive SSH runner
+  // sessions); a real power path is never reachable from the selftest.
+  // The handler answers a paired power request with the legacy
+  // placeholder (DENIED not_implemented) while power is null.
 
   // RW-H-014: the paired-session-key store the media channel (step 10)
   // verifies §9.2 handshakes against; the handler acquires the derived

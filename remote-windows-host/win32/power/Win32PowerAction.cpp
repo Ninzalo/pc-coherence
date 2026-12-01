@@ -1,0 +1,78 @@
+
+#include "win32/power/Win32PowerAction.hpp"
+
+#ifndef _WIN32
+#error "Win32PowerAction is a Windows-only adapter (rwh_win32_power)"
+#endif
+
+// Portable core headers must precede the Win32 environment include so
+// their guards protect them from win*.h macro collisions (Win32Env.hpp
+// list). Win32PowerAction.hpp already includes the core header; keep
+// that order stable.
+#include "app/Win32Env.hpp"
+
+#include <power.h>  // SetSuspendState (not pulled in by <windows.h>)
+
+namespace remotewindows::win32 {
+
+namespace {
+
+std::string apiFailedCode() {
+  return "api_failed:" + std::to_string(::GetLastError());
+}
+
+// SLEEP: the documented API. hibernate=FALSE, forceCritical=FALSE,
+// wakeWhenSuspended=FALSE (PROTOCOL: typed sleep, no extra semantics).
+// Documented quirk (SetSuspendState, MSDN): the call may return FALSE
+// while the state transition is still being initiated; a FALSE with
+// GetLastError()==ERROR_SUCCESS is therefore treated as accepted.
+PowerCallResult sleepCall() {
+  PowerCallResult r;
+  const BOOL ok = SetSuspendState(FALSE, FALSE, FALSE);
+  const DWORD e = ::GetLastError();
+  r.ok = (ok == TRUE) || (ok == FALSE && e == ERROR_SUCCESS);
+  if (!r.ok) r.error_code = apiFailedCode();
+  return r;
+}
+
+// SHUTDOWN: the documented API (InitiateSystemShutdownExW):
+//   - lpMachineName  = nullptr (this machine)
+//   - lpMessage      = fixed, static, secret-free
+//   - uTimeout       = 10 s grace
+//   - bForceApps     = FALSE  (shutdown never force-closes apps by
+//                           default — PROTOCOL §10; a future force flag
+//                           would require a protocol change, ADR-0004)
+//   - bReboot        = FALSE
+//   - dwReason       = planned (shutdown-event-tracker logging)
+PowerCallResult shutdownCall() {
+  PowerCallResult r;
+  const BOOL ok = InitiateSystemShutdownExW(
+      nullptr,
+      L"RemoteWindows Host: shutdown requested by a paired client",
+      10, FALSE, FALSE,
+      SHTDN_REASON_PLANNED | SHTDN_REASON_MAJOR_OTHER |
+          SHTDN_REASON_MINOR_MAINTENANCE);
+  r.ok = (ok == TRUE);
+  if (!r.ok) r.error_code = apiFailedCode();
+  return r;
+}
+
+}  // namespace
+
+PowerCallResult Win32PowerAction::sleep() { return sleepCall(); }
+
+PowerCallResult Win32PowerAction::shutdown() { return shutdownCall(); }
+
+core::PowerExecutor Win32PowerAction::executor() {
+  Win32PowerAction* self = this;
+  return [self](core::PowerAction action, std::string& error_code) {
+    // Exactly one OS call per request — the adapter never retries
+    // (duplicate power actions are dangerous; ADR-0004).
+    const PowerCallResult r =
+        (action == core::PowerAction::SLEEP) ? self->sleep() : self->shutdown();
+    error_code = r.error_code;
+    return r.ok;
+  };
+}
+
+}  // namespace remotewindows::win32

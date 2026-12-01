@@ -30,6 +30,7 @@
 namespace remotewindows::core {
 class CatalogService;
 class LaunchService;
+class PowerService;  // RW-H-015 (FR-08): typed SYSTEM_POWER_REQUEST adapter
 }
 
 namespace remotewindows::app {
@@ -53,6 +54,10 @@ const char* sessionStateName(SessionState s);
 struct ControlServices {
   core::CatalogService* catalog = nullptr;
   core::LaunchService* launch = nullptr;
+  // RW-H-015 (FR-08): the typed power adapter. nullptr = legacy
+  // placeholder (not_implemented for a paired client) so all
+  // pre-injection behavior stays byte-identical.
+  core::PowerService* power = nullptr;
 };
 
 

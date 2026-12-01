@@ -11,9 +11,11 @@
 #include <functional>
 #include <string>
 
+#include "core/power_privilege.hpp"
+
 namespace remotewindows::core {
 
-enum class PowerAction { SLEEP = 1, SHUTDOWN = 2 };
+enum class PowerAction { UNSPECIFIED = 0, SLEEP = 1, SHUTDOWN = 2 };
 
 enum class PowerOutcome {
   ACCEPTED = 1,   // action will proceed (sleep/shutdown are async)
@@ -36,8 +38,16 @@ struct PowerExecutor {
 
 class PowerController {
  public:
-  explicit PowerController(PowerExecutor executor);
-  // Validates pairing/authorization and the enum, then dispatches.
+  // `privilege` (FR-08 / ADR-0004, optional): the SE_SHUTDOWN_NAME gate.
+  // When set, it runs AFTER the pairing/authorization/enum checks and
+  // BEFORE the executor; insufficient privilege => DENIED and the
+  // executor is never invoked. nullptr = no gate (legacy behavior,
+  // unchanged).
+  PowerController(PowerExecutor executor, PrivilegeChecker* privilege);
+  explicit PowerController(PowerExecutor executor)
+      : PowerController(std::move(executor), nullptr) {}
+  // Validates pairing/authorization and the enum, checks the privilege
+  // gate, then dispatches.
   // NEVER retries: a timeout upstream must report unknown, not resend
   // (PROTOCOL §5.2).
   PowerOutcome request(const PowerRequest& req, std::string& error_code,
@@ -45,6 +55,7 @@ class PowerController {
   uint32_t requestCount() const;
  private:
   PowerExecutor executor_;
+  PrivilegeChecker* privilege_ = nullptr;
   uint32_t request_count_ = 0;
 };
 

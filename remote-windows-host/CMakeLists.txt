@@ -30,6 +30,7 @@ add_library(rwh_core STATIC
   core/input.cpp
   core/pairing.cpp
   core/power_policy.cpp
+  core/power_service.cpp
   core/authorization.cpp
   core/capture_gate.cpp
   core/capture_session_manager.cpp)
@@ -119,6 +120,20 @@ if(WIN32)
                         ole32 oleaut32)
 endif()
 
+# Win32 power adapter (RW-H-015, H-POWER, FR-08): the documented
+# SetSuspendState / InitiateSystemShutdownExW path behind the portable
+# core::PowerExecutor seam + the SE_SHUTDOWN_NAME token gate. Windows-
+# only: there is no macOS port of this target (NOT RUN on macOS by
+# design). Unit tests NEVER invoke the real power actions (mock
+# executor) — see tests/win32_power_smoke_test.cpp for the safety
+# contract.
+if(WIN32)
+  add_library(rwh_win32_power STATIC
+    win32/power/Win32PrivilegeChecker.cpp
+    win32/power/Win32PowerAction.cpp)
+  target_link_libraries(rwh_win32_power PUBLIC rwh_core advapi32)
+endif()
+
 # Windows Host application shell (H-FOUND, plan section 4.1). Console
 # subsystem (selftest output must be capturable by the build/test runner);
 # Win32 + .rc resources, MSVC only.
@@ -138,7 +153,7 @@ if(WIN32)
   # (rwh_media: framing/keys/registry/AeadCng).
   target_link_libraries(rwh-host PRIVATE
     rwh_network rwh_media rwh_win32_catalog rwh_win32_capture
-    rwh_win32_video rwh_win32_windows bcrypt shell32 user32)
+    rwh_win32_video rwh_win32_windows rwh_win32_power bcrypt shell32 user32)
 endif()
 
 enable_testing()
