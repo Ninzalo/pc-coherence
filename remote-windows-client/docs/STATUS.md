@@ -1,9 +1,9 @@
 # macOS Client — STATUS
 
 Last updated: 2026-12-01 (RW-C-005 C-CONNECTION §9.4 GCM nonce-counter fix —
-905/905 Swift checks verified on `agent/C-CONNECTION/RW-C-005`, branch not
-yet merged; last merged-main verification: RW-C-004 @ `8e812ae9`, 887/887,
-2026-11-27).
+fast-forward-merged to main @ `70b28656`; on merged main `swift build`
+exit 0 + 905/905 Swift checks (14 suites, 0 failures); previous
+merged-main verification: RW-C-004 @ `8e812ae9`, 887/887, 2026-11-27).
 
 ## Implemented and verified
 
@@ -28,8 +28,8 @@ yet merged; last merged-main verification: RW-C-004 @ `8e812ae9`, 887/887,
 
 ## Last successful build (this tree, Mac mini)
 
-Branch verification (RW-C-005, PRE-MERGE — `agent/C-CONNECTION/RW-C-005`,
-base main @ `49e08ec`):
+Commands (merged main @ `70b28656`, main checkout, fast-forward-merged
+2026-12-01 from `agent/C-CONNECTION/RW-C-005`, base `49e08ec`):
 ```
 cd remote-windows-client
 swift build
@@ -37,14 +37,16 @@ swift run RemoteWindowsAppTests        # 905 checks, exit 0
 ```
 Result: 2026-12-01, macOS 27.2.1, Swift 6.4.2 (Command Line Tools —
 no full Xcode), SwiftPM. Build clean (exit 0).
-**905/905 test checks PASSED, 0 failures** (exit 0) — 887 baseline +
-18 new checks in `MediaStreamSuite.frameSeqRestartAtBatchBoundary`
-(RW-C-005 regression). The branch is NOT merged to main (separate
-integration task); the merged-main record below remains authoritative
-for main.
+**905/905 test checks PASSED on the merged main revision, 0 failures**
+(exit code 0) — 887 baseline + 18 new checks in
+`MediaStreamSuite.frameSeqRestartAtBatchBoundary` (RW-C-005 regression).
+(`swift test` exits 1 "no tests found" under this CLT — expected, the
+custom runner above is the verification path.) Host cross-check on the
+same day: `ctest --test-dir remote-windows-host/build` 206/206 passed
+(client-only change; no host-tree or protocol file touched).
 
-Commands (merged main @ `8e812ae9`, main checkout, integrated 2026-11-27
-from `agent/C-INPUT/RW-C-004`, base `cccd7f5`):
+Historical record (merged main @ `8e812ae9`, main checkout, integrated
+2026-11-27 from `agent/C-INPUT/RW-C-004`, base `cccd7f5`):
 ```
 cd remote-windows-client
 swift build
