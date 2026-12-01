@@ -102,7 +102,7 @@ enum MediaAeadSuite {
                 harness.expectEqual(error, .shortInput(length: 10))
             }
         },
-        .case("streamCipherCounterAndFrameSeqOpen") {
+        .case("streamCipherCounterAndExplicitOpen") {
             let key = MediaTestVectors.hex(
                 "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
             let prefix = Data(repeating: 0x5A, count: MediaFraming.noncePrefixBytes)
@@ -116,14 +116,15 @@ enum MediaAeadSuite {
                            "counter must advance per frame")
             harness.expectEqual(first.count, plain.count + MediaFraming.gcmTagBytes)
             harness.expectEqual(cipher.nextFrameCounter, 2)
-            // The receive side opens with the header's frame_seq.
-            let opened0 = try cipher.open(first, frameSeq: 0)
+            // The receive side opens with the sender's per-connection
+            // packet counter.
+            let opened0 = try cipher.open(first, counter: 0)
             harness.expectEqual(opened0, plain)
-            let opened1 = try cipher.open(second, frameSeq: 1)
+            let opened1 = try cipher.open(second, counter: 1)
             harness.expectEqual(opened1, plain)
-            // A wrong frame_seq is a GCM authentication failure.
+            // A wrong counter is a GCM authentication failure.
             do {
-                _ = try cipher.open(first, frameSeq: 1)
+                _ = try cipher.open(first, counter: 1)
                 try harness.fail("expected a tamper failure")
             } catch let error as MediaAead.MediaAeadError {
                 harness.expectEqual(error, .tampered)

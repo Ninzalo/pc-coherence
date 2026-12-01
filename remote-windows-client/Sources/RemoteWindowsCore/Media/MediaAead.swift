@@ -80,15 +80,18 @@ public enum MediaAead {
 }
 
 /// Per-stream cipher state (one instance per `window_id`): the derived
-/// `media_key` + `nonce_prefix` plus the per-stream 4-byte frame
-/// counter. The 12-byte nonce for frame N is
+/// `media_key` + `nonce_prefix` plus the per-stream 4-byte packet
+/// counter. The 12-byte nonce for packet N is
 /// `nonce_prefix(8) || N (u32 LE)` — §9.3/§9.4.
 ///
-/// `seal` uses the internal counter and increments it per frame (the
-/// Host-side direction / test loopback). `open` takes the explicit
-/// counter — on the receive path it is the header's `frame_seq`, which
-/// tracks the sender's packet counter 1:1 (no retransmission; TCP is
-/// in-order, §9.6).
+/// `seal` uses the internal counter and increments it per packet (the
+/// Host-side direction / test loopback — it mirrors the host's
+/// per-connection `packet_counter++`). `open` takes the explicit
+/// counter: on the receive path the caller supplies the
+/// per-connection, per-stream counter (starts at 0, one increment per
+/// packet in order). It must NOT be the header `frame_seq` — the
+/// host's header seq restarts at 0 every 8-frame encoder batch while
+/// its nonce counter does not (RW-C-005).
 public final class MediaStreamCipher {
     private let key: SymmetricKey
     private let rawKey: Data
@@ -116,10 +119,10 @@ public final class MediaStreamCipher {
     }
 
     /// Seal `plaintext` with the next counter; the counter is consumed
-    /// (increments per frame, wraps mod 2^32 with the frame_seq). The
-    /// wire payload `ciphertext || tag` is built in array space — no
-    /// in-place `Data.append` on CryptoKit's ciphertext (the
-    /// representation that traps `Data.subdata` on this toolchain).
+    /// (increments per packet, wraps mod 2^32). The wire payload
+    /// `ciphertext || tag` is built in array space — no in-place
+    /// `Data.append` on CryptoKit's ciphertext (the representation that
+    /// traps `Data.subdata` on this toolchain).
     public func seal(_ plaintext: Data) throws -> Data {
         let counter: UInt32
         lock.lock()
@@ -134,30 +137,29 @@ public final class MediaStreamCipher {
         return Data(out)
     }
 
-    /// Seal `plaintext` with an EXPLICIT `frameSeq` used as the nonce
-    /// `packet_counter`. §9.4: the nonce is never on the wire — the
-    /// receiver reconstructs its counter from the header's `frame_seq`
-    /// — so the sender MUST encrypt with `packet_counter == frame_seq`
-    /// (the same value it puts in the header). The internal counter is
-    /// synced to the next value so `nextFrameCounter` stays meaningful.
-    public func seal(_ plaintext: Data, frameSeq: UInt32) throws -> Data {
+    /// Seal `plaintext` with an EXPLICIT counter (test/diagnostic form
+    /// for pinning the nonce to a chosen value; the production host
+    /// path uses the auto-increment per-connection counter). The
+    /// internal counter is synced to the next value so
+    /// `nextFrameCounter` stays meaningful.
+    public func seal(_ plaintext: Data, counter: UInt32) throws -> Data {
         lock.lock()
-        frameCounter = frameSeq &+ 1
+        frameCounter = counter &+ 1
         lock.unlock()
         let box = try AES.GCM.seal(plaintext,
                                    using: key,
-                                   nonce: makeNonce(counter: frameSeq))
+                                   nonce: makeNonce(counter: counter))
         var out = [UInt8](box.ciphertext)
         out.append(contentsOf: [UInt8](box.tag))
         return Data(out)
     }
 
-    /// Open a wire payload (`ciphertext || tag`) for `frameSeq` — the
-    /// sender's packet counter. Throws `MediaAeadError.tampered` on a
-    /// bad tag.
-    public func open(_ payload: Data, frameSeq: UInt32) throws -> Data {
+    /// Open a wire payload (`ciphertext || tag`) for the sender's
+    /// per-connection packet counter (NOT the header `frame_seq` — see
+    /// the class docs). Throws `MediaAeadError.tampered` on a bad tag.
+    public func open(_ payload: Data, counter: UInt32) throws -> Data {
         try MediaAead.open(payload: payload, keyData: rawKey,
-                           nonceData: mediaNonce(prefix: noncePrefix, counter: frameSeq))
+                           nonceData: mediaNonce(prefix: noncePrefix, counter: counter))
     }
 
     private func makeNonce(counter: UInt32) throws -> AES.GCM.Nonce {

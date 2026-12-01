@@ -2,8 +2,9 @@ import Foundation
 
 /// Per-window media stream state (PROTOCOL §9.3/§9.4/§9.5): the
 /// registered windows, each with its derived `media_key` /
-/// `nonce_prefix` / `stream_id`, its `MediaStreamCipher`, and its
-/// per-stream `frame_seq` tracking (gap detection).
+/// `nonce_prefix` / `stream_id`, its `MediaStreamCipher`, its
+/// per-connection GCM nonce counter, and its per-stream `frame_seq`
+/// tracking (gap detection only).
 ///
 /// Thread safety: `MediaChannel` reads/writes entries on its own queue
 /// (receive path); `AppController` registers/removes on the main queue.
@@ -15,7 +16,20 @@ public final class MediaStreamState {
         public let streamID: UInt16
         public let cipher: MediaStreamCipher
         /// Last delivered `frame_seq` on this stream (nil = none yet).
+        /// Used ONLY for gap/resync detection (§9.4) — it must NOT
+        /// drive the GCM nonce: the host's header `frame_seq` restarts
+        /// at 0 every 8-frame encoder batch, while `packetCounter`
+        /// below does not.
         public var lastFrameSeq: UInt32?
+        /// Per-connection, per-stream AES-256-GCM nonce counter — the
+        /// mirror of the host's `packet_counter` (media_server.cpp:
+        /// starts at 0, increments once per packet, in order). Starts
+        /// at 0 for a fresh entry, which covers (re)connect:
+        /// `register()` replaces the entry and `reset()` drops it, so
+        /// the next registration restarts the counter at 0. This value
+        /// drives the receive-path nonce (§9.3/§9.4); `frame_seq` does
+        /// not.
+        public internal(set) var packetCounter: UInt32 = 0
         /// Frames delivered since registration.
         public var frameCount: UInt64 = 0
         /// `frame_seq` discontinuities seen (a gap is logged and the
@@ -44,7 +58,9 @@ public final class MediaStreamState {
     /// Register a window announced on the control channel: derive
     /// `media_key` + `nonce_prefix` + `stream_id` for it. Re-registering
     /// an already-registered window id REPLACES its entry (a fresh
-    /// cipher — the stream restarts on its next keyframe, §9.5).
+    /// cipher and a fresh `packetCounter` = 0 — the stream restarts on
+    /// its next keyframe, §9.5, and the host restarts its own counter
+    /// on the same (re)connect).
     /// Throws `MediaKeys.MediaKeysError.invalidSessionKeyHex` if the
     /// stored session key is malformed (defensive: derived keys are
     /// always well-formed).
@@ -73,7 +89,9 @@ public final class MediaStreamState {
         lock.unlock()
     }
 
-    /// Drop every registered stream (channel close / disconnect).
+    /// Drop every registered stream (channel close / disconnect),
+    /// including their per-connection GCM nonce counters (a reconnect
+    /// re-registers and restarts the counters at 0, matching the host).
     public func reset() {
         lock.lock()
         byWindowID.removeAll()
@@ -98,10 +116,12 @@ public final class MediaStreamState {
     }
 
     /// Receive-path frame handling under the lock: decrypt the payload
-    /// with the stream's cipher (counter = `frameSeq`), update the
-    /// `frame_seq` tracking (gap detection), and return the plaintext.
-    /// Throws `MediaAeadError` on a bad GCM tag (§9.6: close the
-    /// channel) and `MediaUnknownStream` for an unregistered
+    /// with the stream's cipher (counter = the stream's per-connection
+    /// `packetCounter`, NOT the header `frameSeq`), increment that
+    /// counter once per received packet in order, update the
+    /// `frame_seq` tracking (gap detection only), and return the
+    /// plaintext. Throws `MediaAeadError` on a bad GCM tag (§9.6: close
+    /// the channel) and `MediaUnknownStream` for an unregistered
     /// `stream_id` (§9.6: close).
     public func processFrame(streamID: UInt16, frameSeq: UInt32, isKeyframe: Bool,
                              ciphertext: Data) throws -> (windowID: String,
@@ -114,7 +134,15 @@ public final class MediaStreamState {
             // this to its own typed close reason.
             throw MediaUnknownStream(streamID: streamID)
         }
-        let plaintext = try entry.cipher.open(ciphertext, frameSeq: frameSeq)
+        // §9.4: the nonce is prefix || packet_counter (u32 LE), where
+        // the host's packet_counter is per-connection, per-stream,
+        // starts at 0, and increments once per packet in order — it is
+        // NOT the header frame_seq, which the encoder restarts at 0
+        // every 8-frame batch. Driving the nonce from the header seq
+        // fails GCM auth at the first batch boundary (RW-C-005).
+        let counter = entry.packetCounter
+        let plaintext = try entry.cipher.open(ciphertext, counter: counter)
+        entry.packetCounter = counter &+ 1   // once per packet, in order
         if let last = entry.lastFrameSeq, frameSeq != last &+ 1 {
             entry.gapCount += 1   // gap: counted, stream continues (§9.4)
         }

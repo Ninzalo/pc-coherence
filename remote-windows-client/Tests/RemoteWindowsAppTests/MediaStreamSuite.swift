@@ -62,13 +62,15 @@ enum MediaStreamSuite {
             for (i, frame) in plan.enumerated() {
                 let plaintext = Data((0..<32).map { UInt8(($0 &* 7) &+ i) })
                 expectedPayloads.append(plaintext)
-                // §9.4: the sender encrypts with packet_counter ==
-                // frame_seq (the receiver reconstructs the nonce counter
-                // from the header). The explicit-seal form is required
-                // for the gap frames: the auto-increment counter would
-                // diverge from the header seq (2 vs 3) and the client
-                // would correctly reject the tag.
-                let ct = try frame.cipher.seal(plaintext, frameSeq: frame.seq)
+                // §9.4: the host seals with its per-connection,
+                // per-stream packet_counter (auto-increment, once per
+                // packet in order) — NOT the header frame_seq, which
+                // the encoder restarts at 0 every 8-frame batch. A's
+                // counter here is 0,1,2,3 while its header seqs are
+                // 0,1,3,4: a frame_seq gap does not advance the nonce
+                // counter. The receive path mirrors this (RW-C-005);
+                // the header seq is gap-detection only.
+                let ct = try frame.cipher.seal(plaintext)
                 let header = MediaHeader(
                     streamId: MediaFraming.streamID(forWindowID: frame.windowID),
                     flags: frame.keyframe ? MediaFraming.flagKeyframe : 0,
@@ -205,6 +207,118 @@ enum MediaStreamSuite {
                 try harness.fail("expected unknownStream close, got \(String(describing: closeReason))")
             }
             harness.expectEqual(framesSeen, 0, "no frame may be delivered")
+        },
+        .case("frameSeqRestartAtBatchBoundary") {
+            // RW-C-005 regression: the host seals with a per-connection,
+            // per-stream packet_counter (0, 1, 2, ... once per packet in
+            // order) while the header frame_seq RESTARTS AT 0 every
+            // 8-frame encoder batch. Packet 9 below therefore has header
+            // frame_seq 0 (new batch, keyframe) but nonce counter 8.
+            // The receive path MUST use the per-connection counter:
+            // under the old frame_seq-as-counter behavior the client
+            // opens packet 9 with nonce counter 0, the GCM tag fails,
+            // and the channel closes with authenticationFailed after 8
+            // frames — the test fails (8 delivered + close, not 9 open).
+            let sessionKey = MediaKeys.rawSessionKey(code: code, hostName: hostName)
+            let server = FakeMediaServer(mode: .accept(sessionKey: sessionKey))
+            try server.start()
+            defer { server.stop() }
+
+            let state = MediaStreamState(sessionKeyHex: sessionKeyHex)
+            let entryA = try state.register(windowID: windowA)
+
+            let cipherA = MediaStreamCipher(
+                keyData: try MediaKeys.mediaKey(sessionKeyHex: sessionKeyHex,
+                                                windowID: windowA),
+                noncePrefix: try MediaKeys.noncePrefix(sessionKeyHex: sessionKeyHex,
+                                                       windowID: windowA))
+
+            // 9 packets in order: one 8-frame batch (header seq 0..7,
+            // keyframe first) + the first frame of the next batch
+            // (header seq 0 again, keyframe). The fake host seals with
+            // its per-connection counter (auto-increment 0..8).
+            let headerSeqs: [UInt32] = [0, 1, 2, 3, 4, 5, 6, 7, 0]
+            var expectedPayloads: [Data] = []
+            var stream = Data()
+            for (i, seq) in headerSeqs.enumerated() {
+                let plaintext = Data((0..<32).map { UInt8(($0 &* 7) &+ (i &* 3)) })
+                expectedPayloads.append(plaintext)
+                let ct = try cipherA.seal(plaintext)   // per-connection counter i
+                let header = MediaHeader(
+                    streamId: MediaFraming.streamID(forWindowID: windowA),
+                    flags: (seq == 0) ? MediaFraming.flagKeyframe : 0,
+                    frameSeq: seq,
+                    payloadLen: UInt32(ct.count))
+                stream.append(header.serialize())
+                stream.append(ct)
+            }
+
+            server.onChannelOpen = { conn in
+                conn.send(content: stream, completion: .contentProcessed { _ in })
+            }
+
+            var received: [MediaChannel.MediaFrame] = []
+            let lock = NSLock()
+            var closedFired = false
+            var closeReason: MediaChannel.ClosedReason?
+            let channel = MediaChannel(host: "127.0.0.1",
+                                       port: Int(server.port),
+                                       sessionKey: sessionKey, state: state)
+            channel.onFrame = { frame in
+                lock.lock()
+                received.append(frame)
+                lock.unlock()
+            }
+            channel.onClosed = { reason in
+                closedFired = true
+                closeReason = reason
+            }
+            channel.connect()
+
+            // Bounded wait: success = 9 delivered; the old-behavior
+            // failure mode (8 delivered + authenticationFailed close)
+            // also terminates the wait instead of hanging.
+            harness.expect(waitUntil(timeout: 15, "9 frames (or early close)") {
+                lock.lock()
+                let n = received.count
+                lock.unlock()
+                return n >= 9 || closedFired
+            }, "expected 9 frames delivered, or a channel close")
+
+            lock.lock()
+            let frames = received
+            let reason = closeReason
+            let wasClosed = closedFired
+            lock.unlock()
+
+            harness.expectEqual(frames.count, 9,
+                "all 9 frames must decrypt — the per-connection counter, "
+                + "not the header frame_seq, drives the nonce")
+            harness.expect(!wasClosed,
+                "channel must stay open across the batch boundary (no "
+                + "authenticationFailed)")
+            if wasClosed {
+                try harness.fail("channel closed at the batch boundary: \(String(describing: reason))")
+            }
+            if frames.count == 9 {
+                for (i, frame) in frames.enumerated() {
+                    harness.expectEqual(frame.payload, expectedPayloads[i],
+                                        "frame \(i) decrypted payload")
+                }
+                harness.expectEqual(frames.map(\.frameSeq), headerSeqs,
+                    "header frame_seq preserved end-to-end (gap/resync only)")
+                harness.expectEqual(frames[0].isKeyframe, true)
+                harness.expectEqual(frames[8].isKeyframe, true)
+            }
+
+            // frame_seq is retained for gap detection: the 7 → 0
+            // restart counts as one discontinuity, the stream continues
+            // (resync at the new-batch keyframe, §9.5).
+            harness.expectEqual(entryA.gapCount, 1,
+                "batch restart counted as a frame_seq discontinuity")
+            harness.expectEqual(entryA.frameCount, 9)
+            harness.expectEqual(channel.state, MediaChannel.State.open,
+                "still open: the per-connection counter authenticated every packet")
         },
     ]
 }
