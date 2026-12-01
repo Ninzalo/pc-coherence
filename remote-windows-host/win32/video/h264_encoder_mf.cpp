@@ -83,21 +83,6 @@ DWORD now_ms() {
           .count());
 }
 
-// DIAGNOSTIC (RW-H-012 interactive-encode crash bisect): unbuffered
-// stderr token log. Temporary — removed once the faulting setupMft call
-// is pinned. Each call fflushes so the line is durable even if the next
-// call faults (the test process exits cleanly, flushing stderr).
-void h264_diag(const char* stage) {
-  std::fprintf(stderr, "[h264-diag] %s\n", stage);
-  std::fflush(stderr);
-}
-void h264_diag_hr(const char* stage, HRESULT hr) {
-  char b[64];
-  snprintf(b, sizeof(b), "%s hr=%08X", stage, static_cast<unsigned>(hr));
-  std::fprintf(stderr, "[h264-diag] %s\n", b);
-  std::fflush(stderr);
-}
-
 // Pack a (num, den) ratio into the SDK 26100 MF_MT_FRAME_RATE format:
 // packed UINT64 (num << 32 | den). The classic MFVideoFrameRate{N,D}
 // GUIDs are ABSENT from SDK 26100 headers; the probe phase negotiated
@@ -458,7 +443,6 @@ void MfH264Encoder::releaseOwned() {
     try {
       // Consume any events still queued so the MFT holds no pending
       // callback operation before it is released.
-      h264_diag("release:events");
       if (event_sink_ && gen_) {
         for (int guard = 0; guard < 64; guard++) {
           IMFAsyncResult* ar = event_sink_->take_pending();
@@ -470,12 +454,10 @@ void MfH264Encoder::releaseOwned() {
           ar->Release();
         }
       }
-      h264_diag("release:sink");
       if (event_sink_) {
         event_sink_->Release();  // our ref; MFT holds its own ref
         event_sink_ = nullptr;
       }
-      h264_diag("release:gen");
       if (gen_) {
         gen_->Release();
         gen_ = nullptr;
@@ -488,7 +470,6 @@ void MfH264Encoder::releaseOwned() {
         in_type_->Release();
         in_type_ = nullptr;
       }
-      h264_diag("release:attrs");
       if (mft_attrs_) {
         mft_attrs_->Release();
         mft_attrs_ = nullptr;
@@ -501,12 +482,10 @@ void MfH264Encoder::releaseOwned() {
       // (measured 2026-12-01: AV in mft_->Release(), exit 3). Keep our
       // ref so the device survives the MFT's teardown (one device per
       // instance, reused by the next start()).
-      h264_diag("release:mft");
       if (mft_) {
         mft_->Release();
         mft_ = nullptr;
       }
-      h264_diag("release:done");
     } catch (...) {
       // The MFT object (and possibly a few companions) leak; everything
       // else in this instance is either released above or raw state.
@@ -527,7 +506,6 @@ void MfH264Encoder::releaseOwned() {
 
 void MfH264Encoder::stop() {
   if (!started_) return;
-  h264_diag("stop:enter");
   // CALLER-DRIVEN (RW-H-013 lesson + 2026-11-28 incident fix): the
   // backend owns NO thread, so there is no pump thread to join. The
   // calling thread is the only MFT caller from here on. A wedged MFT
@@ -555,14 +533,12 @@ void MfH264Encoder::stop() {
     } else {
       // End of stream + bounded drain (probe7e clean release: all
       // outputs consumed, EOS, drain, release, process exit 0).
-      h264_diag("stop:eos");
       try {
         mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
         pumpUntil(2000);
       } catch (...) {
         markMftAbort();
       }
-      h264_diag("stop:postpump");
       // RW-H-012 2026-12-01 (interactive session, Microsoft AVC DX12,
       // Win11 26H2 build 26300): releasing this MFT after a caller-driven
       // encode+drain FAULTS the host (SEH 0xc0000005 / std::terminate,
@@ -580,9 +556,7 @@ void MfH264Encoder::stop() {
       wedged_leaked_ = true;
     }
   }
-  h264_diag("stop:releaseOwned:start");
   releaseOwned();
-  h264_diag("stop:releaseOwned:done");
   started_ = false;
   if (com_inited_here_ && GetCurrentThreadId() == com_thread_id_) {
     CoUninitialize();
@@ -673,19 +647,24 @@ bool MfH264Encoder::startInner(uint32_t width, uint32_t height,
   // (Candidate order: enumeration order — the NVIDIA-first sort was
   // dropped with the NVIDIA skip; QSV before MS-AVC by preference.)
 
-  // THROWAWAY CANDIDATE VERIFICATION: probe each candidate on a FRESH,
-  // disposable MFT (8-frame burst -> 8 outputs, verify the first AU is
-  // the guaranteed stream-start IDR + in-band SPS/PPS, then EOS +
-  // release). The candidate that actually PRODUCES valid output in this
-  // process/session wins. Its MFT is released before adoption — it never
-  // becomes the production stream (no retained/dropped smoke frames).
+  // CANDIDATE SELECTION (RW-H-012 2026-12-01): select by name —
+  // Microsoft AVC DX12 preferred, Intel Quick Sync as fallback.
   //
-  // DIAGNOSTIC (RW-H-012 2026-12-01): temporarily SKIP the throwaway
-  // smoke and select by name (MS-AVC preferred) so the production MFT is
-  // the FIRST MFT in the process. Confirms whether the interactive
-  // SetInputType 0xc0000005 is caused by creating a SECOND MFT after the
-  // smoke MFT was created+destroyed. Reverted to the behavior-smoke once
-  // confirmed (and the real fix — reusing the smoke MFT — is applied).
+  // The original design used a THROWAWAY behavior-smoke: probe each
+  // candidate on a FRESH disposable MFT (8-frame burst -> 8 outputs,
+  // verify the first AU is the stream-start IDR + in-band SPS/PPS, then
+  // EOS + release), then adopt a SEPARATE fresh MFT for production. That
+  // is NOT viable on this in-box MFT (measured 2026-12-01, DESKTOP-PC,
+  // Win11 26H2 build 26300, interactive session): the SECOND "Microsoft
+  // AVC DX12" MFT instance — the adopted production MFT, created after
+  // the throwaway smoke MFT was set up, encoded, and released — FAULTS in
+  // IMFTransform::SetInputType (SEH 0xc0000005), independent of the D3D12
+  // device (shared or per-MFT). The production MFT must therefore be the
+  // FIRST "Microsoft AVC DX12" MFT instance in the process, so the
+  // throwaway smoke (which would create a discarded 1st instance) is
+  // skipped and the candidate is chosen by name. On this PC the name
+  // preference (MS-AVC over QSV) matches the measured behavior selection
+  // (only MS-AVC produces output; QSV negotiates to a dead state).
   int chosen = -1;
   for (size_t i = 0; i < order.size(); i++) {
     if (order[i].name.find("Microsoft AVC") != std::string::npos) {
@@ -703,7 +682,7 @@ bool MfH264Encoder::startInner(uint32_t width, uint32_t height,
   }
   if (chosen >= 0) {
     selected_ = order[chosen].name;
-    std::fprintf(stderr, "[h264-enc] selected=%s (diag-name-select)\n",
+    std::fprintf(stderr, "[h264-enc] selected=%s\n",
                  order[chosen].name.c_str());
   }
 
@@ -763,10 +742,8 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
                              uint32_t w, uint32_t h, uint32_t fps,
                              MftSetup* s, std::string* detail) {
   *s = MftSetup{};  // zeroed on every exit; filled only on success
-  h264_diag("setup:enter");
   IMFTransform* t = nullptr;
   HRESULT ha = act->ActivateObject(IID_PPV_ARGS(&t));
-  h264_diag("setup:activated");
   if (FAILED(ha)) {
     char buf[32];
     snprintf(buf, sizeof(buf), "activate=%08X", static_cast<unsigned>(ha));
@@ -782,8 +759,6 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   if (attrs) {
     attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, 1);
   }
-  h264_diag("setup:async_unlock");
-
   // D3D11 manager: NOT SET. Measured on the dev PC 2026-11-28:
   // D3D11CreateDevice fails E_INVALIDARG for the NVIDIA RTX 5080, the
   // Intel iGPU, Microsoft Basic Render, the default (nullptr) adapter
@@ -812,20 +787,16 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   IMFDXGIDeviceManager* mgr = nullptr;
   if (name.find("Microsoft AVC") != std::string::npos) {
     if (!d3d12_) {
-      h264_diag("setup:d3d12_create_device:start");
       if (SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
                                       IID_PPV_ARGS(&d3d12_)))) {
-        h264_diag("setup:d3d12_create_device:ok");
         UINT token = 0;
         if (SUCCEEDED(MFCreateDXGIDeviceManager(&token, &d3d_mgr_)) &&
             d3d_mgr_) {
           d3d_mgr_->ResetDevice(d3d12_, token);
         }
       } else {
-        h264_diag("setup:d3d12_create_device:fail");
       }
     } else {
-      h264_diag("setup:d3d12_reuse_device");
     }
     mgr = d3d_mgr_;
     if (!mgr) {
@@ -848,10 +819,8 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   };
 
   if (mgr) {
-    h264_diag("setup:set_d3d_manager:start");
     HRESULT hset = t->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
                                      (ULONG_PTR)mgr);
-    h264_diag("setup:set_d3d_manager:ok");
     if (FAILED(hset)) {
       fail(detail, "set_d3d_manager", hset);
       return false;
@@ -859,10 +828,8 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   }
 
   // --- Output type: the advertised (possibly template) type, filled --
-  h264_diag("setup:get_out_type:start");
   IMFMediaType* out = nullptr;
   HRESULT ho0 = t->GetOutputAvailableType(0, 0, &out);
-  h264_diag("setup:get_out_type:ok");
   if (FAILED(ho0) || !out) {
     fail(detail, "negotiate_failed", ho0);
     return false;
@@ -889,9 +856,7 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   out->SetUINT32(MF_MT_INTERLACE_MODE,
                  static_cast<UINT32>(MFVideoInterlace_Progressive));
   out->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-  h264_diag("setup:set_out_type:start");
   HRESULT hos = t->SetOutputType(0, out, 0);
-  h264_diag_hr("setup:set_out_type", hos);
   if (FAILED(hos)) {
     // Measured on the dev PC 2026-11-28 (probe 7d): the Microsoft AVC
     // DX12 encoder accepts a template output type carrying EXACTLY
@@ -900,17 +865,13 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
     // minimal type before rejecting the candidate. (For the other
     // candidates the decorated type is what the probes measured
     // accepted, so this is a no-op there.)
-    h264_diag("setup:retry_out:get_avail:start");
     IMFMediaType* outm = nullptr;
     HRESULT hm = t->GetOutputAvailableType(0, 0, &outm);
-    h264_diag_hr("setup:retry_out:get_avail", hm);
     if (SUCCEEDED(hm) && outm) {
       outm->SetUINT64(MF_MT_FRAME_SIZE,
                       (static_cast<UINT64>(w) << 32) | h);
       outm->SetUINT64(MF_MT_FRAME_RATE, pack_rate(fps, 1));
-      h264_diag("setup:retry_out:settype:start");
       HRESULT hm2 = t->SetOutputType(0, outm, 0);
-      h264_diag_hr("setup:retry_out:settype", hm2);
       if (SUCCEEDED(hm2)) {
         out->Release();
         out = outm;
@@ -955,9 +916,7 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
           cand->SetUINT32(MF_MT_AVG_BITRATE, bitrate_heuristic(w, h, fps));
         }
         cand->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-        h264_diag("setup:set_in_type:decorated:start");
         his = t->SetInputType(0, cand, 0);
-        h264_diag_hr("setup:set_in_type:decorated", his);
         if (SUCCEEDED(his)) in = cand;
         cand->Release();
         if (SUCCEEDED(his)) break;
@@ -980,9 +939,7 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
       if (IsEqualGUID(sub, MFVideoFormat_NV12)) {
         cand->SetUINT64(MF_MT_FRAME_SIZE,
                         (static_cast<UINT64>(w) << 32) | h);
-        h264_diag("setup:set_in_type:minimal:start");
         HRESULT hm = t->SetInputType(0, cand, 0);
-        h264_diag_hr("setup:set_in_type:minimal", hm);
         if (SUCCEEDED(hm)) {
           in = cand;
           his = S_OK;
@@ -997,13 +954,9 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
     out->Release();
     return false;
   }
-  h264_diag("setup:in_type_ok");
-
   // --- Event generator + start of stream -----------------------------
-  h264_diag("setup:qigen:start");
   IMFMediaEventGenerator* gen = nullptr;
   HRESULT hq = t->QueryInterface(IID_PPV_ARGS(&gen));
-  h264_diag("setup:qigen:ok");
   if (FAILED(hq) || !gen) {
     fail(detail, "negotiate_failed", hq);
     out->Release();
@@ -1012,9 +965,7 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   }
 
   EventSink* sink = new EventSink();  // ref 1 (ours); the MFT takes its own
-  h264_diag("setup:begin_get_event:start");
   if (FAILED(gen->BeginGetEvent(sink, nullptr))) {
-    h264_diag("setup:begin_get_event:fail");
     sink->Release();
     fail(detail, "negotiate_failed", E_FAIL);
     gen->Release();
@@ -1022,10 +973,7 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
     in->Release();
     return false;
   }
-  h264_diag("setup:begin_get_event:ok");
-  h264_diag("setup:notify_sos:start");
   HRESULT hsos = t->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-  h264_diag("setup:notify_sos:ok");
   if (FAILED(hsos)) {
     sink->Release();
     fail(detail, "negotiate_failed", hsos);
@@ -1034,8 +982,6 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
     in->Release();
     return false;
   }
-  h264_diag("setup:success");
-
   // Success: hand the whole set to the caller (an added ref on each).
   // The D3D12 device/manager are NOT handed over: they are instance
   // members (d3d12_/d3d_mgr_) shared across setups and released by
@@ -1237,10 +1183,6 @@ void MfH264Encoder::pumpUntil(uint32_t timeout_ms) {
   // EndGetEvent is the MFT contract (measured 2026-11-28: failing to
   // re-arm leaves the event stream dead).
   if (!event_sink_ || !gen_ || !mft_ || dead_) return;
-  {
-    static int s_pumpn = 0;
-    if (++s_pumpn <= 24) h264_diag("pump:enter");
-  }
   const DWORD deadline = now_ms() + timeout_ms;
   while (now_ms() < deadline && !dead_) {
     DWORD wr = WaitForSingleObject(event_sink_->have_event(), 25);
@@ -1257,17 +1199,9 @@ void MfH264Encoder::pumpUntil(uint32_t timeout_ms) {
       return;
     }
   }
-  {
-    static int s_pumpe = 0;
-    if (++s_pumpe <= 24) h264_diag("pump:exit");
-  }
 }
 
 void MfH264Encoder::dispatchEvent(IMFAsyncResult* ar) {
-  {
-    static int s_disn = 0;
-    if (++s_disn <= 32) h264_diag("dispatch:enter");
-  }
   if (!gen_ || !mft_) {
     ar->Release();
     return;
@@ -1292,14 +1226,6 @@ void MfH264Encoder::dispatchEvent(IMFAsyncResult* ar) {
   if (FAILED(he) || !ev) return;
   DWORD met = 0;
   ev->GetType(&met);
-  {
-    static int s_metn = 0;
-    if (++s_metn <= 32) {
-      char b[48];
-      snprintf(b, sizeof(b), "dispatch:type=%lu", met);
-      h264_diag(b);
-    }
-  }
   if (met == static_cast<DWORD>(METransformHaveOutput)) {
     IMFSample* oSample = nullptr;
     MFCreateSample(&oSample);
@@ -1354,7 +1280,6 @@ void MfH264Encoder::dispatchEvent(IMFAsyncResult* ar) {
 }
 
 void MfH264Encoder::deliverOutput(IMFSample* sample) {
-  h264_diag("deliver:enter");
   std::vector<uint8_t> payload;
   if (!sample_bytes(sample, &payload) || payload.empty()) return;
   bool keyframe = false;
@@ -1381,7 +1306,6 @@ void MfH264Encoder::deliverOutput(IMFSample* sample) {
   }
   LeaveCriticalSection(&q_cs_);
   ef.frame_seq = out_frame_seq_++;
-  h264_diag("deliver:sink");
   sink_.onEncodedFrame(ef);
 }
 
@@ -1392,12 +1316,6 @@ bool MfH264Encoder::encodeFrame(const CapturedFrame& frame) {
       frame.pixels.size() <
           static_cast<size_t>(frame.width) * frame.height * 4) {
     return false;
-  }
-  {
-    char b[64];
-    snprintf(b, sizeof(b), "enc:feed seq=%llu",
-             static_cast<unsigned long long>(frame.seq));
-    h264_diag(b);
   }
   try {
     // NO pre-pump here (measured 2026-11-28, this PC, Microsoft AVC
@@ -1415,7 +1333,6 @@ bool MfH264Encoder::encodeFrame(const CapturedFrame& frame) {
       return false;
     }
     HRESULT hp = mft_->ProcessInput(0, sample, 0);
-    h264_diag_hr("enc:pi hr=", hp);
     if (hp == kMfNotAccepting) {
       // Queue full (MF_E_NOTACCEPTING): pump until the MFT frees room
       // (bounded 8 s — absorbs the cold start and one slow window),
