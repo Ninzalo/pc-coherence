@@ -53,7 +53,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -421,13 +423,14 @@ TEST(MediaE2E, RealWindowToH264OverMediaChannel) {
       << "first access unit is not a valid H.264 stream-start (want "
          "annex-B NALs incl. SPS + IDR; this is the real MFT output)";
 
-  // Measurable result (recorded in the test log): real window ->
-  // N valid H.264 access units on the media channel.
-  ::testing::Info() << "real window -> " << access_units
-                    << " H.264 access unit(s) on the media channel ("
-                    << keyframes << " keyframe(s), encoded_total="
-                    << frames.encodedTotal()
-                    << ", packets_sent=" << server.packetsSent() << ")";
+  // Measurable result (recorded in the test log; stable token for
+  // report extraction — the vendored gtest has no testing::Info):
+  std::fprintf(stdout, "RWH-E2E media_channel_au=%zu keyframes=%zu "
+               "encoded_total=%llu packets_sent=%llu\n",
+               access_units, keyframes,
+               static_cast<unsigned long long>(frames.encodedTotal()),
+               static_cast<unsigned long long>(server.packetsSent()));
+  std::fflush(stdout);
 
   // ------------------------------------------------------------ teardown
   // unshareWindow is synchronous: it stops the session, JOINS the
