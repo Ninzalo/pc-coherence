@@ -114,11 +114,17 @@ endif()
 # ConsentRequired path is asserted and the live-capture assertions
 # GTEST_SKIP; all waits are bounded (the test can never hang on UI).
 if(WIN32)
-  add_executable(win32_wgc_capture_test win32_wgc_capture_test.cpp)
+  add_executable(win32_wgc_capture_test
+    win32_wgc_capture_test.cpp
+    ../app/PairedKeyStore.cpp
+    ../app/LatestFrameStore.cpp)
   target_link_libraries(win32_wgc_capture_test PRIVATE
+    rwh_network
+    rwh_media
     rwh_win32_capture
     rwh_win32_windows
     rwh_win32_video
+    bcrypt
     GTest::gtest
     Threads::Threads
     gdi32

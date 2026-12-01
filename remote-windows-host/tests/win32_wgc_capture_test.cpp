@@ -30,6 +30,16 @@
 #include "win32/windows/Win32WindowSource.hpp"  // win32::HwndKey
 #include "win32/video/h264_encoder_mf.hpp"
 
+// RW-H-014 live media-channel test (enabled via --wgc-media):
+#include "app/LatestFrameStore.hpp"
+#include "app/PacedMfH264Encoder.hpp"
+#include "app/PairedKeyStore.hpp"
+#include "media/aead_cng.hpp"
+#include "media/hmac_sha256.hpp"
+#include "media/media_framing.hpp"
+#include "media/stream_registry.hpp"
+#include "network/media_server.hpp"
+
 #include "app/Win32Env.hpp"
 
 #include <gtest/gtest.h>
@@ -40,12 +50,18 @@
 #include <winrt/base.h>
 
 #include <atomic>
+#include <array>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace remotewindows;
@@ -65,6 +81,14 @@ bool g_diag = false;
 // (WgcCaptureH264.LiveWgcEncodeToH264). Without the flag that test
 // GTEST_SKIPs, so the default hermetic run is unchanged.
 bool g_h264 = false;
+// RW-H-014 live mode: `--wgc-media` enables the full production
+// pipeline test (WgcCaptureH264.LiveWgcEncodeToMediaChannel): real
+// WGC -> paced real MF H.264 (<=8-frame batch envelope) ->
+// LatestFrameStore (drop-obsolete) -> PROTOCOL §9 media channel
+// (TCP, §9.2 handshake, §9.4 framing, real AES-256-GCM) -> in-process
+// client. The binary already holds WGC consent (RW-H-011/012), so
+// this is the consent-gated test path for host-side media evidence.
+bool g_media = false;
 
 constexpr int kClientW = 320;
 constexpr int kClientH = 200;
@@ -643,14 +667,383 @@ TEST(WgcCaptureH264, LiveWgcEncodeToH264) {
   ::DestroyWindow(hwnd);
 }
 
+// ------------------------------------------------------- RW-H-014: live
+// WGC -> PRODUCTION media pipeline (enabled via `--wgc-media`,
+// interactive session). This binary already holds WGC consent
+// (RW-H-011/012), so it is the consent-gated host-side evidence path
+// for the full production wiring: real WGC -> PacedMfH264Encoder
+// (<=8-frame MFT batch envelope) -> LatestFrameStore (FR-06
+// drop-obsolete) -> PROTOCOL §9 media channel (TCP §9.2 handshake,
+// §9.4 framing, real AES-256-GCM via AeadCng) -> in-process client.
+// Asserts: >=1 access unit on the channel, the FIRST one a valid
+// H.264 stream-start keyframe (annex-B, in-band SPS + IDR, §9.5),
+// and records the measured counts. Same hermetic model as the tests
+// above (own window, consent gate, bounded waits — never hangs).
+
+namespace {
+
+const char kTestId3[] = "6f9c3a2e-1b4d-4c7a-9e2f-8a3d5b7c9e03";  // RW-H-014
+// Test session key (64-char lowercase hex; test material, never
+// secret — the same fixed value as the portable media tests).
+const char kMediaTestKeyHex[] =
+    "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+
+uint8_t hexNibble(char c) {
+  if (c <= '9') return static_cast<uint8_t>(c - '0');
+  return static_cast<uint8_t>(c - 'a' + 10);
+}
+
+// Scans one annex-B access unit; returns the NAL types (byte & 0x1F)
+// in order. Empty when no start code is found.
+std::vector<uint8_t> nalTypes(const std::vector<uint8_t>& au) {
+  std::vector<uint8_t> types;
+  size_t i = 0;
+  while (i + 3 < au.size()) {
+    if (au[i] == 0 && au[i + 1] == 0) {
+      if (au[i + 2] == 0) {
+        if (i + 3 < au.size() && au[i + 3] == 1) {
+          i += 4;
+        } else {
+          i += 2;
+          continue;
+        }
+      } else if (au[i + 2] == 1) {
+        i += 3;
+      } else {
+        i += 2;
+        continue;
+      }
+      if (i < au.size()) types.push_back(au[i] & 0x1F);
+    } else {
+      i++;
+    }
+  }
+  return types;
+}
+
+}  // namespace
+
+TEST(WgcCaptureH264, LiveWgcEncodeToMediaChannel) {
+  if (!g_media) {
+    GTEST_SKIP() << "live media-channel mode not requested (run with "
+                    "--wgc-media, interactive session via schtasks)";
+  }
+  winrt::init_apartment(winrt::apartment_type::multi_threaded);
+  HWND hwnd = CreateTestWindow();
+  ASSERT_TRUE(hwnd != nullptr) << "test window creation failed";
+
+  UINT dpi = ::GetDpiForWindow(hwnd);
+  if (dpi == 0) dpi = 96;
+  const uint32_t dpi_u = static_cast<uint32_t>(dpi);
+  const uint32_t dpi_pct = (dpi_u * 100 + 95) / 96;
+  const uint32_t phys_w =
+      static_cast<uint32_t>((static_cast<int64_t>(kClientW) * dpi_u + 95) / 96);
+  const uint32_t phys_h =
+      static_cast<uint32_t>((static_cast<int64_t>(kClientH) * dpi_u + 95) / 96);
+
+  // ----------------------------------------- PRODUCTION pipeline (app)
+  win32::WgcCaptureSource source;
+  // The PRODUCTION encoder (PacedMfH264Encoder = the real MF H.264
+  // behind the <=8-frame batch envelope), created through the same
+  // seam call the production factory makes, tracked so the test can
+  // read its session/encoder diagnostics.
+  struct TrackedPacedFactory : core::IVideoEncoderFactory {
+    std::unique_ptr<core::IVideoEncoder> create(
+        const std::string& window_id,
+        core::IEncodedFrameConsumer& sink) override {
+      auto e =
+          std::make_unique<app::PacedMfH264Encoder>(window_id, sink);
+      last = e.get();  // raw: valid while the manager owns the encoder
+      return e;
+    }
+    app::PacedMfH264Encoder* last = nullptr;
+  } encoder_factory;
+  app::LatestFrameStore frames;                    // FR-06 drop-obsolete
+  core::CaptureSessionManager mgr(source, encoder_factory, frames);
+
+  core::WindowRecord rec;
+  rec.window_id = kTestId3;
+  rec.hwnd = win32::HwndKey(hwnd);
+  rec.width_px = phys_w;
+  rec.height_px = phys_h;
+  rec.dpi_scale_percent = dpi_pct;
+  rec.minimized = false;
+  rec.visible = true;
+  rec.surface_kind = core::WindowSurfaceKind::IndependentTopLevel;
+  rec.app_session_id = "rwh-media-live";
+
+  // -------------------------------------- media channel (same wiring
+  // as AppController::runGui — production objects, not fakes)
+  app::PairedKeyStore key_store;
+  key_store.acquire(kMediaTestKeyHex);  // test pairing epoch (not a secret)
+  media::StreamRegistry streams;
+  media::AeadCng aead;
+  struct SharedProvider : net::IMediaSharedProvider {
+    core::CaptureSessionManager* m;
+    explicit SharedProvider(core::CaptureSessionManager* mgr) : m(mgr) {}
+    std::vector<std::string> sharedWindowIds() const override {
+      return m ? m->sharedWindowIds() : std::vector<std::string>{};
+    }
+  } shared{&mgr};
+  struct KeyProvider : net::IMediaKeyProvider {
+    app::PairedKeyStore* s;
+    explicit KeyProvider(app::PairedKeyStore* store) : s(store) {}
+    std::string latestKey() const override {
+      return s ? s->latestKey() : std::string();
+    }
+    std::vector<std::string> activeKeys() const override {
+      return s ? s->activeKeys() : std::vector<std::string>{};
+    }
+  } keys{&key_store};
+  std::atomic<uint64_t> nonce_ctr{0};
+  net::MediaServer::NonceSource nonce = [&nonce_ctr]() {
+    std::array<uint8_t, 16> n{};
+    const uint64_t v = nonce_ctr.fetch_add(1) * 0x9E3779B97F4A7C15u;
+    std::memcpy(n.data(), &v, 8);
+    std::memcpy(n.data() + 8, &nonce_ctr, 8);
+    return n;
+  };
+  net::MediaServer server(aead, streams, frames, keys, shared, nonce);
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err)) << err;
+  const uint16_t mport = server.port(err);
+
+  // ---------------------------------------------------------------- share
+  const core::CaptureError ce = mgr.shareWindow(rec);
+  if (ce == core::CaptureError::ConsentRequired) {
+    server.stop();
+    ::DestroyWindow(hwnd);
+    GTEST_SKIP() << "WGC capture consent is a USER ACTION: grant it once "
+                    "for this binary at the PC, then re-run.";
+  }
+  if (ce == core::CaptureError::InternalError) {
+    server.stop();
+    ::DestroyWindow(hwnd);
+    GTEST_SKIP() << "no working H.264 encoder in this session context "
+                    "(shareWindow InternalError; detail: "
+                 << frames.firstError() << ")";
+  }
+  ASSERT_EQ(ce, core::CaptureError::None)
+      << "shareWindow failed; encoder detail: " << frames.firstError();
+  ASSERT_EQ(mgr.stateOf(kTestId3), core::CaptureSessionState::Running);
+
+  // ---------------------------------------------- in-process media client
+  // §9.2: read the 16-byte host nonce, answer with
+  // HMAC-SHA256(session_key, "rwh-media-v1|" || nonce), expect 0x01.
+  net::TcpSocket sock;
+  ASSERT_TRUE(sock.connectTo("127.0.0.1", mport, err)) << err;
+  ASSERT_TRUE(sock.setRecvTimeoutMs(1000, err)) << err;
+  uint8_t nonce16[16] = {0};
+  {
+    size_t got = 0;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+    while (got < 16 && std::chrono::steady_clock::now() < deadline) {
+      const std::int64_t n = sock.recvSome(nonce16 + got, 16 - got, err);
+      if (n <= 0) break;
+      got += static_cast<size_t>(n);
+    }
+    ASSERT_EQ(got, 16u) << "host nonce not received: " << err;
+  }
+  {
+    std::array<uint8_t, 32> kb{};
+    for (size_t i = 0; i < 32; i++) {
+      kb[i] = static_cast<uint8_t>(hexNibble(kMediaTestKeyHex[2 * i]) * 16 +
+                                   hexNibble(kMediaTestKeyHex[2 * i + 1]));
+    }
+    uint8_t msg[29];
+    std::memcpy(msg, "rwh-media-v1|", 13);
+    std::memcpy(msg + 13, nonce16, 16);
+    const auto mac = media::hmacSha256(kb.data(), 32, msg, 29);
+    ASSERT_TRUE(sock.sendAll(mac.data(), mac.size(), err)) << err;
+    uint8_t accept = 0;
+    const auto d2 = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(5000);
+    bool got_accept = false;
+    while (std::chrono::steady_clock::now() < d2 && !got_accept) {
+      const std::int64_t n = sock.recvSome(&accept, 1, err);
+      if (n <= 0) break;
+      got_accept = true;
+    }
+    ASSERT_TRUE(got_accept) << "no handshake reply: " << err;
+    ASSERT_EQ(accept, 0x01) << "media handshake rejected";
+  }
+
+  // The push loop registers the stream on the first tick after the
+  // handshake (shared set + paired key). Bounded wait with repaints
+  // (WGC emits frames only on content change).
+  const bool registered =
+      [&] {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+        auto last_repaint = std::chrono::steady_clock::now();
+        for (;;) {
+          if (streams.size() == 1u) return true;
+          const auto now = std::chrono::steady_clock::now();
+          if (now >= deadline) return false;
+          if (now - last_repaint >= std::chrono::milliseconds(250)) {
+            last_repaint = now;
+            ::RedrawWindow(hwnd, nullptr, nullptr,
+                           RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+      }();
+  ASSERT_TRUE(registered)
+      << "stream not registered (shared=" << mgr.sharedCount()
+      << ", key_store=" << key_store.size() << ")";
+  const media::MediaStream* ms = streams.find(kTestId3);
+  ASSERT_NE(ms, nullptr);
+
+  // WGC emits frames only on CONTENT CHANGE — keep the window
+  // repainting for the whole collection (bounded; the thread joins
+  // before the test ends).
+  std::atomic<bool> repaint_stop{false};
+  std::thread repaint([&repaint_stop, hwnd] {
+    for (;;) {
+      if (repaint_stop.load()) break;
+      ::RedrawWindow(hwnd, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+  });
+
+  // ------------------------------------------------- collect + verify AUs
+  uint32_t packet_counter = 0;  // §9.4 per-connection nonce counter
+  size_t access_units = 0;
+  size_t keyframes = 0;
+  bool first_was_keyframe = false;
+  bool first_valid_h264 = false;
+  const auto collect_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(60000);
+  while (std::chrono::steady_clock::now() < collect_deadline) {
+    uint8_t hbuf[media::kMediaHeaderBytes];
+    size_t got = 0;
+    bool have_header = false;
+    while (got < sizeof(hbuf)) {
+      if (std::chrono::steady_clock::now() >= collect_deadline) break;
+      const std::int64_t n = sock.recvSome(hbuf + got, sizeof(hbuf) - got, err);
+      if (n <= 0) break;  // closed: stop collecting
+      got += static_cast<size_t>(n);
+      if (got == sizeof(hbuf)) have_header = true;
+    }
+    if (!have_header) break;
+    media::MediaHeader h;
+    if (!media::parseHeader(hbuf, sizeof(hbuf), h) ||
+        h.stream_id != ms->stream_id)
+      break;
+    if (h.payload_len < media::kMediaGcmTagBytes) break;
+    std::vector<uint8_t> ct(h.payload_len);
+    got = 0;
+    bool have_ct = false;
+    while (got < h.payload_len) {
+      if (std::chrono::steady_clock::now() >= collect_deadline) break;
+      const std::int64_t n =
+          sock.recvSome(ct.data() + got, h.payload_len - got, err);
+      if (n <= 0) break;
+      got += static_cast<size_t>(n);
+      if (got == h.payload_len) have_ct = true;
+    }
+    if (!have_ct) break;
+    std::vector<uint8_t> pt(h.payload_len - media::kMediaGcmTagBytes);
+    size_t pt_len = pt.size();
+    const auto nonce12 = media::buildNonce(ms->nonce_prefix, packet_counter++);
+    if (!aead.open(ms->key.data(), nonce12.data(), ct.data(), ct.size(),
+                   pt.data(), pt_len) ||
+        pt_len == 0)
+      break;  // auth failure: stop (and report below)
+
+    const bool is_kf = (h.flags & media::kFlagKeyframe) != 0;
+    access_units++;
+    if (is_kf) keyframes++;
+    if (access_units == 1) {
+      first_was_keyframe = is_kf;
+      // Real H.264 validation: annex-B start code + NAL types. The MFT's
+      // first output is a stream-start IDR with in-band SPS/PPS (7/8/5).
+      const auto types = nalTypes(pt);
+      bool has_idr = false, has_sps = false;
+      for (uint8_t t : types) {
+        if (t == 5) has_idr = true;
+        if (t == 7) has_sps = true;
+      }
+      first_valid_h264 = !types.empty() && has_idr && has_sps;
+    }
+    if (access_units >= 8) break;  // also covers a full batch envelope
+  }
+  repaint_stop = true;
+  repaint.join();
+  sock.close();
+
+  // ---------------------------------------------------------------- verify
+  const auto metrics = mgr.metrics(kTestId3);
+  if (access_units == 0) {
+    server.stop();
+    mgr.unshareWindow(kTestId3);
+    ::DestroyWindow(hwnd);
+    const uint64_t encoded = frames.encodedTotal();
+    if (encoded == 0) {
+      GTEST_SKIP() << "no H.264 output produced in this session context "
+                   << "(encoded=" << encoded
+                   << ", encoder_error=\"" << frames.firstError()
+                   << "\", manager_errors=" << metrics.error_count
+                   << "). Measured: WGC live capture needs a visible window "
+                      "(interactive session); run via schtasks in the user "
+                      "session. The non-gated path (wiring, handshake, "
+                      "framing) is covered by media_server_test + the "
+                      "selftest.";
+    }
+    FAIL() << "frames were encoded (" << encoded
+           << ") but NONE arrived on the media channel — production wiring "
+              "defect (packets=" << server.packetsSent()
+           << "). encoder_error=\"" << frames.firstError()
+           << "\" manager_errors=" << metrics.error_count;
+  }
+
+  EXPECT_TRUE(first_was_keyframe)
+      << "PROTOCOL §9.5: the first packet on a (re)start MUST be a keyframe; "
+         "got "
+      << access_units << " packets, " << keyframes << " keyframes";
+  EXPECT_TRUE(first_valid_h264)
+      << "first access unit is not a valid H.264 stream-start (want annex-B "
+         "NALs incl. SPS + IDR; this is the real MFT output)";
+
+  // Measurable result (stable token in the test log; structured values
+  // only — never payload content).
+  const auto enc_last = encoder_factory.last;
+  std::fprintf(stdout, "RWH-E2E media_channel_au=%zu keyframes=%zu "
+               "encoded_total=%llu packets_sent=%llu obsolete_drops=%llu "
+               "encoder_sessions=%zu encoder=%s\n",
+               access_units, keyframes,
+               static_cast<unsigned long long>(frames.encodedTotal()),
+               static_cast<unsigned long long>(server.packetsSent()),
+               static_cast<unsigned long long>(server.obsoleteDrops()),
+               enc_last ? enc_last->encoderSessions() : 0u,
+               enc_last ? enc_last->selectedEncoder().c_str() : "(none)");
+  std::fflush(stdout);
+
+  // ------------------------------------------------------------ teardown
+  // unshareWindow is synchronous: it stops the session (encoder teardown:
+  // best-effort drain + EOS — bounded), joins the worker, and only then
+  // releases the adapter surface.
+  server.stop();
+  const core::CaptureError ue = mgr.unshareWindow(kTestId3);
+  EXPECT_EQ(ue, core::CaptureError::None);
+  ASSERT_TRUE(WaitFor([&source] { return source.surfaceCount() == 0u; }, 5000))
+      << "surface still open: " << source.surfaceCount();
+  EXPECT_FALSE(mgr.isShared(kTestId3));
+  ::DestroyWindow(hwnd);
+}
+
 int main(int argc, char** argv) {
   // RW-H-011b: strip --wgc-diag BEFORE gtest parses argv (gtest would
-  // reject the unknown flag). RW-H-012: same for --wgc-h264.
+  // reject the unknown flag). RW-H-012: same for --wgc-h264. RW-H-014:
+  // same for --wgc-media.
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
-    if (arg == "--wgc-diag" || arg == "--wgc-h264") {
+    if (arg == "--wgc-diag" || arg == "--wgc-h264" || arg == "--wgc-media") {
       if (arg == "--wgc-diag") g_diag = true;
       if (arg == "--wgc-h264") g_h264 = true;
+      if (arg == "--wgc-media") g_media = true;
       for (int j = i; j < argc - 1; ++j) argv[j] = argv[j + 1];
       --argc;
       --i;
