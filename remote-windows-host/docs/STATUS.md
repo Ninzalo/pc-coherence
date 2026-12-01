@@ -1,6 +1,127 @@
 # Windows Host — STATUS
 
-Last updated: 2026-12-02 (RW-H-018, H-INPUT — branch
+Last updated: 2026-12-02 (RW-H-019, H-WINDOWS — branch
+`agent/H-WINDOWS/RW-H-019`, base main @ `b70f97b`, code @
+`1d57564`; awaiting INTEGRATION — the integration task FF-merges to
+main and re-verifies the merged SHA):
+**paired-client window_action handling + Win32 window control — Stage
+3A source-side dismissal (host half) — IMPLEMENTED.** window_action of
+every kind was previously answered DENIED `not_implemented` even when
+PAIRED (the app/SessionAuth.cpp placeholder), so a paired client could
+not activate/minimize/restore any remote window, stop a window's
+stream, or request source-side closure of a remote dialog. This change
+makes the host HANDLE window_action from PAIRED clients and reply with
+a typed window_action_result:
+(1) PORTABLE SERVICE — NEW `core/window_control.{hpp,cpp}`:
+`WindowActionService` turns one protocol WindowAction (window_id +
+kind) into one typed protocol WindowActionResult, executing ONLY an
+allow-listed set — activate, minimize, restore, stop_streaming,
+request_close — everything else (UNSPECIFIED + any future/unknown
+value) is REJECTED `not_allowed` (no arbitrary window operations).
+Target resolution: window_id (durable UUID) -> live registry record;
+unknown -> typed `not_found` and NOTHING is executed (never a wild
+handle). Unpaired -> DENIED `not_paired` (PROTOCOL §6, nothing
+executed). Platform operations go through an injected `IWindowControl`
+seam (activate/minimize/restore/requestClose) and the per-window
+capture-session stop through an `ICaptureSessionStopper` seam — fully
+portable, unit-tested on any host with a recording fake. SAFE CLOSE
+semantics (hard rule, plan: "Closing the Client presentation of a MAIN
+window must not silently terminate the app"; Stage 3A: the Client
+requests the HOST close the remote dialog and keeps the presentation
+visible until the Host confirms): request_close on an AUXILIARY window
+(= any non-Main role) posts WM_CLOSE via the seam and waits a bounded
+time (default 300ms) for the app's decision — the application owns the
+close (its own unsaved-data prompt works; the remote user answers it in
+the mirrored stream), and the registry's window_remove (RW-H-017) is
+the authoritative close signal whenever the app eventually closes; on
+a MAIN window request_close = stop_streaming (unshare ONLY) — the
+window stays on the desktop and the app is NEVER terminated/killed.
+stop_streaming stops ONLY that window's capture session (FR-04: a
+dialog closing must not stop the parent stream); idempotent
+(already-stopped = OK). A refused/failed close reports state=FAILED
+(`close_refused`/`close_failed`/`action_failed`/`stream_stop_failed`)
+and the window STAYS VISIBLE — the client keeps its presentation and
+reports the failure; the host never force-closes.
+(2) WIN32 ADAPTER — NEW `win32/windows/Win32WindowControl.{hpp,cpp}`
+(WIN32-only, compiles only on the runner; NOT RUN on macOS by design):
+real SetForegroundWindow (GetForegroundWindow no-op when already
+foreground, direct call, then the documented AttachThreadInput
+foreground-lock escalation — the RW-H-018 approach), ShowWindow
+SW_MINIMIZE/SW_RESTORE, and PostMessage WM_CLOSE (exactly one
+message, zero parameters) + a bounded IsWindow decision poll. The
+adapter NEVER calls DestroyWindow and never terminates the process —
+the seam exposes no destroy surface at all (the never-force-kill rule
+is structural). Malformed handle tokens fail the local parse BEFORE
+any Win32 call (never a wild handle). Documented edge case (header):
+Windows may reuse an HWND value within the bounded wait — the
+UUID-keyed window_remove corrects the client's state either way.
+(3) REQUEST DISPATCH — app/SessionAuth.{hpp,cpp}: the
+not_implemented placeholder is replaced — a PAIRED window_action is
+executed through the injected `ControlServices.window` service (a new
+`core::WindowActionService*` member; nullptr keeps the legacy
+not_implemented placeholder so all pre-injection behavior stays
+byte-identical) and the typed WindowActionResult (window_id + kind
+echoed; state OK/DENIED/FAILED + error_code + stable safe_message) is
+returned on the window_action_result envelope with the request_id
+echoed; an UNPAIRED window_action is DENIED `not_paired` (the gated
+path, unchanged). Structured audit event `session.window_action`
+(window UUID + action enum name + result state + stable error code —
+never window titles or handle values, no PII).
+(4) PRODUCTION WIRING — app/AppController.cpp (WIN32 block)
+constructs `win32::Win32WindowControl` + a CaptureSessionManager
+unshare adapter (stops ONLY the given window's session) +
+`core::WindowActionService` over the live registry and sets
+`services.window`; registry/capture manager/service outlive the
+handler via local destruction order.
+(5) TESTS — NEW portable `tests/window_action_test.cpp` (19 cases) on
+the recorded fake seams: each allow-listed action executes + typed
+OK; platform failure -> FAILED `action_failed`; stop_streaming stops
+ONLY that session (idempotent AlreadyStopped = OK; Failed = typed);
+unknown window -> not_found with NOTHING executed (no seam call of any
+kind); unpaired -> not_paired with nothing executed; non-allow-listed
+(UNSPECIFIED + out-of-range value 99) -> not_allowed; request_close
+auxiliary posts WM_CLOSE (the only close path the seam exposes — never
+a destroy); request_close main = stop_streaming (no close post, no
+window ops); refused close -> FAILED `close_refused` + the window is
+still live in the registry (not force-removed); failed post -> FAILED
+`close_failed`; SessionAuth dispatch — unpaired denied typed (request_id
+echoed, nothing executed), paired executed through the seams (OK,
+kind/window_id echoed), paired unknown window -> not_found typed,
+paired without a service -> legacy not_implemented (byte-identical).
+NEW WIN32-only `tests/win32_window_control_smoke_test.cpp` (4 cases,
+NOT RUN on macOS by design): SAFETY — CONSTRUCT-ONLY: asserts the
+PostMessage parameters build as WM_CLOSE/0/0, the ShowWindow commands
+map to SW_MINIMIZE/SW_RESTORE, and that malformed tokens fail the
+parse BEFORE any Win32 call (activate/minimize/restore/requestClose
+fed ONLY malformed tokens — no SetForegroundWindow/ShowWindow/
+PostMessage ever runs against the user's session from the test suite;
+a valid token must never be fed here). The real execution path on
+live windows is NOT RUN by the test suite (production path of the
+interactive-session host). NO protocol change (the existing
+WindowAction/WindowActionResult types + codec + validation are
+consumed as-is); resize_request/frame_rate_request remain
+not_implemented (T10/T11). **macOS: 253/253 CTest** (234 baseline +
+19 new, exit 0, 7.43 s; the new suite re-run in isolation = 19/19,
+deterministic; the 4 WIN32-only `Win32WindowControlSmoke.*` cases +
+all other WIN32 targets NOT RUN on macOS by design). **Windows
+runner** (DESKTOP-PC, MSVC 14.51 / Windows SDK 10.0.26100.0 / CMake
+4.5.1 / Ninja 1.13.2 / git 2.54.0; runner `prepare
+b70f97b8656c00ff25183bad1de0f8a7fa5c1693`, then branch fetched +
+checked out at `1d57564ca56440eb1840f20753fd5373eaa6799b`, `git
+rev-parse HEAD` confirmed): `build` -> `RWH status=build_ok` (exit 0);
+`unit-tests` -> **100% tests passed out of 293** (270 baseline + 23
+new = 291 passed + 2 honest session-0 skips, `RWH ctest_exit=0`,
+`RWH status=tests_ok`, 52.2 s; the new `WindowActionService.*` /
+`WindowActionDispatch.*` / `Win32WindowControlSmoke.*` cases all
+passed, first run — no pre-existing SignalingE2E flake hit);
+`selftest` -> selftest JSON `passed:true` (pairing accepted,
+launch started/unknown rejected, media handshake + keyframe, 3
+packets), `RWH selftest_exit=0`, `RWH status=selftest_ok`. Runner
+alive at the end (`RWH status=ok`); the user's interactive session was
+undisturbed (no real window control from the test suite — construct-
+only + malformed tokens only; selftest is headless loopback).
+
+Earlier header state (2026-12-02, RW-H-018, H-INPUT — branch
 `agent/H-INPUT/RW-H-018`, base main @ `81f8cd5`, code @ `aaddd46`;
 **MERGED (FF) to main @
 `0f762cfa899e9b148a1eb34005986e641610ed0a`** (fast-forward, 3 commits;
