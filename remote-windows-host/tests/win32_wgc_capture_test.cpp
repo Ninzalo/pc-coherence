@@ -895,20 +895,15 @@ TEST(WgcCaptureH264, LiveWgcEncodeToMediaChannel) {
   const media::MediaStream* ms = streams.find(kTestId3);
   ASSERT_NE(ms, nullptr);
 
-  // WGC emits frames only on CONTENT CHANGE — keep the window
-  // repainting for the whole collection (bounded; the thread joins
-  // before the test ends).
-  std::atomic<bool> repaint_stop{false};
-  std::thread repaint([&repaint_stop, hwnd] {
-    for (;;) {
-      if (repaint_stop.load()) break;
-      ::RedrawWindow(hwnd, nullptr, nullptr,
-                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
-      std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    }
-  });
-
   // ------------------------------------------------- collect + verify AUs
+  // WGC emits frames only on CONTENT CHANGE. Paint from THIS thread
+  // (the window's OWNING thread): RDW_UPDATENOW then processes
+  // WM_PAINT synchronously inline — no message pump needed (the
+  // RW-H-011 pattern). A separate repaint thread would DEADLOCK:
+  // cross-thread RDW_UPDATENOW waits for the owning thread to handle
+  // WM_PAINT, and this thread never pumps while it collects (measured
+  // 2026-12-01: repaint thread stuck in RedrawWindow, the test hung
+  // forever in repaint.join()).
   uint32_t packet_counter = 0;  // §9.4 per-connection nonce counter
   size_t access_units = 0;
   size_t keyframes = 0;
@@ -916,12 +911,20 @@ TEST(WgcCaptureH264, LiveWgcEncodeToMediaChannel) {
   bool first_valid_h264 = false;
   const auto collect_deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(60000);
+  auto last_repaint = std::chrono::steady_clock::now();
   while (std::chrono::steady_clock::now() < collect_deadline) {
+    if (access_units >= 8) break;  // also covers a full batch envelope
     uint8_t hbuf[media::kMediaHeaderBytes];
     size_t got = 0;
     bool have_header = false;
     while (got < sizeof(hbuf)) {
-      if (std::chrono::steady_clock::now() >= collect_deadline) break;
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= collect_deadline) break;
+      if (now - last_repaint >= std::chrono::milliseconds(200)) {
+        last_repaint = now;
+        ::RedrawWindow(hwnd, nullptr, nullptr,
+                       RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+      }
       const std::int64_t n = sock.recvSome(hbuf + got, sizeof(hbuf) - got, err);
       if (n <= 0) break;  // closed: stop collecting
       got += static_cast<size_t>(n);
@@ -968,10 +971,7 @@ TEST(WgcCaptureH264, LiveWgcEncodeToMediaChannel) {
       }
       first_valid_h264 = !types.empty() && has_idr && has_sps;
     }
-    if (access_units >= 8) break;  // also covers a full batch envelope
   }
-  repaint_stop = true;
-  repaint.join();
   sock.close();
 
   // ---------------------------------------------------------------- verify
