@@ -103,7 +103,9 @@ HWND CreateTestWindow() {
   wc.cbSize = sizeof(wc);
   wc.lpfnWndProc = TestWndProc;
   wc.hInstance = ::GetModuleHandleW(nullptr);
-  wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+  wc.hCursor = nullptr;  // default cursor (the ANSI/wide IDI_ constant
+                         // forms depend on the UNICODE define order —
+                         // not worth it for a test window)
   wc.hbrBackground = nullptr;
   wc.lpszClassName = kClass;
   if (::RegisterClassExW(&wc) == 0) {
@@ -200,15 +202,17 @@ TEST(MediaE2E, RealWindowToH264OverMediaChannel) {
   app::PairedKeyStore key_store;
   key_store.acquire(kSessionKeyHex);  // test pairing epoch (not a secret)
   media::StreamRegistry streams;
-  net::AeadCng aead;
+  media::AeadCng aead;
   struct Shared : net::IMediaSharedProvider {
     core::CaptureSessionManager* m;
+    explicit Shared(core::CaptureSessionManager* mgr) : m(mgr) {}
     std::vector<std::string> sharedWindowIds() const override {
       return m ? m->sharedWindowIds() : std::vector<std::string>{};
     }
   } shared{&mgr};
   struct Keys : net::IMediaKeyProvider {
     app::PairedKeyStore* s;
+    explicit Keys(app::PairedKeyStore* store) : s(store) {}
     std::string latestKey() const override {
       return s ? s->latestKey() : std::string();
     }

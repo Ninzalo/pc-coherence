@@ -307,7 +307,7 @@ class ProductionWindowSink : public win32::WindowSourceSink {
   core::WindowRegistry* registry;
   core::CaptureSessionManager* capture_mgr;
   core::LaunchService* launch;
-  Logger* log;
+  app::Logger* log;  // app-qualified: this struct is at global scope
   std::set<std::string> live_sessions;  // last observed launch sessions
 
   void onWindowEvent(const core::WindowEvent& event) override {
@@ -337,7 +337,7 @@ class ProductionWindowSink : public win32::WindowSourceSink {
           // Structured, secret-free: the typed error token only
           // (ConsentRequired = the user must grant screen-capture
           // access once — a USER ACTION, never logged with detail).
-          log->write(LogLevel::Info, "capture.share_failed",
+          log->write(app::LogLevel::Info, "capture.share_failed",
                      {{"reason", captureErrorToken(ce)}});
         }
       }
@@ -536,7 +536,7 @@ int AppController::runGui(const Options& opts) {
   core::CaptureSessionManager capture_mgr(capture_source, encoder_factory,
                                           frame_store);
   core::WindowRegistry window_registry;
-  net::AeadCng media_aead;
+  media::AeadCng media_aead;
   win32::Win32WindowSource window_source;
   ProductionWindowSink window_sink;
   window_sink.registry = &window_registry;
@@ -546,6 +546,7 @@ int AppController::runGui(const Options& opts) {
   KeyStoreKeyProvider media_keys(&key_store);
   struct SharedWindowsProvider : net::IMediaSharedProvider {
     core::CaptureSessionManager* mgr;
+    explicit SharedWindowsProvider(core::CaptureSessionManager* m) : mgr(m) {}
     std::vector<std::string> sharedWindowIds() const override {
       return mgr ? mgr->sharedWindowIds() : std::vector<std::string>{};
     }
