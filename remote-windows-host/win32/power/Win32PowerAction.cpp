@@ -17,7 +17,6 @@
 // against the installed SDK: um\powrprof.h). powrprof.h is guarded and
 // safe to include on both old and new SDKs.
 #include <powrprof.h>
-#include <vector>
 
 // SDK 10.0.26100 note (plan rule 2, verified on the runner 2026-12-01):
 // the documented SHTDN_REASON_* shutdown-reason constants (winnt.h per
@@ -74,10 +73,12 @@ PowerCallResult sleepCall() {
 // buffer outlives the call.
 PowerCallResult shutdownCall() {
   PowerCallResult r;
-  std::vector<wchar_t> msg(L"RemoteWindows Host: shutdown requested by a paired client");
+  // Non-const array (not a string literal): this SDK's lpMessage is a
+  // non-const LPWSTR (see the note above).
+  wchar_t msg[] = L"RemoteWindows Host: shutdown requested by a paired client";
   const BOOL ok = InitiateSystemShutdownExW(
       nullptr,
-      msg.data(),
+      msg,
       10, FALSE, FALSE,
       SHTDN_REASON_PLANNED | SHTDN_REASON_MAJOR_OTHER |
           SHTDN_REASON_MINOR_MAINTENANCE);
