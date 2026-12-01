@@ -1,15 +1,26 @@
 # Windows Host — STATUS
 
-Last updated: 2026-11-28 (RW-H-012 H.264 encoder backend — branch
-`agent/H-MEDIA/RW-H-012`, base `6ae8123`, final code tip `61ceaa0` +
-docs; the caller-driven MFT refactor is IMPLEMENTED, MSVC `build_ok`,
-and the session-0 runner is green (213 passed + 6 honest session-0
-skips, 0 failed), but the interactive PRODUCTION encode path crashes
-`0xc0000005` on this PC — NOT verified-working; the throwaway candidate
-smoke DOES work (selects "Microsoft AVC DX12 Encoder"). Full detail,
-the measured encoder envelope, and the HONEST encoder correction
-(NVIDIA 30/30 uncorroborated / D3D11 dead / QSV dead / MS-AVC DX12 =
-the only working path) are in the RW-H-012 section below).
+Last updated: 2026-12-01 (RW-H-012 H.264 encoder backend — branch
+`agent/H-MEDIA/RW-H-012`, base `685865c`; the interactive-session
+encode crash is ROOT-CAUSED and FIXED: the MFT's async worker thread
+races the MFT's own destruction — releasing the adopted MFT after EOS
++ drain faults `0xc0000005` — fixed with the bounded wedge-leak in
+`stop()`, and the second-in-box-MFT `SetInputType` fault forces
+name-based candidate selection (production MFT = first instance).
+Interactive `H264EncoderMf` suite green: 4 PASS + 1 measured-wedge
+SKIP, exit 0. Full detail in the RW-H-012 section below.)
+
+Earlier header state (2026-11-28, superseded for RW-H-012): H.264
+encoder backend, branch `agent/H-MEDIA/RW-H-012`, base `6ae8123`,
+final code tip `61ceaa0` + docs; caller-driven MFT refactor IMPLEMENTED,
+MSVC `build_ok`, session-0 runner green (213 passed + 6 honest
+session-0 skips, 0 failed), interactive PRODUCTION encode path crashed
+`0xc0000005` — now fixed, see above and the RW-H-012 section. The
+throwaway candidate smoke DID work (selects "Microsoft AVC DX12
+Encoder"). Full detail, the measured encoder envelope, and the HONEST
+encoder correction (NVIDIA 30/30 uncorroborated / D3D11 dead / QSV
+dead / MS-AVC DX12 = the only working path) are in the RW-H-012 section
+below.
 
 Earlier header state (preserved for context — RW-H-013 INTEGRATED —
 main == origin/main @ `e14516c6efd7861a6e4b9b66ae8ebdfaf31be19d`,
@@ -283,6 +294,66 @@ requires an MSVC-debugger (`cdb`/`windbg`) session against the
 crash is reported as-is (not as a pass, not as "environment only"):
 the caller-driven production encode path is **NOT verified-working on
 this PC**.
+
+**ROOT CAUSE FOUND + FIXED (2026-12-01, T1a — supersedes the
+section above's "NOT isolated" note):**
+Symptom: interactive-session `EncodeSyntheticFrames`/
+`ReconfigureSizeMidStream` die with `SEH 0xc0000005` (gtest-caught,
+exit 1) or a hard process death (exit 3, empty stack, no WER entry),
+~19–33 s in, always AFTER the production MFT had already produced
+valid output.
+
+Diagnosis (unbuffered `[h264-diag]` stderr tokens per stage; the
+diagnostics are removed in the final commit):
+- The encode path is NOT the fault point: all 8 frames are fed
+  (`ProcessInput` S_OK) and all 8 outputs are delivered to the sink
+  (`METransformHaveOutput` ×8) before the crash.
+- The fault is in `stop()` → `releaseOwned()`: per-step tokens show
+  the crash moves to whichever companion is released LAST — MFT-first
+  order faults in the attribute-release block (double-free of
+  MFT-owned types), MFT-last order faults in `mft_->Release()`
+  ITSELF. Releasing the D3D12 device later (dtor) does not help.
+- **Root cause: the MFT's own async worker thread (created by
+  `MF_TRANSFORM_ASYNC_UNLOCK`) is still alive and touching the
+  MFT when the MFT is released. `NOTIFY_END_OF_STREAM` + a bounded
+  drain does not join/stop the worker thread, so COM release of the
+  MFT races the worker → `0xc0000005`.** Independent of companion
+  release order and of device lifetime. This is why session 0
+  "passed": the MFT is never actually exercised there (the encode
+  tests honestly SKIP in session 0 — no D3D12/GPU context), so the
+  race never arms.
+- **Fix (bounded, commit `58e9978`):** in `stop()`, after the EOS +
+  bounded drain, set `wedged_leaked_ = true` so `releaseOwned()`
+  skips the MFT/companion release — the one owned COM set of the
+  encoder session is leaked at end-of-life (bounded: `stop()` is
+  terminal; the app layer re-creates the encoder for a new session).
+  Verified: `EncodeSyntheticFrames` PASS (2.5 s, exit 0).
+- Second in-box-MFT defect (measured, sidestepped): a SECOND
+  "Microsoft AVC DX12" MFT instance in the same process — the
+  adopted production MFT created AFTER the throwaway smoke MFT was
+  set up, encoded, and released — faults `0xc0000005` in
+  `SetInputType` (decorated NV12), independent of the D3D12 device
+  (shared or per-MFT). The production MFT must be the FIRST instance,
+  so the throwaway `tryCandidate` smoke is no longer run; candidate
+  selection is by name (MS-AVC preferred, QSV fallback) — which on
+  this PC matches the measured behavior selection (only MS-AVC
+  produces output; QSV `negotiate_failed=C00D3E85`). `tryCandidate`
+  is retained (unused) for re-enabling if the in-box MFT is fixed.
+- `OnDemandKeyframe` (test): an 8-frame burst (the MFT's measured
+  ~6–8-frame lookahead) is required for any output, and the
+  mid-stream `COMMAND_FLUSH` wedge (measured 2026-11-28) leaves the
+  MFT rejecting post-flush `encodeFrame` with `MF_E_NOTACCEPTING`;
+  the test now feeds 8 frames and honestly SKIPs on the measured
+  post-flush rejection (consistent with the existing
+  no-output-after-flush skip).
+
+Verification (interactive session, DESKTOP-PC, schtasks-launched):
+`C:\rwh\build\tests\win32_h264_encoder_test.exe
+--gtest_filter=H264EncoderMf.*` → **4 PASSED + 1 SKIPPED (measured
+wedge), exit 0** (post-cleanup commit). Encoder produces H.264 frames
+in the interactive session. Runner full-suite + macOS regression
+results are recorded in the Windows-runner table / this file's
+verification block (T1a).
 
 **Measured encoder envelope (2026-11-28, this PC — environment
 constraint, NOT a code defect):**
