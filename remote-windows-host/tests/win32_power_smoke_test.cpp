@@ -57,7 +57,7 @@ TEST(Win32PowerSmoke, PowerActionConstructsAndBindsExecutor) {
   // action on this machine — the mock executor covers that flow).
   win32::Win32PowerAction action;
   const core::PowerExecutor exec = action.executor();
-  EXPECT_TRUE(static_cast<bool>(exec));
+  EXPECT_TRUE(static_cast<bool>(exec.execute));
 }
 
 }  // namespace

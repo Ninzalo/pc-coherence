@@ -11,7 +11,12 @@
 // that order stable.
 #include "app/Win32Env.hpp"
 
-#include <power.h>  // SetSuspendState (not pulled in by <windows.h>)
+// SDK 10.0.26100 note (plan rule 2, verified on the runner 2026-12-01):
+// <power.h> (the documented home of SetSuspendState in older SDKs) was
+// REMOVED — SetSuspendState is now declared in <powrprof.h> (checked
+// against the installed SDK: um\powrprof.h). powrprof.h is guarded and
+// safe to include on both old and new SDKs.
+#include <powrprof.h>
 
 namespace remotewindows::win32 {
 
