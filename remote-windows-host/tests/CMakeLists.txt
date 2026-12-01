@@ -15,6 +15,7 @@ set(RWH_TESTS
   capture_pipeline_test
   input_test
   input_router_test
+  window_action_test
   pairing_test
   power_policy_test
   power_adapter_test
@@ -36,7 +37,12 @@ set(RWH_TESTS
 # app-layer session state machine so the REAL request dispatch
 # (unpaired input_event denied by the drop; paired input_event routed
 # to the window registry HWND through the fake sink; HELLO capability
-# honesty) is testable on any host. media_server_test compiles the
+# honesty) is testable on any host. window_action_test (RW-H-019)
+# compiles the same app-layer session state machine so the REAL
+# request dispatch (unpaired window_action denied with the typed
+# result; paired window_action executed through the fake IWindowControl
+# + ICaptureSessionStopper seams with the registry-resolved target) is
+# testable on any host. media_server_test compiles the
 # portable app-layer media stores (RW-H-014: PairedKeyStore +
 # LatestFrameStore).
 # media_key_lifecycle_test (T2-DEBUG-1) compiles the portable app-layer
@@ -47,6 +53,8 @@ set(RWH_TESTS
 set(session_auth_test_sources
     ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp)
 set(input_router_test_sources
+    ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp)
+set(window_action_test_sources
     ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp)
 set(media_server_test_sources
     ../app/PairedKeyStore.cpp ../app/LatestFrameStore.cpp)
@@ -208,6 +216,30 @@ if(WIN32)
     GTest::gtest_main
     Threads::Threads)
   gtest_discover_tests(win32_input_smoke_test DISCOVERY_TIMEOUT 30)
+endif()
+
+# Win32 window-action adapter smoke test (RW-H-019, H-WINDOWS, Stage 3A
+# source-side dismissal). Created ONLY on Windows: win32/windows/
+# Win32WindowControl.cpp (and this test) must NOT compile on macOS.
+# SAFETY: construct-only — asserts the PostMessage WM_CLOSE parameter
+# build (WM_CLOSE, 0, 0), the ShowWindow SW_MINIMIZE/SW_RESTORE command
+# mapping, and that malformed handle tokens fail the parse BEFORE any
+# Win32 call (never a wild handle). It NEVER calls SetForegroundWindow
+# / ShowWindow / PostMessage with a valid token — no real window
+# control ever reaches the user's interactive session from the test
+# suite. The real execution path (on live windows) is NOT RUN by the
+# test suite (production path of the interactive-session host); the
+# portable logic over a fake seam is covered by window_action_test.
+if(WIN32)
+  add_executable(win32_window_control_smoke_test
+    win32_window_control_smoke_test.cpp)
+  target_link_libraries(win32_window_control_smoke_test PRIVATE
+    rwh_win32_windows
+    GTest::gtest
+    GTest::gtest_main
+    Threads::Threads
+    user32)
+  gtest_discover_tests(win32_window_control_smoke_test DISCOVERY_TIMEOUT 30)
 endif()
 
 # Win32 production-path media integration test (RW-H-014, H-FOUND).

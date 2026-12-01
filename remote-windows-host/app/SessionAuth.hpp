@@ -33,7 +33,8 @@
 namespace remotewindows::core {
 class CatalogService;
 class LaunchService;
-class PowerService;  // RW-H-015 (FR-08): typed SYSTEM_POWER_REQUEST adapter
+class PowerService;      // RW-H-015 (FR-08): typed SYSTEM_POWER_REQUEST adapter
+class WindowActionService;  // RW-H-019 (Stage 3A): allow-listed WINDOW_ACTION
 }
 
 namespace remotewindows::app {
@@ -66,6 +67,14 @@ struct ControlServices {
   // key/button state). nullptr = input_event stays dropped (pre-RW-H-018
   // behavior), so every pre-injection behavior stays byte-identical.
   core::InputRouter* input = nullptr;
+  // RW-H-019 (Stage 3A source-side dismissal): the window-action
+  // service (allow-listed activate/minimize/restore/stop_streaming/
+  // request_close via the injected IWindowControl + ICaptureSession-
+  // Stopper seams, target resolution via the window registry, typed
+  // WindowActionResult). nullptr = legacy placeholder (not_implemented
+  // for a paired client) so all pre-injection behavior stays
+  // byte-identical.
+  core::WindowActionService* window = nullptr;
 };
 
 

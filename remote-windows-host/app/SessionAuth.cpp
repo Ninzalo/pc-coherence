@@ -8,6 +8,7 @@
 #include "core/catalog_service.hpp"
 #include "core/input_router.hpp"
 #include "core/power_service.hpp"
+#include "core/window_control.hpp"
 
 namespace remotewindows::app {
 
@@ -256,6 +257,21 @@ std::vector<protocol::Envelope> SessionAuth::controlReply(
   }
 
   if (k == "window_action") {
+    // RW-H-019 (Stage 3A source-side dismissal): window_action is now
+    // HANDLED for PAIRED clients. The allow-listed
+    // activate/minimize/restore/stop_streaming/request_close are
+    // executed through the injected window-action service — target
+    // resolution window_id -> live registry record (never a wild
+    // handle; unknown -> typed not_found), the platform window
+    // operations + the per-window capture-session stop behind the
+    // injectable IWindowControl / ICaptureSessionStopper seams, and
+    // safe close semantics (auxiliary = PostMessage WM_CLOSE so the
+    // app's own unsaved-data prompt works; main = stop_streaming,
+    // never a terminate/force-kill) — and the typed
+    // WindowActionResult (OK/DENIED/FAILED + error_code + safe_message)
+    // is returned. UNPAIRED requests are DENIED with error_code
+    // "not_paired" (PROTOCOL §6; nothing is executed). A missing
+    // service (null) keeps the legacy not_implemented placeholder.
     protocol::Envelope out;
     out.kind = "window_action_result";
     out.request_id = in.request_id;
@@ -264,9 +280,16 @@ std::vector<protocol::Envelope> SessionAuth::controlReply(
       war.window_id = wa->window_id;
       war.kind = wa->kind;
     }
-    war.state = protocol::WindowActionResultState::DENIED;
-    war.error_code = paired ? "not_implemented" : "not_paired";
-    war.safe_message = safeMessageFor(war.error_code);
+    if (paired && services_ && services_->window) {
+      protocol::WindowAction req;
+      if (const auto* wa = std::get_if<protocol::WindowAction>(&in.payload))
+        req = *wa;
+      war = services_->window->handle(req, /*paired=*/true);
+    } else {
+      war.state = protocol::WindowActionResultState::DENIED;
+      war.error_code = paired ? "not_implemented" : "not_paired";
+      war.safe_message = safeMessageFor(war.error_code);
+    }
     out.payload = war;
     return {out};
   }
@@ -585,6 +608,28 @@ bool SignalingSessionHandler::onEnvelope(net::Connection& c,
       const auto rr = session->lastInputRoute();
       fields.push_back(
           {"route", rr ? core::inputRouteResultName(*rr) : "none"});
+    } else if (e.kind == "window_action" &&
+               session->state() == SessionState::Paired) {
+      // RW-H-019 (Stage 3A): typed window-action result. Stable fields
+      // only: the window UUID (already sent to the client in
+      // window_announce — not PII) + the action enum name + the result
+      // state + the stable error code. Never log window titles or
+      // handle values.
+      event = "session.window_action";
+      if (const auto* wa =
+              std::get_if<protocol::WindowAction>(&e.payload))
+        fields.push_back(
+            {"action", protocol::windowActionKindName(wa->kind)});
+      if (!replies.empty() && replies[0].kind == "window_action_result")
+        if (const auto* r =
+                std::get_if<protocol::WindowActionResult>(
+                    &replies[0].payload)) {
+          fields.push_back({"window", r->window_id});
+          fields.push_back(
+              {"state", protocol::windowActionResultStateName(r->state)});
+          if (!r->error_code.empty())
+            fields.push_back({"error", r->error_code});
+        }
     } else if (isGatedControlKind(e.kind) &&
                session->state() != SessionState::Paired) {
       event = "session.gated";  // dropped or not_paired rejection

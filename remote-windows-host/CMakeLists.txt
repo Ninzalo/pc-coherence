@@ -32,6 +32,7 @@ add_library(rwh_core STATIC
   core/pairing.cpp
   core/power_policy.cpp
   core/power_service.cpp
+  core/window_control.cpp
   core/authorization.cpp
   core/capture_gate.cpp
   core/capture_session_manager.cpp)
@@ -87,8 +88,16 @@ endif()
 # thread + periodic EnumWindows reconciliation scan feeding the portable
 # WindowRegistry (core/window_registry.hpp). Windows-only: there is no
 # macOS port of this target (NOT RUN on macOS by design).
+# Win32WindowControl (RW-H-019, H-WINDOWS, Stage 3A source-side
+# dismissal): the real SetForegroundWindow / ShowWindow / PostMessage
+# WM_CLOSE surface of the portable core::IWindowControl seam
+# (core/window_control.hpp) — the safe-close contract is in the header
+# (PostMessage WM_CLOSE + bounded decision wait; NEVER DestroyWindow /
+# terminate).
 if(WIN32)
-  add_library(rwh_win32_windows STATIC win32/windows/Win32WindowSource.cpp)
+  add_library(rwh_win32_windows STATIC
+    win32/windows/Win32WindowSource.cpp
+    win32/windows/Win32WindowControl.cpp)
   target_link_libraries(rwh_win32_windows PUBLIC rwh_core user32)
 endif()
 

@@ -36,6 +36,7 @@
 #include "core/capture_session_manager.hpp"
 #include "core/input_router.hpp"
 #include "core/power_service.hpp"
+#include "core/window_control.hpp"
 #include "core/window_registry.hpp"
 #include "media/aead_cng.hpp"
 #include "win32/catalog/StartMenuSource.hpp"
@@ -45,6 +46,7 @@
 #include "win32/input/Win32SendInput.hpp"
 #include "win32/power/Win32PowerAction.hpp"
 #include "win32/power/Win32PrivilegeChecker.hpp"
+#include "win32/windows/Win32WindowControl.hpp"
 #include "win32/windows/Win32WindowSource.hpp"
 #endif
 
@@ -589,6 +591,48 @@ int AppController::runGui(const Options& opts) {
         return vs;
       });
   services.input = &input_router;
+  // RW-H-019 (H-WINDOWS, Stage 3A source-side dismissal): paired-client
+  // window_action handling. The portable service (core/window_control.
+  // hpp) resolves window_id -> live registry record (never a wild
+  // handle; unknown -> typed not_found) and executes ONLY the
+  // allow-listed actions:
+  //   activate / minimize / restore — Win32WindowControl (the real
+  //     SetForegroundWindow / ShowWindow surface of IWindowControl),
+  //   stop_streaming                — unshare ONLY that window's
+  //     capture session (CaptureSessionManager; the window stops
+  //     being streamed to clients),
+  //   request_close                 — SAFE CLOSE: an auxiliary window
+  //     gets a PostMessage WM_CLOSE (the APP decides whether to close;
+  //     its own unsaved-data prompt works), a MAIN window becomes
+  //     stop_streaming (unshare) — the app is NEVER terminated or
+  //     force-killed.
+  // Declared after window_registry + capture_mgr (its dependencies);
+  // local destruction order keeps the registry + capture manager +
+  // adapter alive while the handler (and its SessionAuths) reference
+  // the service.
+  win32::Win32WindowControl window_control;
+  struct CaptureSessionStopperAdapter : core::ICaptureSessionStopper {
+    core::CaptureSessionManager* mgr;
+    explicit CaptureSessionStopperAdapter(core::CaptureSessionManager* m)
+        : mgr(m) {}
+    core::StopSessionOutcome stop(const std::string& window_id) override {
+      if (!mgr) return core::StopSessionOutcome::Failed;
+      const bool was_shared = mgr->isShared(window_id);
+      // unshareWindow stops and releases ONLY this window's session
+      // (FR-04: other streams keep running); None = the session
+      // existed or was already stopped (both = the window is
+      // unshared, the idempotent outcome the service expects).
+      const core::CaptureError e = mgr->unshareWindow(window_id);
+      if (e != core::CaptureError::None)
+        return core::StopSessionOutcome::Failed;
+      return was_shared ? core::StopSessionOutcome::Stopped
+                        : core::StopSessionOutcome::AlreadyStopped;
+    }
+  } session_stopper{&capture_mgr};
+  core::WindowActionService window_service(&window_registry,
+                                           &window_control,
+                                           &session_stopper);
+  services.window = &window_service;
   media::AeadCng media_aead;
   win32::Win32WindowSource window_source;
   ProductionWindowSink window_sink;
