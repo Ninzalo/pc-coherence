@@ -1198,6 +1198,10 @@ void MfH264Encoder::pumpUntil(uint32_t timeout_ms) {
   // EndGetEvent is the MFT contract (measured 2026-11-28: failing to
   // re-arm leaves the event stream dead).
   if (!event_sink_ || !gen_ || !mft_ || dead_) return;
+  {
+    static int s_pumpn = 0;
+    if (++s_pumpn <= 24) h264_diag("pump:enter");
+  }
   const DWORD deadline = now_ms() + timeout_ms;
   while (now_ms() < deadline && !dead_) {
     DWORD wr = WaitForSingleObject(event_sink_->have_event(), 25);
@@ -1214,9 +1218,17 @@ void MfH264Encoder::pumpUntil(uint32_t timeout_ms) {
       return;
     }
   }
+  {
+    static int s_pumpe = 0;
+    if (++s_pumpe <= 24) h264_diag("pump:exit");
+  }
 }
 
 void MfH264Encoder::dispatchEvent(IMFAsyncResult* ar) {
+  {
+    static int s_disn = 0;
+    if (++s_disn <= 32) h264_diag("dispatch:enter");
+  }
   if (!gen_ || !mft_) {
     ar->Release();
     return;
@@ -1241,6 +1253,14 @@ void MfH264Encoder::dispatchEvent(IMFAsyncResult* ar) {
   if (FAILED(he) || !ev) return;
   DWORD met = 0;
   ev->GetType(&met);
+  {
+    static int s_metn = 0;
+    if (++s_metn <= 32) {
+      char b[48];
+      snprintf(b, sizeof(b), "dispatch:type=%lu", met);
+      h264_diag(b);
+    }
+  }
   if (met == static_cast<DWORD>(METransformHaveOutput)) {
     IMFSample* oSample = nullptr;
     MFCreateSample(&oSample);
@@ -1295,6 +1315,7 @@ void MfH264Encoder::dispatchEvent(IMFAsyncResult* ar) {
 }
 
 void MfH264Encoder::deliverOutput(IMFSample* sample) {
+  h264_diag("deliver:enter");
   std::vector<uint8_t> payload;
   if (!sample_bytes(sample, &payload) || payload.empty()) return;
   bool keyframe = false;
@@ -1321,6 +1342,7 @@ void MfH264Encoder::deliverOutput(IMFSample* sample) {
   }
   LeaveCriticalSection(&q_cs_);
   ef.frame_seq = out_frame_seq_++;
+  h264_diag("deliver:sink");
   sink_.onEncodedFrame(ef);
 }
 
@@ -1331,6 +1353,12 @@ bool MfH264Encoder::encodeFrame(const CapturedFrame& frame) {
       frame.pixels.size() <
           static_cast<size_t>(frame.width) * frame.height * 4) {
     return false;
+  }
+  {
+    char b[64];
+    snprintf(b, sizeof(b), "enc:feed seq=%llu",
+             static_cast<unsigned long long>(frame.seq));
+    h264_diag(b);
   }
   try {
     // NO pre-pump here (measured 2026-11-28, this PC, Microsoft AVC
@@ -1348,6 +1376,7 @@ bool MfH264Encoder::encodeFrame(const CapturedFrame& frame) {
       return false;
     }
     HRESULT hp = mft_->ProcessInput(0, sample, 0);
+    h264_diag_hr("enc:pi hr=", hp);
     if (hp == kMfNotAccepting) {
       // Queue full (MF_E_NOTACCEPTING): pump until the MFT frees room
       // (bounded 8 s — absorbs the cold start and one slow window),
