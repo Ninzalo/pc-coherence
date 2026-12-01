@@ -1,14 +1,48 @@
 # Windows Host — STATUS
 
-Last updated: 2026-12-01 (RW-H-012 H.264 encoder backend — branch
-`agent/H-MEDIA/RW-H-012`, base `685865c`; the interactive-session
-encode crash is ROOT-CAUSED and FIXED: the MFT's async worker thread
-races the MFT's own destruction — releasing the adopted MFT after EOS
-+ drain faults `0xc0000005` — fixed with the bounded wedge-leak in
-`stop()`, and the second-in-box-MFT `SetInputType` fault forces
-name-based candidate selection (production MFT = first instance).
-Interactive `H264EncoderMf` suite green: 4 PASS + 1 measured-wedge
-SKIP, exit 0. Full detail in the RW-H-012 section below.)
+Last updated: 2026-12-01 (RW-H-012 H.264 encoder backend — **MERGED to
+main** @ `7ef714ab8a66f0e71ae336371695fb3add227099`: clean
+fast-forward of branch `agent/H-MEDIA/RW-H-012` (main was @
+`90c77e8`; 17 commits: the RW-H-012 backend feat + MSVC/SDK fixes +
+caller-driven refactor + interactive-crash root-cause fixes `93eda8e`
+`758c327` `58e9978` `ce2f1b5` + tests + docs; pushed to origin/main).
+Merged-revision verification @ `7ef714a` (T1b integration gate):
+macOS **194/194 CTest** (exit 0, 1.76 s; Win32 app/encoder targets
+NOT RUN on macOS by design) + Windows runner (MSVC 14.51 / SDK
+10.0.26100 / CMake 4.5.1 / Ninja 1.13.2) `prepare 7ef714a` + `build`
+→ `RWH status=build_ok`, `unit-tests` → `100% tests passed out of 219`
+= 216 passed + 3 honest session-0 skips (#213 WgcCapture hermetic
+consent-gate, #214 WgcCaptureH264 live H.264 `--wgc-h264`-gated, #218
+H264EncoderMf.OnDemandKeyframe measured post-flush rejection),
+`Total Test time (real) = 44.55 s`, `RWH ctest_exit=0`, `RWH
+status=tests_ok` (note: the encode-path members now PASS in session 0
+too — the wedge-leak made MFT teardown safe there; only the measured
+post-flush `MF_E_NOTACCEPTING` member still honestly skips), `selftest`
+→ `RWH selftest_exit=0`, `RWH status=selftest_ok`. **Interactive
+regression @ `7ef714a` (DESKTOP-PC, schtasks, user session):
+`win32_h264_encoder_test.exe --gtest_filter=H264EncoderMf.*` → 4 PASS
++ 1 measured-wedge SKIP, EXITCODE=0** — the crash fix survives the
+merge (`EncodeSyntheticFrames` PASS = 8-frame burst → 8 annex-B access
+units; `ReconfigureSizeMidStream` and `CleanShutdownWithPendingFrames`
+PASS; `OnDemandKeyframe` honest SKIP). Root cause + fix: the MFT's
+async worker thread races the MFT's own destruction — releasing the
+adopted MFT after EOS + drain faults `0xc0000005` — fixed with the
+bounded wedge-leak in `stop()` (terminal: one owned COM set per
+encoder session; the app layer re-creates the encoder for a new
+session/size change), and the second-in-box-MFT `SetInputType` fault
+forces name-based candidate selection (production MFT = first
+instance). Runner left at `7ef714a` (clean, no orphan jobs/processes).
+Full detail in the RW-H-012 section below.)
+
+Earlier header state (branch state, 2026-12-01, superseded by the
+RW-H-012 merge): the interactive-session encode crash was ROOT-CAUSED
+and FIXED on branch `agent/H-MEDIA/RW-H-012` (base `685865c`): the
+MFT's async worker thread races the MFT's own destruction — releasing
+the adopted MFT after EOS + drain faults `0xc0000005` — fixed with the
+bounded wedge-leak in `stop()`, and the second-in-box-MFT `SetInputType`
+fault forces name-based candidate selection (production MFT = first
+instance). Interactive `H264EncoderMf` suite green: 4 PASS + 1
+measured-wedge SKIP, exit 0.
 
 Earlier header state (2026-11-28, superseded for RW-H-012): H.264
 encoder backend, branch `agent/H-MEDIA/RW-H-012`, base `6ae8123`,
@@ -174,9 +208,9 @@ their prior counts. Prior build record: RW-H-010 final branch state
 | RW-H-011b — WGC frame-path diagnosis + fix (2026-11-27; branch `agent/H-MEDIA/RW-H-011b`, base main @ `f51f2e4`, final SHA `191caa26d90db2b737b93f3ee3d0d46b73dc5a86`; NOT merged) | `prepare <branch-sha>` (fetch+checkout) + `build` + `unit-tests` (session 0) + INTERACTIVE schtasks runs of the hermetic test with `--wgc-diag` (user session) | **DEFECT FIXED + VERIFIED.** Commits: `de86794` (permanent per-stage counters `frames_arrived`/`frames_wait_returned`/`null_frames`/`size_skips`/`qi_failures`/`copy_failures`/`emitted`/`handler_errors` in the adapter + `frameStats()` + structured start/stop/error log lines (counts/sizes/ids only) + `--wgc-diag` stage-table mode; macOS 194/194 @ that SHA); `76038e1` (MSVC C2653: qualify `remotewindows::core::CaptureError` in the global-scope `errorToken()` helper); `7dc6d4d` (MSVC C2440: SDK 26100 `ID3D11DeviceContext::CopyResource` is void-return + throws → try/catch, skip-and-count); `191caa2` (ROOT-CAUSE FIX — the hermetic test's `FakeEncoder` violated the `IVideoEncoder` seam contract: it only counted frames internally and never called the sink given at construction, so `frames_delivered`/`sink_count` were structurally 0 regardless of adapter health; the fake now holds the sink ref and pushes one stub `EncodedFrame` per source frame, mirroring the portable pipeline test's fake; also asserts `frames_received >= 5` at the gate so live flow is pinned independently of the encoder double). **Diagnostic stage table** (interactive, `7dc6d4d`, 15 s, animated 320×200 window, verbatim): adapter `frames_arrived=58 frames_wait_returned=58 null_frames=0 size_skips=0 qi_failures=0 copy_failures=0 emitted=58 handler_errors=0`; manager `frames_received=58 frames_delivered=0 frames_dropped=0 queue_depth=0 queue_max_depth=8 error_count=0 surface_starts=1 keyframe_requests=1`; `fake_encoder encoded=58 keyframes=1 sink_count=0` → first zero-count stage = **encoder→sink** (inside the test double — NOT the adapter or manager; the real WGC adapter and manager were healthy: 58/58 live frames). **Final verification @ `191caa2`** (interactive, verbatim): `[wgc] start window_id=6f9c3a2e-1b4d-4c7a-9e2f-8a3d5b7c9e01 err=none size=320x200`; stage table `frames_arrived=5 frames_wait_returned=5 null_frames=0 size_skips=0 qi_failures=0 copy_failures=0 emitted=5 handler_errors=0`; manager `frames_received=5 frames_delivered=5 frames_dropped=0 queue_depth=0 queue_max_depth=8 error_count=0 surface_starts=1 keyframe_requests=1`; `fake_encoder encoded=5 keyframes=1 sink_count=5`; `[wgc] stop … err=none size=320x200 arrived=5 wait_ok=5 null=0 size_skip=0 qi_fail=0 copy_fail=0 emitted=5 handler_err=0`; **`[       OK ] WgcCapture.HermeticConsentGatedPipeline (1292 ms)` / `[  PASSED  ] 1 test.`** — ≥5 live frames @ exact 320×200, correct window_id routing (`sink.countFor(kTestId) == frames_delivered == 5`), clean release (unshare → `CaptureError::None`, state Inactive, `surfaceCount()==0`, `isShared()==false`, all bounded waits satisfied). Session 0 @ `191caa2`: `RWH status=build_ok`; `100% tests passed out of 213` — **212 passed + #213 `WgcCapture.HermeticConsentGatedPipeline` Skipped by design** (2.06 s), `Total Test time (real) = 18.44 sec`, `RWH ctest_exit=0`, `RWH status=tests_ok`. macOS @ `191caa2`: **194/194 CTest** (1.77 s, exit 0). SDK 26100 doc-check findings (2026-11-27, verified against installed headers on the runner): `DirectXPixelFormat::B8G8R8A8UIntNormalized = 87` in `10.0.26100.0\cppwinrt\winrt\impl\windows.graphics.directx.0.h` (= the compositor's frame format — the pool format list was never the starve suspect) and `ID3D11DeviceContext::CopyResource` returns `void` + throws (`10.0.26100.0\um\d3d11.h:8083`) — pre-26100 `FAILED(CopyResource(...))` usage is C2440. PC cleanup: `rwh_wgc_diag` scheduled task deleted (only pre-existing `rwh_probe`/`rwh_winreg`/`rwh_winreg_test` remain), `C:\rwh\wgc_diag.log` removed, no stray processes; runner checkout left at `191caa2` (clean). |
 
 | RW-H-013 — loopback-E2E SEGFAULT flake class: root cause + fix (2026-11-27; branch `agent/H-NET/RW-H-013`, base main @ `c62c5e04d9d87df58ccd22ca1b87bff29099178e`, fix SHA `8989997e2ca0daba155a880fb0ecc9ce96af33ea`; pushed, NOT merged) | **Root cause** (code-level, `network/signaling_server.{hpp,cpp}` — H-NET-owned): `SignalingServer::acceptLoop` spawned one **DETACHED** worker thread per accepted connection (including the throwaway "poke" connection that `stop()` itself triggers to unblock `accept()`); `stop()` joined only the accept thread and returned while workers could still run their epilogue — reading `this->running_`/`malformed_`/`envelopes_`, calling `handler_->onDisconnection()` through the raw `Handler*`, and locking the destroyed `conns_mutex_` plus the handler's own mutex + `sessions_` map → **use-after-free of the E2E fixture's stack handler and of the server itself**. The production app already worked around the race with a blind 150 ms sleep after `stop()` (`AppController::drainConnectionWorkers`, comment: "the detached workers may briefly run onDisconnection after stop()"); the E2E test fixtures have no such sleep, so the race surfaced there. Windows-only probability = session-0 thread scheduling vs the main thread's stack unwind; the UB exists on both platforms. **Reproduction** @ base `c62c5e0` (runner `build` → `RWH status=build_ok`; direct-ssh `ctest -R` single-member loops, 4 members × 10 runs): `SignalingE2E.MalformedFramesCountedNotCrash` **crashed in isolation** on iteration 1 — verbatim: `[ RUN ] SignalingE2E.MalformedFramesCountedNotCrash` → `[       OK ] SignalingE2E.MalformedFramesCountedNotCrash (1 ms)` → `[  PASSED  ] 1 test.` → then `1/1 Test #147: SignalingE2E.MalformedFramesCountedNotCrash ...***Exception: SegFault  0.01 sec`. The member's own test body ALWAYS passes; the fault is in that member's process teardown/exit (worker outlives the fixture) — which is why ctest blames a different member per run (the other 3 members: 30/30 green in this pass; the `SessionAuthE2E.*` members were hit in prior runs at equivalent code — see the RW-H-011 row and the header above). **Fix** `8989997` (2 files, +30/−1, no CMake change): track the per-connection worker threads in the server (`workers_`, never detached) and JOIN them all in `stop()` after the connection sockets are closed (closing first unblocks any worker blocked in `recv()`); a worker never erases its own live handle — destroying a joinable `std::thread` calls `std::terminate` (found live on macOS during development: all 7 E2E members aborted until corrected); `stop()` owns the join and leaves the list empty, so it cannot grow between start()/stop() cycles. After `stop()` returns, no worker can touch the server or the handler; destruction is safe. The app-layer 150 ms sleep remains as redundant margin (`app/` = H-FOUND-owned; not touched). **Stability gate @ `8989997`**: macOS **194/194 CTest** (RelWithDebInfo, Ninja; plus 40/40 local stress runs of the 4 formerly-observed members, 10 each); Windows runner (session 0): `build` → `RWH sha=8989997...`, `RWH status=build_ok`; **5 CONSECUTIVE** `unit-tests` runs, each `RWH sha=8989997e2ca0daba155a880fb0ecc9ce96af33ea`, `100% tests passed out of 213` (= 212 passed + #213 `WgcCapture.HermeticConsentGatedPipeline` skipped by design), `Total Test time (real)` 18.50 / 18.43 / 18.46 / 18.39 / 18.52 s, `RWH ctest_exit=0`, `RWH status=tests_ok`; **5×5 single-member matrix** (direct-ssh ctest: the 4 formerly-observed members × 5 runs each) — all 20 runs `100% tests passed out of 1`. Suite size unchanged (213); no test skipped/removed/disabled; runner checkout left at `8989997` (clean). |
-| RW-H-012 — H.264 encoder backend (2026-11-28; branch `agent/H-MEDIA/RW-H-012`, base `6ae8123`, final code tip `61ceaa0`; NOT merged) | caller-driven MFT refactor (the backend owns NO thread — RW-H-013 lesson): `setupMft`/`releaseSetup` (always-EOS-safe teardown = the `0xC0000409` mid-stream-release fix), throwaway `tryCandidate` smoke on a disposable MFT (8-frame burst → 8 outputs → verify first AU = SEI+SPS+PPS+IDR → EOS → release), `startInner` adopts a SEPARATE fresh MFT (client's first frame = first AU, §9.5), public caller-driven `pumpUntil`, `encodeFrame`/`requestKeyframe`/`stop` without a pump thread, `drop_until_` removed, hpp no-thread contract, encoder tests → 8-frame burst + pump-wait + honest keyframe skip, live driver wait budget bumped | **MSVC `build_ok`** (3 real test-TU fixes: `feedBurst` deref C2664×5, chained-assign C2440 type leak, LNK1168 leftover exe); **session-0 `unit-tests` @ `61ceaa0`: `RWH sha=61ceaa0…`, `100% tests passed out of 219` = 213 passed + 6 honest skips (4 encoder + 2 WGC consent) + 0 failed, `RWH ctest_exit=0`, `RWH status=tests_ok`** (`CandidateSurvey` PASSES in session 0); **INTERACTIVE (console session 6): `CandidateSurvey` PASS (MS-AVC DX12 selected); `EncodeSyntheticFrames`/`ReconfigureSizeMidStream` FAIL (`SEH 0xc0000005` in test body); `OnDemandKeyframe` hard-crashed the process; `CleanShutdownWithPendingFrames` NOT RUN; live `--wgc-h264` crashed during the smoke (0 frames). One bounded fix round (early `BeginGetEvent` re-arm + no `ResetEvent` race + no pre-pump, matching the working smoke) did NOT clear the `0xc0000005` — the production encode path is NOT verified-working on this PC (root cause needs an MSVC-debugger session; the throwaway smoke DOES work). Full detail + the measured ≤8-frame batch envelope + the HONEST encoder correction (NVIDIA 30/30 uncorroborated / D3D11 dead / QSV dead / MS-AVC DX12 = only working path) in the RW-H-012 section below. |
+| RW-H-012 — H.264 encoder backend (2026-11-28 impl; 2026-12-01 crash fixes + MERGE; branch `agent/H-MEDIA/RW-H-012`, base `6ae8123`, final tip `7ef714ab8a66f0e71ae336371695fb3add227099`; **MERGED to main @ `7ef714a`, 2026-12-01 — merged-revision verification in the header + the section below**) | caller-driven MFT refactor (the backend owns NO thread — RW-H-013 lesson): `setupMft`/`releaseSetup` (always-EOS-safe teardown = the `0xC0000409` mid-stream-release fix), throwaway `tryCandidate` smoke on a disposable MFT (8-frame burst → 8 outputs → verify first AU = SEI+SPS+PPS+IDR → EOS → release), `startInner` adopts a SEPARATE fresh MFT (client's first frame = first AU, §9.5), public caller-driven `pumpUntil`, `encodeFrame`/`requestKeyframe`/`stop` without a pump thread, `drop_until_` removed, hpp no-thread contract, encoder tests → 8-frame burst + pump-wait + honest keyframe skip, live driver wait budget bumped | **MSVC `build_ok`** (3 real test-TU fixes: `feedBurst` deref C2664×5, chained-assign C2440 type leak, LNK1168 leftover exe); **session-0 `unit-tests` @ `61ceaa0`: `RWH sha=61ceaa0…`, `100% tests passed out of 219` = 213 passed + 6 honest skips (4 encoder + 2 WGC consent) + 0 failed, `RWH ctest_exit=0`, `RWH status=tests_ok`** (`CandidateSurvey` PASSES in session 0); **INTERACTIVE (console session 6): `CandidateSurvey` PASS (MS-AVC DX12 selected); `EncodeSyntheticFrames`/`ReconfigureSizeMidStream` FAIL (`SEH 0xc0000005` in test body); `OnDemandKeyframe` hard-crashed the process; `CleanShutdownWithPendingFrames` NOT RUN; live `--wgc-h264` crashed during the smoke (0 frames). One bounded fix round (early `BeginGetEvent` re-arm + no `ResetEvent` race + no pre-pump, matching the working smoke) did NOT clear the `0xc0000005` — the production encode path is NOT verified-working on this PC (root cause needs an MSVC-debugger session; the throwaway smoke DOES work). Full detail + the measured ≤8-frame batch envelope + the HONEST encoder correction (NVIDIA 30/30 uncorroborated / D3D11 dead / QSV dead / MS-AVC DX12 = only working path) in the RW-H-012 section below. |
 
-## H.264 encoder backend (RW-H-012, H-MEDIA) — IMPLEMENTED; interactive encode path BLOCKED (2026-11-28)
+## H.264 encoder backend (RW-H-012, H-MEDIA) — IMPLEMENTED + MERGED to main @ `7ef714a` (2026-12-01; the 2026-11-28 "interactive encode path BLOCKED" state below is the historical record — root-caused and fixed 2026-12-01, merged-revision verification above)
 
 The in-tree H.264 encoder backend (`win32/video/h264_encoder_mf.{hpp,cpp}`,
 `MfH264Encoder` over the Media Foundation `IMFTransform`) is now a
@@ -354,6 +388,47 @@ wedge), exit 0** (post-cleanup commit). Encoder produces H.264 frames
 in the interactive session. Runner full-suite + macOS regression
 results are recorded in the Windows-runner table / this file's
 verification block (T1a).
+
+**MERGED to main (2026-12-01, T1b integration gate):** clean
+fast-forward of `agent/H-MEDIA/RW-H-012` → main @
+`7ef714ab8a66f0e71ae336371695fb3add227099` (pushed origin/main).
+Merged-revision verification @ `7ef714a`: macOS **194/194 CTest**
+(exit 0, 1.76 s) — suite unchanged (the new tests are WIN32-only
+targets, NOT RUN on macOS by design); Windows runner (MSVC 14.51 /
+SDK 10.0.26100 / CMake 4.5.1 / Ninja 1.13.2): `prepare 7ef714a` +
+`build` → `RWH status=build_ok`; `unit-tests` (session 0) → `100%
+tests passed out of 219` = 216 passed + 3 honest session-0 skips
+(#213 WgcCapture hermetic consent-gate, #214 WgcCaptureH264 live H.264
+`--wgc-h264`-gated, #218 OnDemandKeyframe measured post-flush
+rejection), `Total Test time (real) = 44.55 s`, `RWH ctest_exit=0`,
+`RWH status=tests_ok` — the encode-path members
+(`CandidateSurveyReportsMeasurement`/`EncodeSyntheticFrames`/
+`ReconfigureSizeMidStream`/`CleanShutdownWithPendingFrames`) now PASS
+in session 0 as well (the wedge-leak made MFT teardown safe there);
+`selftest` → `RWH selftest_exit=0`, `RWH status=selftest_ok`.
+**Interactive regression** (DESKTOP-PC, schtasks, user session,
+merged SHA): `C:\rwh\build\tests\win32_h264_encoder_test.exe
+--gtest_filter=H264EncoderMf.*` → **4 PASS + 1 SKIP, EXITCODE=0**
+(CandidateSurvey 527 ms; EncodeSyntheticFrames 2.49 s = 8-frame burst
+→ 8 annex-B access units; ReconfigureSizeMidStream 4.53 s;
+CleanShutdownWithPendingFrames 4.50 s; OnDemandKeyframe honest SKIP
+12.42 s, measured post-flush `MF_E_NOTACCEPTING`) — the crash fix
+survives the merge. Review findings (T1b): scope = 7 host-tree files
+(encoder TU + hpp, both CMakeLists, encoder test, opt-in
+`--wgc-h264` live WGC test in the WGC test file, STATUS.md); no
+protocol/client/generated/.gitignore changes, no secrets, no
+leftover `[h264-diag]` code tokens (the token survives only in the
+historical diagnosis text above, by design); bounded wedge-leak +
+name-based first-instance selection verified in code and documented.
+Runner left at `7ef714a` (clean; scheduled task deleted, no orphan
+processes). Last successful commands: macOS
+`cmake -S remote-windows-host -B remote-windows-host/build && cmake
+--build remote-windows-host/build -j && ctest --test-dir
+remote-windows-host/build` (exit 0); Windows runner
+`windows-runner.sh prepare 7ef714a / build / unit-tests / selftest`
+(all `RWH status=..._ok`); interactive schtasks one-shot of
+`win32_h264_encoder_test.exe --gtest_filter=H264EncoderMf.*`
+(EXITCODE=0).
 
 **Measured encoder envelope (2026-11-28, this PC — environment
 constraint, NOT a code defect):**
