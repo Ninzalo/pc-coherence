@@ -444,6 +444,7 @@ void MfH264Encoder::releaseOwned() {
     try {
       // Consume any events still queued so the MFT holds no pending
       // callback operation before it is released.
+      h264_diag("release:events");
       if (event_sink_ && gen_) {
         for (int guard = 0; guard < 64; guard++) {
           IMFAsyncResult* ar = event_sink_->take_pending();
@@ -455,19 +456,23 @@ void MfH264Encoder::releaseOwned() {
           ar->Release();
         }
       }
+      h264_diag("release:mft");
       if (mft_) {
         mft_->Release();
         mft_ = nullptr;
       }
+      h264_diag("release:gen");
       if (gen_) {
         gen_->Release();
         gen_ = nullptr;  // may be the MFT's last external ref; the MFT
                          // then releases the callback ref it holds
       }
+      h264_diag("release:sink");
       if (event_sink_) {
         event_sink_->Release();  // our ref; self-deletes at refcount 0
         event_sink_ = nullptr;
       }
+      h264_diag("release:attrs");
       if (mft_attrs_) {
         mft_attrs_->Release();
         mft_attrs_ = nullptr;
@@ -480,14 +485,17 @@ void MfH264Encoder::releaseOwned() {
         in_type_->Release();
         in_type_ = nullptr;
       }
+      h264_diag("release:devmgr");
       if (d3d_mgr_) {
         d3d_mgr_->Release();
         d3d_mgr_ = nullptr;
       }
+      h264_diag("release:dev12");
       if (d3d12_) {
         d3d12_->Release();
         d3d12_ = nullptr;
       }
+      h264_diag("release:done");
     } catch (...) {
       // The MFT object (and possibly a few companions) leak; everything
       // else in this instance is either released above or raw state.
@@ -508,6 +516,7 @@ void MfH264Encoder::releaseOwned() {
 
 void MfH264Encoder::stop() {
   if (!started_) return;
+  h264_diag("stop:enter");
   // CALLER-DRIVEN (RW-H-013 lesson + 2026-11-28 incident fix): the
   // backend owns NO thread, so there is no pump thread to join. The
   // calling thread is the only MFT caller from here on. A wedged MFT
@@ -535,15 +544,19 @@ void MfH264Encoder::stop() {
     } else {
       // End of stream + bounded drain (probe7e clean release: all
       // outputs consumed, EOS, drain, release, process exit 0).
+      h264_diag("stop:eos");
       try {
         mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
         pumpUntil(2000);
       } catch (...) {
         markMftAbort();
       }
+      h264_diag("stop:postpump");
     }
   }
+  h264_diag("stop:releaseOwned:start");
   releaseOwned();
+  h264_diag("stop:releaseOwned:done");
   started_ = false;
   if (com_inited_here_ && GetCurrentThreadId() == com_thread_id_) {
     CoUninitialize();
