@@ -1,7 +1,9 @@
 # Windows Host — STATUS
 
 Last updated: 2026-12-01 (RW-H-017, H-WINDOWS — branch
-`agent/H-WINDOWS/RW-H-017` @ base main @ `2571ae3`, **NOT merged**):
+`agent/H-WINDOWS/RW-H-017` **MERGED to main @
+`fbcaca9b551446fe68e4aae03f8f61ca0c8f3701`** (fast-forward from base
+main @ `2571ae3`)):
 **host->client window lifecycle EMISSION — the Stage 3A MVP blocker —
 IMPLEMENTED.** The host had the window registry, relationships,
 independent per-window captures, and auto capture-share, but NO
@@ -49,7 +51,8 @@ receives NO emission; modal/hidden/minimized wire-state mapping;
 builder rejections (empty session / zero geometry / out-of-range DPI /
 overlong title) + removal-reason mapping. **macOS: 222/222 CTest**
 (216 baseline + 6 new, exit 0, deterministic — the new suite re-run
-×3 green). **Windows runner** (DESKTOP-PC, MSVC 14.51.36231 / Windows
+×3 green; re-verified on the MERGED main @ `fbcaca9`: 222/222,
+new suite re-run ×3 = 6/6 each, deterministic). **Windows runner** (DESKTOP-PC, MSVC 14.51.36231 / Windows
 SDK 10.0.26100.0 / CMake 4.5.1 / Ninja 1.13.2 / git 2.54.0; runner
 `prepare 2571ae3` (pre-task baseline) then branch checkout, verified
 `git rev-parse HEAD` = branch SHA; allow-listed actions): `build` →
@@ -62,7 +65,17 @@ status=tests_ok` (the 6 live-WGC/MF members skip by design in session
 status=selftest_ok`, JSON `passed:true pairing:accepted
 launch:started launch_unknown:rejected media_handshake:accepted
 media_keyframe:received media_packets:3`. Runner confirmed alive at
-the end (`RWH status=ok`). The `rwh-host --selftest` does NOT
+the end (`RWH status=ok`). POST-MERGE re-verification at the MERGED
+main SHA: runner `prepare fbcaca9b551446fe68e4aae03f8f61ca0c8f3701`
+(allow-listed action) → `build` → `RWH status=build_ok`; `unit-tests`
+→ `100% tests passed out of 251` (245 baseline + 6
+`WindowEmission.*`, all green on MSVC; the 6 live-WGC/MF members skip
+by design in session 0), `Total Test time (real) = 52.09 s`, `RWH
+ctest_exit=0`, `RWH status=tests_ok`; `selftest` → `RWH
+selftest_exit=0`, `RWH status=selftest_ok`, JSON `passed:true
+pairing:accepted launch:started launch_unknown:rejected
+media_handshake:accepted media_keyframe:received media_packets:3`;
+runner alive at the end (`RWH status=ok`). The `rwh-host --selftest` does NOT
 exercise window emission (the selftest is deterministic and never
 starts the Win32 window source — no real windows exist there);
 production emission is verified by the portable test suite + code
@@ -267,8 +280,9 @@ cmake -S remote-windows-host -B remote-windows-host/build
 cmake --build remote-windows-host/build -j
 ctest --test-dir remote-windows-host/build --output-on-failure
 ```
-Result: 2026-12-01 (RW-H-017, H-WINDOWS, branch
-`agent/H-WINDOWS/RW-H-017`, base main @ `2571ae3`, **NOT merged**),
+Result: 2026-12-01 (RW-H-017, H-WINDOWS, **MERGED main @
+`fbcaca9b551446fe68e4aae03f8f61ca0c8f3701`** (fast-forward from base
+main @ `2571ae3`; re-verified on the merged main)),
 macOS 27.2.1, CMake 4.5.1, Ninja 1.13.2, clang (Apple).
 Build clean (exit 0).
 **222/222 tests PASSED** (216 baseline @ `2571ae3` + 6 new
