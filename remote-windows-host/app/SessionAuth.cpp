@@ -413,18 +413,20 @@ bool SignalingSessionHandler::onEnvelope(net::Connection& c,
   std::vector<protocol::Envelope> replies = session->handle(e);
 
   // RW-H-014: hand the paired session key to the media channel
-  // (PROTOCOL §9.2/§9.3) — refcounted per connection: acquire when
-  // this connection reaches Paired, and re-acquire (releasing the old
-  // key first) if a later re-pairing derives a new key. The key itself
-  // is never logged; only the state transition is observed.
+  // (PROTOCOL §9.2/§9.3) — acquired when a session reaches Paired, and
+  // superseded (old key released, new key acquired) when a later pairing
+  // derives a different key. The key is NEVER released on disconnect:
+  // PROTOCOL §7.6 requires pairing state to persist across a disconnect,
+  // and the media channel (a separate connection, §9.2) is still
+  // authenticated by it. The key itself is never logged; only the state
+  // transition is observed.
   if (keys_ && session->state() == SessionState::Paired) {
     const std::string key = session->sessionKey();
     std::lock_guard<std::mutex> lk(mu_);
-    auto it = paired_keys_.find(&c);
-    if (it == paired_keys_.end() || it->second != key) {
-      if (it != paired_keys_.end()) keys_->release(it->second);
+    if (key != held_key_) {
+      if (!held_key_.empty()) keys_->release(held_key_);  // supersession
       keys_->acquire(key);
-      paired_keys_[&c] = key;
+      held_key_ = key;
     }
   }
 
@@ -498,13 +500,14 @@ void SignalingSessionHandler::onDisconnection(net::Connection& c) {
     if (it != sessions_.end()) {
       session = it->second;
       sessions_.erase(it);
-      if (keys_) {
-        auto kit = paired_keys_.find(&c);
-        if (kit != paired_keys_.end()) {
-          keys_->release(kit->second);
-          paired_keys_.erase(kit);
-        }
-      }
+      // NOTE (PROTOCOL §7.6): the paired session key is NOT released
+      // here. "On any disconnect the Host resets per-connection
+      // key/button state and sequence trackers; pairing state persists."
+      // The media channel is a separate connection (PROTOCOL §9.2) that
+      // is still authenticated by the key, so releasing it here would
+      // reject valid media handshakes after the signaling link ends.
+      // The key is released only when a later pairing epoch supersedes
+      // it (onEnvelope).
     }
   }
   if (log_ && session)

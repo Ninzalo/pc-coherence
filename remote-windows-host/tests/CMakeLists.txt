@@ -20,17 +20,25 @@ set(RWH_TESTS
   framing_test
   signaling_e2e_test
   session_auth_test
-  media_server_test)
+  media_server_test
+  media_key_lifecycle_test)
 
 # session_auth_test additionally compiles the portable app-layer session
 # state machine + logger (RW-H-004) so the full handler is testable on
 # any host. media_server_test compiles the portable app-layer media
-# stores (RW-H-014: PairedKeyStore + LatestFrameStore). Other tests
-# leave ${<t>_sources} empty.
+# stores (RW-H-014: PairedKeyStore + LatestFrameStore).
+# media_key_lifecycle_test (T2-DEBUG-1) compiles the portable app-layer
+# session state machine + stores + logger so the REAL §9.2 paired-key
+# accept path (SignalingSessionHandler key lifecycle + MediaServer
+# handshake) is testable on any host. Other tests leave ${<t>_sources}
+# empty.
 set(session_auth_test_sources
     ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp)
 set(media_server_test_sources
     ../app/PairedKeyStore.cpp ../app/LatestFrameStore.cpp)
+set(media_key_lifecycle_test_sources
+    ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp
+    ../app/LatestFrameStore.cpp)
 
 foreach(t ${RWH_TESTS})
   add_executable(${t} ${t}.cpp ${${t}_sources})

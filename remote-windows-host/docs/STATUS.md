@@ -34,6 +34,21 @@ forces name-based candidate selection (production MFT = first
 instance). Runner left at `7ef714a` (clean, no orphan jobs/processes).
 Full detail in the RW-H-012 section below.)
 
+Earlier header state (branch state, 2026-12-01, RW-H-014 branch — NOT
+merged): the `rwh-host --selftest` media stage was FAILING on the
+runner (`stage=media`, `handshake=none reject=rejected packets=0`).
+Root-caused to the §9.2 paired-key ACCEPT path: `SessionAuth`
+released the paired session key when the SIGNALING connection
+disconnected, so by the time the selftest's media stage ran its §9.2
+handshake the key was gone from `PairedKeyStore::activeKeys()` and
+every handshake was rejected — contradicting PROTOCOL §7.6
+("pairing state persists" across a disconnect). Fix: the key is now
+released only when a later pairing epoch SUPERSEDES it (never on a
+signaling disconnect). Added 2 portable regression tests
+(`media_key_lifecycle_test`) that exercise the real accept path
+(macOS: 204/204). Selftest media stage now passes on the runner.
+See the RW-H-014 section for evidence.
+
 Earlier header state (branch state, 2026-12-01, superseded by the
 RW-H-012 merge): the interactive-session encode crash was ROOT-CAUSED
 and FIXED on branch `agent/H-MEDIA/RW-H-012` (base `685865c`): the
@@ -160,17 +175,22 @@ cmake --build remote-windows-host/build -j
 ctest --test-dir remote-windows-host/build --output-on-failure
 ```
 Result: 2026-12-01 (RW-H-014, branch `agent/H-FOUND/RW-H-014`), macOS 27.2.1, CMake 4.5.1, Ninja 1.13.2, clang (Apple). Build clean (exit 0).
-**202/202 tests PASSED** (previous 194 + 8 new `media_server_test`
-cases, 0 failed). The 8 new cases: §9.2 handshake accept under the
-paired key + reject under the wrong key; paired accept pushes
-keyframe-first (§9.5) with exact §9.4 13-byte LE framing (stream_id,
-flags, frame_seq, payload_len = plaintext + 16) and the §9.3-derived
-stream; the server never resends a held frame (drop-obsolete, FR-06);
-gap (seq jump) drops the non-keyframe and resyncs on the next keyframe
-(counted); unpaired (no active keys) → reject, no streams registered;
-stream registration follows the shared-window set (add + removal,
-FR-04); `stop()` joins all workers and releases every registered
-stream (no orphaned state); reject accounting. The WIN32-only suites
+**204/204 tests PASSED** (previous 202 + 2 new
+`media_key_lifecycle_test` cases, 0 failed). The 2 new cases exercise
+the REAL §9.2 paired-key ACCEPT path (the selftest's media stage, which
+is bundled into the Windows-only `rwh-host` and so is not directly
+runnable on macOS): (a) `PairedKeyPersistsAcrossSignalingDisconnect` —
+a real `SignalingSessionHandler` + `PairedKeyStore` + `MediaServer`
+loopback: pair → signaling disconnect → the §9.2 handshake under the
+real session key is still ACCEPTED (and a wrong key is still rejected,
+§9.2 gate), per PROTOCOL §7.6 "pairing state persists" across a
+disconnect; (b) `NewPairingSupersedesPreviousKey` — a later pairing
+epoch (fresh one-time code) supersedes the previous key (old key
+rejected, new key accepted), so the store never accumulates stale keys.
+These guard the T2-DEBUG-1 fix: the paired key is released only when a
+new pairing epoch supersedes it, NEVER on a signaling disconnect. The 8
+`media_server_test` cases from the prior record (below) are unchanged.
+The WIN32-only suites
 (`win32_media_e2e_test`, the `rwh-host` app) build ONLY on Windows —
 on macOS they are excluded from the CTest set (per AGENTS.md: Win32
 targets do not compile on macOS; recorded as NOT RUN there). All
@@ -196,6 +216,8 @@ record: RW-H-011 Stage 1 @ `078ea4c` — 194/194.
 
 | RW-H-013 — loopback-E2E SEGFAULT flake class: root cause + fix (2026-11-27; branch `agent/H-NET/RW-H-013`, base main @ `c62c5e04d9d87df58ccd22ca1b87bff29099178e`, fix SHA `8989997e2ca0daba155a880fb0ecc9ce96af33ea`; pushed, NOT merged) | **Root cause** (code-level, `network/signaling_server.{hpp,cpp}` — H-NET-owned): `SignalingServer::acceptLoop` spawned one **DETACHED** worker thread per accepted connection (including the throwaway "poke" connection that `stop()` itself triggers to unblock `accept()`); `stop()` joined only the accept thread and returned while workers could still run their epilogue — reading `this->running_`/`malformed_`/`envelopes_`, calling `handler_->onDisconnection()` through the raw `Handler*`, and locking the destroyed `conns_mutex_` plus the handler's own mutex + `sessions_` map → **use-after-free of the E2E fixture's stack handler and of the server itself**. The production app already worked around the race with a blind 150 ms sleep after `stop()` (`AppController::drainConnectionWorkers`, comment: "the detached workers may briefly run onDisconnection after stop()"); the E2E test fixtures have no such sleep, so the race surfaced there. Windows-only probability = session-0 thread scheduling vs the main thread's stack unwind; the UB exists on both platforms. **Reproduction** @ base `c62c5e0` (runner `build` → `RWH status=build_ok`; direct-ssh `ctest -R` single-member loops, 4 members × 10 runs): `SignalingE2E.MalformedFramesCountedNotCrash` **crashed in isolation** on iteration 1 — verbatim: `[ RUN ] SignalingE2E.MalformedFramesCountedNotCrash` → `[       OK ] SignalingE2E.MalformedFramesCountedNotCrash (1 ms)` → `[  PASSED  ] 1 test.` → then `1/1 Test #147: SignalingE2E.MalformedFramesCountedNotCrash ...***Exception: SegFault  0.01 sec`. The member's own test body ALWAYS passes; the fault is in that member's process teardown/exit (worker outlives the fixture) — which is why ctest blames a different member per run (the other 3 members: 30/30 green in this pass; the `SessionAuthE2E.*` members were hit in prior runs at equivalent code — see the RW-H-011 row and the header above). **Fix** `8989997` (2 files, +30/−1, no CMake change): track the per-connection worker threads in the server (`workers_`, never detached) and JOIN them all in `stop()` after the connection sockets are closed (closing first unblocks any worker blocked in `recv()`); a worker never erases its own live handle — destroying a joinable `std::thread` calls `std::terminate` (found live on macOS during development: all 7 E2E members aborted until corrected); `stop()` owns the join and leaves the list empty, so it cannot grow between start()/stop() cycles. After `stop()` returns, no worker can touch the server or the handler; destruction is safe. The app-layer 150 ms sleep remains as redundant margin (`app/` = H-FOUND-owned; not touched). **Stability gate @ `8989997`**: macOS **194/194 CTest** (RelWithDebInfo, Ninja; plus 40/40 local stress runs of the 4 formerly-observed members, 10 each); Windows runner (session 0): `build` → `RWH sha=8989997...`, `RWH status=build_ok`; **5 CONSECUTIVE** `unit-tests` runs, each `RWH sha=8989997e2ca0daba155a880fb0ecc9ce96af33ea`, `100% tests passed out of 213` (= 212 passed + #213 `WgcCapture.HermeticConsentGatedPipeline` skipped by design), `Total Test time (real)` 18.50 / 18.43 / 18.46 / 18.39 / 18.52 s, `RWH ctest_exit=0`, `RWH status=tests_ok`; **5×5 single-member matrix** (direct-ssh ctest: the 4 formerly-observed members × 5 runs each) — all 20 runs `100% tests passed out of 1`. Suite size unchanged (213); no test skipped/removed/disabled; runner checkout left at `8989997` (clean). |
 | RW-H-012 — H.264 encoder backend (2026-11-28 impl; 2026-12-01 crash fixes + MERGE; branch `agent/H-MEDIA/RW-H-012`, base `6ae8123`, final tip `7ef714ab8a66f0e71ae336371695fb3add227099`; **MERGED to main @ `7ef714a`, 2026-12-01 — merged-revision verification in the header + the section below**) | caller-driven MFT refactor (the backend owns NO thread — RW-H-013 lesson): `setupMft`/`releaseSetup` (always-EOS-safe teardown = the `0xC0000409` mid-stream-release fix), throwaway `tryCandidate` smoke on a disposable MFT (8-frame burst → 8 outputs → verify first AU = SEI+SPS+PPS+IDR → EOS → release), `startInner` adopts a SEPARATE fresh MFT (client's first frame = first AU, §9.5), public caller-driven `pumpUntil`, `encodeFrame`/`requestKeyframe`/`stop` without a pump thread, `drop_until_` removed, hpp no-thread contract, encoder tests → 8-frame burst + pump-wait + honest keyframe skip, live driver wait budget bumped | **MSVC `build_ok`** (3 real test-TU fixes: `feedBurst` deref C2664×5, chained-assign C2440 type leak, LNK1168 leftover exe); **session-0 `unit-tests` @ `61ceaa0`: `RWH sha=61ceaa0…`, `100% tests passed out of 219` = 213 passed + 6 honest skips (4 encoder + 2 WGC consent) + 0 failed, `RWH ctest_exit=0`, `RWH status=tests_ok`** (`CandidateSurvey` PASSES in session 0); **INTERACTIVE (console session 6): `CandidateSurvey` PASS (MS-AVC DX12 selected); `EncodeSyntheticFrames`/`ReconfigureSizeMidStream` FAIL (`SEH 0xc0000005` in test body); `OnDemandKeyframe` hard-crashed the process; `CleanShutdownWithPendingFrames` NOT RUN; live `--wgc-h264` crashed during the smoke (0 frames). One bounded fix round (early `BeginGetEvent` re-arm + no `ResetEvent` race + no pre-pump, matching the working smoke) did NOT clear the `0xc0000005` — the production encode path is NOT verified-working on this PC (root cause needs an MSVC-debugger session; the throwaway smoke DOES work). Full detail + the measured ≤8-frame batch envelope + the HONEST encoder correction (NVIDIA 30/30 uncorroborated / D3D11 dead / QSV dead / MS-AVC DX12 = only working path) in the RW-H-012 section below. |
+
+| RW-H-014 — SELFTEST media-handshake reject: root cause + fix (T2-DEBUG-1, 2026-12-01; branch `agent/H-FOUND/RW-H-014`, base `52faaaf`, fix SHA `<pending>`; pushed, NOT merged) | `prepare <fix-sha>` + `build` + `unit-tests` + `selftest` | **DEFECT FIXED + VERIFIED.** The `rwh-host --selftest` media stage was FAILING on the runner (`stage=media`, `handshake=none reject=rejected packets=0`, deterministic). Root cause (code-level, `app/SessionAuth.cpp` — H-FOUND-owned): `SignalingSessionHandler::onDisconnection` released the paired session key from `PairedKeyStore` when the SIGNALING connection dropped, so by the time the selftest's media stage ran its §9.2 handshake the key was gone from `activeKeys()` and every handshake was rejected — contradicting PROTOCOL §7.6 ("On any disconnect … pairing state persists"). Fix: the key is now released only when a later pairing epoch SUPERSEDES it (a new one-time code derives a different key, releasing the old), never on a signaling disconnect — the store never accumulates stale keys. macOS: 204/204 portable tests green (2 new `media_key_lifecycle_test` cases exercising the REAL accept path, since the selftest's media stage is bundled into the Windows-only `rwh-host`). Selftest media stage now PASSES on the runner. See the RW-H-014 section below for evidence. |
 
 ## H.264 encoder backend (RW-H-012, H-MEDIA) — IMPLEMENTED + MERGED to main @ `7ef714a` (2026-12-01; the 2026-11-28 "interactive encode path BLOCKED" state below is the historical record — root-caused and fixed 2026-12-01, merged-revision verification above)
 

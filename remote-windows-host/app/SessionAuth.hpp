@@ -191,9 +191,14 @@ class SignalingSessionHandler : public net::SignalingServer::Handler {
   mutable std::mutex mu_;
   std::unordered_map<const net::Connection*, std::shared_ptr<SessionAuth>>
       sessions_;
-  // RW-H-014: derived session key (hex) currently held in the paired
-  // key store for each connection (released on disconnect/re-pair).
-  std::unordered_map<const net::Connection*, std::string> paired_keys_;
+  // RW-H-014: the derived session key (hex) currently held in the
+  // paired key store. Persists across signaling disconnects (PROTOCOL
+  // §7.6: "On any disconnect the Host resets per-connection key/button
+  // state and sequence trackers; pairing state persists"); it is
+  // released only when a later pairing epoch supersedes it (onEnvelope),
+  // so the separately-opened media channel (PROTOCOL §9.2) stays
+  // authenticated after the signaling connection ends.
+  std::string held_key_;
   static uint64_t nowMs();
 };
 
