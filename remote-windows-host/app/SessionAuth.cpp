@@ -6,6 +6,7 @@
 
 #include "app/Logger.hpp"
 #include "core/catalog_service.hpp"
+#include "core/input_router.hpp"
 #include "core/power_service.hpp"
 
 namespace remotewindows::app {
@@ -117,16 +118,19 @@ protocol::Envelope SessionAuth::helloReply() const {
   h.product_name = "windows-host";
   h.app_version = "0.1.0";
   // RW-H-017 capability honesty: advertise only what is implemented.
-  // MULTI_WINDOW + AUXILIARY_WINDOWS are now real (the host emits
+  // MULTI_WINDOW + AUXILIARY_WINDOWS are real (the host emits
   // window_announce / window_remove to paired clients — the window
   // lifecycle emission path, incl. session-correlated auxiliary
-  // dialogs). INPUT and RESIZE are NOT advertised: input_event is
-  // still dropped (controlReply below) and resize_request still
-  // answers not_implemented — until H-INPUT (T5) and the resize task
-  // (T10) land.
+  // dialogs). RW-H-018 (FR-05 host): INPUT is RE-ADVERTISED —
+  // input_event is now routed to the target window (window registry
+  // HWND resolution + SendInput via the injected input router) and its
+  // per-session key/button state is released on disconnect. RESIZE is
+  // still NOT advertised: resize_request still answers
+  // not_implemented until the resize task (T10) lands.
   h.capabilities = {protocol::Capability::APP_CATALOG,
                     protocol::Capability::LAUNCH,
                     protocol::Capability::MULTI_WINDOW,
+                    protocol::Capability::INPUT,
                     protocol::Capability::POWER,
                     protocol::Capability::AUXILIARY_WINDOWS};
   reply.payload = h;
@@ -170,13 +174,31 @@ std::vector<protocol::Envelope> SessionAuth::controlReply(
     const protocol::Envelope& in, bool paired) {
   // Typed result envelope per request kind (PROTOCOL §6: "denied,
   // error_code = not_paired" while unpaired). request_id is echoed on
-  // K_RESULT kinds. Two kinds have NO typed result envelope in schema
-  // v0.1.0 (input_event has no result kind; app_catalog carries no error
-  // field) — those are dropped (empty return) and logged by the handler;
-  // a CONTRACT change request covers adding the missing result kinds.
+  // K_RESULT kinds. app_catalog carries no error field — unpaired
+  // requests are dropped (empty return) and logged by the handler.
   const std::string& k = in.kind;
 
-  if (k == "input_event") return {};
+  if (k == "input_event") {
+    // RW-H-018 (FR-05 host): input_event has NO typed result envelope
+    // in schema v0.1.0 (fire-and-forget), so the reply is empty in
+    // every state. While UNPAIRED the request is DENIED by the drop
+    // (PROTOCOL §6; the handler audit-logs session.gated). While PAIRED
+    // it is routed to the target window: window_id -> live HWND via
+    // the window registry, client-space coordinates mapped to the
+    // SendInput absolute space, the window brought to the foreground,
+    // then the mouse/key actions injected (the Win32 seam does the real
+    // SetForegroundWindow + SendInput). Per-session key/button state is
+    // tracked by the router and released on disconnect (FR-05 "no
+    // stuck keys"). The route outcome is recorded (lastInputRoute) for
+    // the handler's audit log only — never sent on the wire.
+    if (paired && services_ && services_->input) {
+      if (const auto* ie = std::get_if<protocol::InputEvent>(&in.payload))
+        last_input_route_ = services_->input->route(this, *ie);
+      else
+        last_input_route_ = core::InputRouteResult::Rejected;
+    }
+    return {};
+  }
 
   if (k == "app_catalog_request") {
     if (!paired) return {};  // no error field on app_catalog; drop
@@ -551,6 +573,18 @@ bool SignalingSessionHandler::onEnvelope(net::Connection& c,
           if (!r->error_code.empty())
             fields.push_back({"error", r->error_code});
         }
+    } else if (e.kind == "input_event" &&
+               session->state() == SessionState::Paired) {
+      // RW-H-018 (FR-05 host): paired input routing. Stable fields
+      // only: the window UUID (already sent to the client in
+      // window_announce) + the route outcome name. Never log event
+      // coordinates or key codes (input content is client data).
+      event = "session.input";
+      if (const auto* ie = std::get_if<protocol::InputEvent>(&e.payload))
+        fields.push_back({"window", ie->window_id});
+      const auto rr = session->lastInputRoute();
+      fields.push_back(
+          {"route", rr ? core::inputRouteResultName(*rr) : "none"});
     } else if (isGatedControlKind(e.kind) &&
                session->state() != SessionState::Paired) {
       event = "session.gated";  // dropped or not_paired rejection
@@ -571,6 +605,15 @@ void SignalingSessionHandler::onDisconnection(net::Connection& c) {
     auto it = sessions_.find(&c);
     if (it != sessions_.end()) {
       session = it->second;
+      // RW-H-018 (FR-05 host, PROTOCOL §7.6: "On any disconnect the
+      // Host resets per-connection key/button state and sequence
+      // trackers; pairing state persists"): release every key and
+      // mouse button this session is still holding BEFORE it goes
+      // away, so no key stays stuck on the remote desktop (the
+      // router targets the session's last active window and does
+      // NOT steal the user's foreground — see core/input_router.hpp).
+      if (services_ && services_->input)
+        services_->input->resetSession(session.get());
       sessions_.erase(it);
       // NOTE (PROTOCOL §7.6): the paired session key is NOT released
       // here. "On any disconnect the Host resets per-connection

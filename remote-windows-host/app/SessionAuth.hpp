@@ -18,12 +18,14 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "app/PairedKeyStore.hpp"
 #include "app/window_emitter.hpp"
+#include "core/input_router.hpp"
 #include "core/pairing.hpp"
 #include "core/protocol_types.hpp"
 #include "network/signaling_server.hpp"
@@ -59,6 +61,11 @@ struct ControlServices {
   // placeholder (not_implemented for a paired client) so all
   // pre-injection behavior stays byte-identical.
   core::PowerService* power = nullptr;
+  // RW-H-018 (FR-05 host): the input router (window_id -> HWND via the
+  // window registry + the platform SendInput seam + per-session
+  // key/button state). nullptr = input_event stays dropped (pre-RW-H-018
+  // behavior), so every pre-injection behavior stays byte-identical.
+  core::InputRouter* input = nullptr;
 };
 
 
@@ -128,11 +135,23 @@ class SessionAuth {
   // MAC use (PROTOCOL §7.4, ADR-0001 lightweight path) — never logged.
   const std::string& sessionKey() const { return session_key_; }
 
+  // RW-H-018 (FR-05 host): the outcome of the most recent input_event
+  // routed through handle() (nullopt until one is processed). Read by
+  // the signaling handler for its structured audit log only.
+  std::optional<core::InputRouteResult> lastInputRoute() const {
+    return last_input_route_;
+  }
+
   // Processes one client envelope and returns the envelopes to send back
-  // (0..2). No I/O. An empty result means "drop" (no reply): unpaired
-  // control kinds that have no typed result envelope in schema v0.1.0
-  // (input_event, app_catalog_request) and host->client kinds sent in the
-  // wrong direction.
+  // (0..2). No I/O except the injected input routing (FR-05 host): a
+  // PAIRED input_event is routed through the ControlServices input
+  // router (window_id -> HWND, coordinate/DPI mapping, SendInput on
+  // Windows) and its outcome recorded for the audit log — input_event
+  // has NO typed result envelope in schema v0.1.0, so the reply is empty
+  // in every state (unpaired = denied by the drop, PROTOCOL §6).
+  // app_catalog_request while unpaired is still dropped (no error field
+  // in schema v0.1.0), as are host->client kinds sent in the wrong
+  // direction.
   std::vector<protocol::Envelope> handle(const protocol::Envelope& in);
 
  private:
@@ -151,6 +170,9 @@ class SessionAuth {
   SessionState state_ = SessionState::Unpaired;
   std::string nonce_;       // issued challenge nonce; never logged
   std::string session_key_;  // never logged
+  // RW-H-018: audit context for the last routed input_event (the
+  // handler's structured log reads it; not sent on the wire).
+  std::optional<core::InputRouteResult> last_input_route_;
 };
 
 // SignalingServer::Handler that maintains one SessionAuth per connection

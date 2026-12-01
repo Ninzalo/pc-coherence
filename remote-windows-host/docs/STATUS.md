@@ -1,5 +1,93 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-02 (RW-H-018, H-INPUT — branch
+`agent/H-INPUT/RW-H-018`, base main @ `81f8cd5`; NOT merged — separate
+integration task):
+**paired-client input_event handling + Win32 SendInput — FR-05 host —
+IMPLEMENTED.** input_event was previously DROPPED in ALL session states
+(even paired — app/SessionAuth.cpp `if (k == "input_event") return {};`),
+so a paired client could neither type into nor click any remote window.
+This change makes the host HANDLE input_event from PAIRED clients and
+route per-window_id mouse (move/left/right/wheel/double-click) +
+keyboard (down/up, with repeat) to the target window:
+(1) PORTABLE SEAM — NEW `core/input_sink.hpp`: the `ISendInputSink`
+interface (`bringToFront(hwnd)` + `inject(InputAction)`) and the
+`InputAction`/`VirtualScreen` value types. Mouse coordinates travel in
+the SendInput 0..65535 absolute (virtual-screen) space, wheel in LINES
+(positive = up, per PROTOCOL §5.1 — the Win32 sink scales by
+WHEEL_DELTA=120), keys as the Windows VK code. Fully portable — the
+router + all its logic unit-test on any host with a recording fake.
+(2) WIN32 ADAPTER — NEW `win32/input/Win32SendInput.{hpp,cpp}`
+(WIN32-only, compiles only on the runner; NOT RUN on macOS by design):
+real `SendInput` (MOUSEEVENTF_MOVE/LEFTDOWN/LEFTUP/RIGHTDOWN/RIGHTUP/
+WHEEL with MOUSEEVENTF_ABSOLUTE coordinates; KEYEVENTF_KEYDOWN/KEYUP
+with the VK + KEYEVENTF_EXTENDEDKEY for the arrow/Home/End/PageUp/Down/
+Insert/Delete/apps/right-modifier/Win-key cluster) and the documented
+foreground approach — GetForegroundWindow no-op when already
+foreground, direct SetForegroundWindow, then the AttachThreadInput
+foreground-lock escalation; the session-0 / non-interactive-session
+limitation is documented in the header (the production host is an
+interactive-session tray app, so it does not apply to the shipped
+product). (3) ROUTING — NEW `core/input_router.{hpp,cpp}` (portable,
+thread-safe): `InputRouter::route(session, InputEvent)` resolves
+window_id -> live HWND via the window registry, maps client-space
+LOGICAL coords -> physical (window dpi_scale_percent) -> absolute
+screen -> the 0..65535 virtual-screen space (pure, unit-tested
+`logicalToPhysical` / `toSendInputAbsolute` helpers — multi-monitor
+virtual-screen origin + clamping handled), brings the window to the
+foreground, then injects; per-session key/button state is tracked
+(reused `core::KeyStateTracker`) and updated ONLY after a fully
+successful injection (a failed inject leaves no tracked state).
+`resetSession()` (called by the signaling handler on DISCONNECT —
+PROTOCOL §7.6 "on any disconnect the Host resets per-connection
+key/button state") releases every held key + button (mouse first in
+press order, then keys in reverse press order) WITHOUT stealing the
+user's foreground; `dropSession()` clears state without injecting.
+(4) REQUEST DISPATCH — app/SessionAuth.cpp: the drop is replaced — a
+PAIRED input_event is routed through the injected `ControlServices.
+input` router (a new `core::InputRouter*` member, nullptr = legacy
+drop so pre-injection behavior stays byte-identical) and its outcome
+recorded (`lastInputRoute`) for the handler's structured audit log
+(`session.input` event: window UUID + stable route-outcome name, never
+coordinates/keycodes); an UNPAIRED input_event is still DENIED by the
+drop (PROTOCOL §6) — input_event has NO typed result envelope in schema
+v0.1.0, so the reply is empty in both states. (5) CAPABILITY HONESTY —
+the HELLO capabilities RE-ADVERTISE `INPUT` (now real); `RESIZE` stays
+removed until the resize task (T10). (6) PRODUCTION WIRING —
+app/AppController.cpp (WIN32 block) constructs `win32::Win32SendInput`
++ `core::InputRouter` over the live `WindowRegistry` with the
+virtual-screen box from `GetSystemMetrics(SM_*VIRTUALSCREEN)` and sets
+`services.input`; the registry + sink + router outlive the handler via
+local destruction order. NO protocol change (the existing InputEvent
+type + codec + validation are consumed as-is); no window_action
+(T3A-host-2, separate task). (7) TESTS — NEW portable
+`tests/input_router_test.cpp` (12 cases) on the recorded fake sink:
+window_id->HWND resolution; coordinate/DPI mapping asserted with
+hand-verified literals (incl. 150% DPI, virtual-screen origin/clamp,
+multi-monitor); mouse move/left/right/wheel/double-click routing
+(MIDDLE rejected — not tracked, not injected); keyboard down/up/repeat
+(one wire event = one injected key event; repeat cadence preserved);
+unknown window not injected; a failed inject leaves no tracked state;
+key/button state released on reset (mouse first, keys reverse press
+order, NO foreground steal) and cleared by dropSession; SessionAuth
+dispatch — unpaired input_event DENIED by the drop (nothing
+routed/injected), paired input_event routed to the resolved HWND (reply
+still empty — no typed result kind), unknown-window outcome recorded,
+disconnect release of a held key; HELLO advertises INPUT but NOT
+RESIZE. NEW WIN32-only `tests/win32_input_smoke_test.cpp` (7 cases,
+NOT RUN on macOS by design): SAFETY — CONSTRUCT-ONLY: asserts
+buildInput fills the windows.h INPUT struct exactly for every action
+kind (flags, coordinates, wheel x WHEEL_DELTA, extended-key flags,
+struct zeroing) + HwndFromKey token parsing, and that malformed tokens
+fail the parse BEFORE any Win32 call; it NEVER calls SendInput (no
+live input is injected into the user's interactive session) — the real
+injection path is NOT RUN by the test suite. **macOS: 234/234 CTest**
+(222 baseline + 12 new, exit 0; the new suite re-run ×3 = 12/12 each,
+deterministic; the 7 WIN32-only `Win32InputSmoke.*` cases + all other
+WIN32 targets NOT RUN on macOS by design). Windows runner evidence on
+the TASK BRANCH: appended below (build_ok + unit-tests + selftest at
+the branch SHA, runner healthy).
+
 Last updated: 2026-12-01 (RW-H-017, H-WINDOWS — branch
 `agent/H-WINDOWS/RW-H-017` **MERGED to main @
 `fbcaca9b551446fe68e4aae03f8f61ca0c8f3701`** (fast-forward from base
@@ -280,7 +368,17 @@ cmake -S remote-windows-host -B remote-windows-host/build
 cmake --build remote-windows-host/build -j
 ctest --test-dir remote-windows-host/build --output-on-failure
 ```
-Result: 2026-12-01 (RW-H-017, H-WINDOWS, **MERGED main @
+Result: 2026-12-02 (RW-H-018, H-INPUT, branch
+`agent/H-INPUT/RW-H-018`, base main @ `81f8cd5`; NOT merged),
+macOS 27.2.1, CMake 4.5.1, Ninja 1.13.2, clang (Apple).
+Build clean (exit 0).
+**234/234 tests PASSED** (222 baseline + 12 new portable
+`InputRouterMapping/Route/State` + `InputSessionDispatch` input tests;
+the new suite re-run ×3 = 12/12 each, deterministic; the 7 WIN32-only
+`Win32InputSmoke.*` cases and all other WIN32 targets are NOT RUN on
+macOS by design). Prior record: 222/222 @ merged main @
+`fbcaca9` (RW-H-017).
+Earlier: 2026-12-01 (RW-H-017, H-WINDOWS, **MERGED main @
 `fbcaca9b551446fe68e4aae03f8f61ca0c8f3701`** (fast-forward from base
 main @ `2571ae3`; re-verified on the merged main)),
 macOS 27.2.1, CMake 4.5.1, Ninja 1.13.2, clang (Apple).

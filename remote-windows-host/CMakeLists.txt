@@ -28,6 +28,7 @@ add_library(rwh_core STATIC
   core/window_relationships.cpp
   core/window_registry.cpp
   core/input.cpp
+  core/input_router.cpp
   core/pairing.cpp
   core/power_policy.cpp
   core/power_service.cpp
@@ -89,6 +90,20 @@ endif()
 if(WIN32)
   add_library(rwh_win32_windows STATIC win32/windows/Win32WindowSource.cpp)
   target_link_libraries(rwh_win32_windows PUBLIC rwh_core user32)
+endif()
+
+# Win32 input-injection adapter (RW-H-018, H-INPUT, FR-05 host): the
+# real SetForegroundWindow + SendInput surface of the portable
+# core::ISendInputSink seam (core/input_sink.hpp) — the target window
+# is brought to the foreground (documented approach incl. the
+# AttachThreadInput foreground-lock escalation + session-0 limitation,
+# see the header) and the router-mapped actions (0..65535 absolute
+# mouse, VK keyboard, wheel lines x WHEEL_DELTA) are injected.
+# Windows-only: there is no macOS port of this target (NOT RUN on
+# macOS by design).
+if(WIN32)
+  add_library(rwh_win32_input STATIC win32/input/Win32SendInput.cpp)
+  target_link_libraries(rwh_win32_input PUBLIC rwh_core user32)
 endif()
 
 # Win32 WGC capture adapter (RW-H-011 Stage 2, H-MEDIA): the
@@ -157,7 +172,8 @@ if(WIN32)
   # (rwh_media: framing/keys/registry/AeadCng).
   target_link_libraries(rwh-host PRIVATE
     rwh_network rwh_media rwh_win32_catalog rwh_win32_capture
-    rwh_win32_video rwh_win32_windows rwh_win32_power bcrypt shell32 user32)
+    rwh_win32_input rwh_win32_video rwh_win32_windows rwh_win32_power
+    bcrypt shell32 user32)
 endif()
 
 enable_testing()

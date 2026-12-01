@@ -34,6 +34,7 @@
 #include "app/PacedMfH264Encoder.hpp"
 #include "app/Win32Env.hpp"
 #include "core/capture_session_manager.hpp"
+#include "core/input_router.hpp"
 #include "core/power_service.hpp"
 #include "core/window_registry.hpp"
 #include "media/aead_cng.hpp"
@@ -41,6 +42,7 @@
 #include "win32/catalog/Win32Launcher.hpp"
 #include "win32/catalog/Win32ProcessProbe.hpp"
 #include "win32/capture/WgcCaptureSource.hpp"
+#include "win32/input/Win32SendInput.hpp"
 #include "win32/power/Win32PowerAction.hpp"
 #include "win32/power/Win32PrivilegeChecker.hpp"
 #include "win32/windows/Win32WindowSource.hpp"
@@ -560,6 +562,33 @@ int AppController::runGui(const Options& opts) {
   core::CaptureSessionManager capture_mgr(capture_source, encoder_factory,
                                           frame_store);
   core::WindowRegistry window_registry;
+  // RW-H-018 (FR-05 host): paired-client INPUT routing. The portable
+  // router (core/input_router.hpp) resolves the event's window_id to
+  // the live HWND via the window registry, maps the client-space
+  // logical coordinates to the SendInput 0..65535 absolute space
+  // (window client-area geometry + effective DPI from the registry
+  // record; the virtual-screen box from the live system metrics),
+  // tracks per-session key/button state (a signaling disconnect
+  // releases it — no stuck keys), and the Win32 seam performs the real
+  // SetForegroundWindow + SendInput (win32/input/Win32SendInput; see
+  // its header for the documented foreground approach). Declared after
+  // window_registry (its source of truth); local destruction order
+  // keeps the registry + sink alive while the handler (and its
+  // SessionAuths) reference the router.
+  win32::Win32SendInput send_input;
+  core::InputRouter input_router(
+      &window_registry, &send_input,
+      [] {
+        core::VirtualScreen vs;
+        vs.x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        vs.y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        vs.width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        vs.height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (vs.width <= 0 || vs.height <= 0)
+          vs = core::VirtualScreen{};  // degenerate: all coords map to 0
+        return vs;
+      });
+  services.input = &input_router;
   media::AeadCng media_aead;
   win32::Win32WindowSource window_source;
   ProductionWindowSink window_sink;

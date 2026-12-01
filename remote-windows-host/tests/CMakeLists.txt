@@ -14,6 +14,7 @@ set(RWH_TESTS
   window_registry_test
   capture_pipeline_test
   input_test
+  input_router_test
   pairing_test
   power_policy_test
   power_adapter_test
@@ -31,14 +32,21 @@ set(RWH_TESTS
 # session state machine + the window lifecycle emitter so the REAL
 # host->client push path (window_announce / window_remove to PAIRED
 # signaling connections; unpaired clients receive nothing) is testable
-# on any host. media_server_test compiles the portable app-layer media
-# stores (RW-H-014: PairedKeyStore + LatestFrameStore).
+# on any host. input_router_test (RW-H-018) compiles the same
+# app-layer session state machine so the REAL request dispatch
+# (unpaired input_event denied by the drop; paired input_event routed
+# to the window registry HWND through the fake sink; HELLO capability
+# honesty) is testable on any host. media_server_test compiles the
+# portable app-layer media stores (RW-H-014: PairedKeyStore +
+# LatestFrameStore).
 # media_key_lifecycle_test (T2-DEBUG-1) compiles the portable app-layer
 # session state machine + stores + logger so the REAL §9.2 paired-key
 # accept path (SignalingSessionHandler key lifecycle + MediaServer
 # handshake) is testable on any host. Other tests leave ${<t>_sources}
 # empty.
 set(session_auth_test_sources
+    ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp)
+set(input_router_test_sources
     ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp)
 set(media_server_test_sources
     ../app/PairedKeyStore.cpp ../app/LatestFrameStore.cpp)
@@ -181,6 +189,25 @@ if(WIN32)
     GTest::gtest_main
     Threads::Threads)
   gtest_discover_tests(win32_power_smoke_test DISCOVERY_TIMEOUT 30)
+endif()
+
+# Win32 input-injection adapter smoke test (RW-H-018, H-INPUT, FR-05
+# host). Created ONLY on Windows: win32/input/*.cpp (and this test)
+# must NOT compile on macOS. SAFETY: construct-only — asserts the INPUT
+# struct buildInput fills for every action kind (flags, coordinates,
+# wheel x WHEEL_DELTA, extended-key flags) + HwndFromKey token parsing;
+# it NEVER calls SendInput (no live input into the user's session) and
+# only feeds malformed tokens to bringToFront (they fail the parse
+# before any Win32 call). The real injection path is NOT RUN by the
+# test suite (production path of the interactive-session host).
+if(WIN32)
+  add_executable(win32_input_smoke_test win32_input_smoke_test.cpp)
+  target_link_libraries(win32_input_smoke_test PRIVATE
+    rwh_win32_input
+    GTest::gtest
+    GTest::gtest_main
+    Threads::Threads)
+  gtest_discover_tests(win32_input_smoke_test DISCOVERY_TIMEOUT 30)
 endif()
 
 # Win32 production-path media integration test (RW-H-014, H-FOUND).
