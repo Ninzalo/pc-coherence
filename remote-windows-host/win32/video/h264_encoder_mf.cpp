@@ -673,8 +673,8 @@ bool MfH264Encoder::startInner(uint32_t width, uint32_t height,
       mft_ = s.t;
       gen_ = s.gen;
       mft_attrs_ = s.attrs;
-      d3d_mgr_ = s.mgr;
-      d3d12_ = s.dev12;
+      // d3d12_/d3d_mgr_ are already set by setupMft (instance-shared
+      // device, created once and reused across smoke + production).
       out_type_ = s.out;
       in_type_ = s.in;
       event_sink_ = s.sink;
@@ -744,26 +744,41 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   // D3D12 device manager before negotiation (probes 7d/7e: without one
   // SetOutputType fails E_FAIL; with one, plain system-memory NV12 input
   // works and produces valid annex-B — no D3D texture plumbing needed).
+  //
+  // ROOT-CAUSE FIX (RW-H-012, 2026-12-01, interactive-session encode
+  // crash): the D3D12 device + DXGI device manager is created ONCE per
+  // encoder instance (the d3d12_/d3d_mgr_ members) and SHARED across the
+  // throwaway smoke MFT and the adopted production MFT. Measured
+  // 2026-12-01 (this PC, interactive session, instrumented setupMft):
+  // creating a SECOND D3D12 device — one per setupMft call, so the
+  // smoke MFT uses device #1 and the production MFT uses device #2 —
+  // faults the Microsoft AVC DX12 MFT with 0xc0000005 (access
+  // violation) inside IMFTransform::SetInputType (decorated NV12 input
+  // type) on the PRODUCTION MFT, while the smoke MFT (device #1)
+  // succeeds the identical call. Sharing one device removes the
+  // second-device fault and matches the intended one-GPU-device-per-
+  // encoder-session design. The device is owned by the instance
+  // (released by releaseOwned), NOT by an individual setup.
   IMFDXGIDeviceManager* mgr = nullptr;
-  ID3D12Device* dev12 = nullptr;
   if (name.find("Microsoft AVC") != std::string::npos) {
-    h264_diag("setup:d3d12_create_device:start");
-    if (SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
-                                    IID_PPV_ARGS(&dev12)))) {
-      h264_diag("setup:d3d12_create_device:ok");
-      UINT token = 0;
-      h264_diag("setup:dxgi_mgr_create:start");
-      if (SUCCEEDED(MFCreateDXGIDeviceManager(&token, &mgr)) && mgr) {
-        h264_diag("setup:dxgi_mgr_create:ok");
-        h264_diag("setup:reset_device:start");
-        mgr->ResetDevice(dev12, token);
-        h264_diag("setup:reset_device:ok");
+    if (!d3d12_) {
+      h264_diag("setup:d3d12_create_device:start");
+      if (SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
+                                      IID_PPV_ARGS(&d3d12_)))) {
+        h264_diag("setup:d3d12_create_device:ok");
+        UINT token = 0;
+        if (SUCCEEDED(MFCreateDXGIDeviceManager(&token, &d3d_mgr_)) &&
+            d3d_mgr_) {
+          d3d_mgr_->ResetDevice(d3d12_, token);
+        }
+      } else {
+        h264_diag("setup:d3d12_create_device:fail");
       }
     } else {
-      h264_diag("setup:d3d12_create_device:fail");
+      h264_diag("setup:d3d12_reuse_device");
     }
+    mgr = d3d_mgr_;
     if (!mgr) {
-      if (dev12) dev12->Release();
       if (attrs) attrs->Release();
       t->Release();
       *detail = "d3d12_unavailable";
@@ -771,14 +786,14 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
     }
   }
 
-  auto fail = [t, attrs, mgr, dev12](std::string* d, const char* msg,
-                                     HRESULT hr) {
+  auto fail = [t, attrs](std::string* d, const char* msg, HRESULT hr) {
     char buf[64];
     snprintf(buf, sizeof(buf), "%s=%08X", msg, static_cast<unsigned>(hr));
     *d = buf;
+    // The D3D12 device/manager (d3d12_/d3d_mgr_) are instance-shared and
+    // are deliberately NOT released here — they outlive any single setup
+    // and are released by releaseOwned.
     if (attrs) attrs->Release();
-    if (mgr) mgr->Release();
-    if (dev12) dev12->Release();
     t->Release();
   };
 
@@ -972,11 +987,13 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   h264_diag("setup:success");
 
   // Success: hand the whole set to the caller (an added ref on each).
+  // The D3D12 device/manager are NOT handed over: they are instance
+  // members (d3d12_/d3d_mgr_) shared across setups and released by
+  // releaseOwned — s->mgr/s->dev12 stay null so releaseSetup does not
+  // touch them.
   s->t = t;
   s->gen = gen;
   s->attrs = attrs;
-  s->mgr = mgr;
-  s->dev12 = dev12;
   s->out = out;
   s->in = in;
   s->sink = sink;
