@@ -83,6 +83,21 @@ DWORD now_ms() {
           .count());
 }
 
+// DIAGNOSTIC (RW-H-012 interactive-encode crash bisect): unbuffered
+// stderr token log. Temporary — removed once the faulting setupMft call
+// is pinned. Each call fflushes so the line is durable even if the next
+// call faults (the test process exits cleanly, flushing stderr).
+void h264_diag(const char* stage) {
+  std::fprintf(stderr, "[h264-diag] %s\n", stage);
+  std::fflush(stderr);
+}
+void h264_diag_hr(const char* stage, HRESULT hr) {
+  char b[64];
+  snprintf(b, sizeof(b), "%s hr=%08X", stage, static_cast<unsigned>(hr));
+  std::fprintf(stderr, "[h264-diag] %s\n", b);
+  std::fflush(stderr);
+}
+
 // Pack a (num, den) ratio into the SDK 26100 MF_MT_FRAME_RATE format:
 // packed UINT64 (num << 32 | den). The classic MFVideoFrameRate{N,D}
 // GUIDs are ABSENT from SDK 26100 headers; the probe phase negotiated
@@ -698,8 +713,10 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
                              uint32_t w, uint32_t h, uint32_t fps,
                              MftSetup* s, std::string* detail) {
   *s = MftSetup{};  // zeroed on every exit; filled only on success
+  h264_diag("setup:enter");
   IMFTransform* t = nullptr;
   HRESULT ha = act->ActivateObject(IID_PPV_ARGS(&t));
+  h264_diag("setup:activated");
   if (FAILED(ha)) {
     char buf[32];
     snprintf(buf, sizeof(buf), "activate=%08X", static_cast<unsigned>(ha));
@@ -715,6 +732,7 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   if (attrs) {
     attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, 1);
   }
+  h264_diag("setup:async_unlock");
 
   // D3D11 manager: NOT SET. Measured on the dev PC 2026-11-28:
   // D3D11CreateDevice fails E_INVALIDARG for the NVIDIA RTX 5080, the
@@ -729,12 +747,20 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   IMFDXGIDeviceManager* mgr = nullptr;
   ID3D12Device* dev12 = nullptr;
   if (name.find("Microsoft AVC") != std::string::npos) {
+    h264_diag("setup:d3d12_create_device:start");
     if (SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
                                     IID_PPV_ARGS(&dev12)))) {
+      h264_diag("setup:d3d12_create_device:ok");
       UINT token = 0;
+      h264_diag("setup:dxgi_mgr_create:start");
       if (SUCCEEDED(MFCreateDXGIDeviceManager(&token, &mgr)) && mgr) {
+        h264_diag("setup:dxgi_mgr_create:ok");
+        h264_diag("setup:reset_device:start");
         mgr->ResetDevice(dev12, token);
+        h264_diag("setup:reset_device:ok");
       }
+    } else {
+      h264_diag("setup:d3d12_create_device:fail");
     }
     if (!mgr) {
       if (dev12) dev12->Release();
@@ -757,8 +783,10 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   };
 
   if (mgr) {
+    h264_diag("setup:set_d3d_manager:start");
     HRESULT hset = t->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
                                      (ULONG_PTR)mgr);
+    h264_diag("setup:set_d3d_manager:ok");
     if (FAILED(hset)) {
       fail(detail, "set_d3d_manager", hset);
       return false;
@@ -766,8 +794,10 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   }
 
   // --- Output type: the advertised (possibly template) type, filled --
+  h264_diag("setup:get_out_type:start");
   IMFMediaType* out = nullptr;
   HRESULT ho0 = t->GetOutputAvailableType(0, 0, &out);
+  h264_diag("setup:get_out_type:ok");
   if (FAILED(ho0) || !out) {
     fail(detail, "negotiate_failed", ho0);
     return false;
@@ -794,7 +824,9 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   out->SetUINT32(MF_MT_INTERLACE_MODE,
                  static_cast<UINT32>(MFVideoInterlace_Progressive));
   out->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+  h264_diag("setup:set_out_type:start");
   HRESULT hos = t->SetOutputType(0, out, 0);
+  h264_diag_hr("setup:set_out_type", hos);
   if (FAILED(hos)) {
     // Measured on the dev PC 2026-11-28 (probe 7d): the Microsoft AVC
     // DX12 encoder accepts a template output type carrying EXACTLY
@@ -803,13 +835,17 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
     // minimal type before rejecting the candidate. (For the other
     // candidates the decorated type is what the probes measured
     // accepted, so this is a no-op there.)
+    h264_diag("setup:retry_out:get_avail:start");
     IMFMediaType* outm = nullptr;
     HRESULT hm = t->GetOutputAvailableType(0, 0, &outm);
+    h264_diag_hr("setup:retry_out:get_avail", hm);
     if (SUCCEEDED(hm) && outm) {
       outm->SetUINT64(MF_MT_FRAME_SIZE,
                       (static_cast<UINT64>(w) << 32) | h);
       outm->SetUINT64(MF_MT_FRAME_RATE, pack_rate(fps, 1));
+      h264_diag("setup:retry_out:settype:start");
       HRESULT hm2 = t->SetOutputType(0, outm, 0);
+      h264_diag_hr("setup:retry_out:settype", hm2);
       if (SUCCEEDED(hm2)) {
         out->Release();
         out = outm;
@@ -854,7 +890,9 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
           cand->SetUINT32(MF_MT_AVG_BITRATE, bitrate_heuristic(w, h, fps));
         }
         cand->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        h264_diag("setup:set_in_type:decorated:start");
         his = t->SetInputType(0, cand, 0);
+        h264_diag_hr("setup:set_in_type:decorated", his);
         if (SUCCEEDED(his)) in = cand;
         cand->Release();
         if (SUCCEEDED(his)) break;
@@ -877,7 +915,9 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
       if (IsEqualGUID(sub, MFVideoFormat_NV12)) {
         cand->SetUINT64(MF_MT_FRAME_SIZE,
                         (static_cast<UINT64>(w) << 32) | h);
+        h264_diag("setup:set_in_type:minimal:start");
         HRESULT hm = t->SetInputType(0, cand, 0);
+        h264_diag_hr("setup:set_in_type:minimal", hm);
         if (SUCCEEDED(hm)) {
           in = cand;
           his = S_OK;
@@ -892,10 +932,13 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
     out->Release();
     return false;
   }
+  h264_diag("setup:in_type_ok");
 
   // --- Event generator + start of stream -----------------------------
+  h264_diag("setup:qigen:start");
   IMFMediaEventGenerator* gen = nullptr;
   HRESULT hq = t->QueryInterface(IID_PPV_ARGS(&gen));
+  h264_diag("setup:qigen:ok");
   if (FAILED(hq) || !gen) {
     fail(detail, "negotiate_failed", hq);
     out->Release();
@@ -904,7 +947,9 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   }
 
   EventSink* sink = new EventSink();  // ref 1 (ours); the MFT takes its own
+  h264_diag("setup:begin_get_event:start");
   if (FAILED(gen->BeginGetEvent(sink, nullptr))) {
+    h264_diag("setup:begin_get_event:fail");
     sink->Release();
     fail(detail, "negotiate_failed", E_FAIL);
     gen->Release();
@@ -912,7 +957,10 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
     in->Release();
     return false;
   }
+  h264_diag("setup:begin_get_event:ok");
+  h264_diag("setup:notify_sos:start");
   HRESULT hsos = t->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+  h264_diag("setup:notify_sos:ok");
   if (FAILED(hsos)) {
     sink->Release();
     fail(detail, "negotiate_failed", hsos);
@@ -921,6 +969,7 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
     in->Release();
     return false;
   }
+  h264_diag("setup:success");
 
   // Success: hand the whole set to the caller (an added ref on each).
   s->t = t;
