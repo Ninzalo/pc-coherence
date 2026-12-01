@@ -37,6 +37,13 @@ class LatestFrameStore : public core::IEncodedFrameConsumer,
   // net::IMediaFrameProvider (media push loop read side; thread-safe).
   // Latest-frame access (drop-obsolete: one frame per window_id).
   std::optional<core::EncodedFrame> latest(const std::string& window_id) const override;
+  // The §9.5 anchor: the most recent KEYFRAME per window_id, retained
+  // separately from the drop-obsolete latest() slot. Keyframes arrive
+  // only at encoder batch boundaries, so between boundaries latest()
+  // holds a non-keyframe; a fresh media consumer must still be able to
+  // start on a keyframe. Overwritten by each newer keyframe (bounded:
+  // one frame per window_id).
+  std::optional<core::EncodedFrame> latestKeyframe(const std::string& window_id) const override;
   // Every window_id that has produced at least one frame in this
   // process (for the media stream binder; the shared-window set from
   // the capture manager is the authoritative removal signal).
@@ -50,6 +57,9 @@ class LatestFrameStore : public core::IEncodedFrameConsumer,
  private:
   mutable std::mutex mu_;
   std::map<std::string, core::EncodedFrame> latest_;
+  // §9.5 anchor: the most recent keyframe per window_id, retained
+  // alongside latest_ (overwritten by each newer keyframe).
+  std::map<std::string, core::EncodedFrame> latest_key_;
   uint64_t encoded_total_ = 0;
   uint64_t error_total_ = 0;
   std::string first_error_;

@@ -1,21 +1,19 @@
 #include "app/LatestFrameStore.hpp"
 
-#include <cstdio>
-
 namespace remotewindows::app {
 
 void LatestFrameStore::onEncodedFrame(const core::EncodedFrame& frame) {
   std::lock_guard<std::mutex> lk(mu_);
   encoded_total_++;
   latest_[frame.window_id] = frame;  // drop-obsolete: one frame per window
-  // TEMP (T2-DEBUG-2, remove before merge): structured write log —
-  // the keyframe flag + frame_seq per write (drop-point measurement).
-  std::fprintf(stderr, "[STOREDIAG] win=%s seq=%llu kf=%d total=%llu\n",
-               frame.window_id.c_str(),
-               static_cast<unsigned long long>(frame.frame_seq),
-               frame.keyframe ? 1 : 0,
-               static_cast<unsigned long long>(encoded_total_));
-  std::fflush(stderr);
+  if (frame.keyframe) {
+    // §9.5 anchor: retain the most recent keyframe separately from the
+    // drop-obsolete latest slot. Keyframes arrive only at encoder batch
+    // boundaries, so between boundaries latest() holds a non-keyframe;
+    // a fresh media consumer must still be able to start on a keyframe
+    // (the media push loop's first-packet-must-be-keyframe gate).
+    latest_key_[frame.window_id] = frame;
+  }
 }
 
 void LatestFrameStore::onEncoderError(const std::string& window_id,
@@ -31,6 +29,14 @@ std::optional<core::EncodedFrame> LatestFrameStore::latest(
   std::lock_guard<std::mutex> lk(mu_);
   auto it = latest_.find(window_id);
   if (it == latest_.end()) return std::nullopt;
+  return it->second;
+}
+
+std::optional<core::EncodedFrame> LatestFrameStore::latestKeyframe(
+    const std::string& window_id) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = latest_key_.find(window_id);
+  if (it == latest_key_.end()) return std::nullopt;
   return it->second;
 }
 

@@ -58,6 +58,19 @@ class IMediaFrameProvider {
  public:
   virtual ~IMediaFrameProvider() = default;
   virtual std::optional<core::EncodedFrame> latest(const std::string& window_id) const = 0;
+  // Most recent KEYFRAME (access unit containing an IDR) per window,
+  // retained separately from the drop-obsolete latest() slot — the
+  // §9.5 anchor. The encoder emits keyframes only at batch boundaries
+  // (PacedMfH264Encoder re-establish), so between boundaries the
+  // latest() slot holds a NON-keyframe; a fresh (re)connecting media
+  // consumer must still be able to start on a keyframe (§9.5: the
+  // first packet on a stream MUST be a keyframe). nullopt when the
+  // window has produced no keyframe yet. Default: no separate
+  // retention (providers fall back to latest() only).
+  virtual std::optional<core::EncodedFrame> latestKeyframe(
+      const std::string& window_id) const {
+    return std::nullopt;
+  }
   virtual std::vector<std::string> knownWindowIds() const = 0;
 };
 

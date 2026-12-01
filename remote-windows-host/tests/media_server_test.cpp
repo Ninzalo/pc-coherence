@@ -433,6 +433,47 @@ TEST(LatestFrameStoreTest, DropObsoleteKeepsOneFramePerWindow) {
   EXPECT_EQ(store.firstError(), "test_reason");
 }
 
+// T2-DEBUG-2 (RW-H-014): the §9.5 anchor — the store retains the most
+// recent KEYFRAME separately from the drop-obsolete latest() slot, so
+// a fresh media consumer can always start on a keyframe even while the
+// latest slot holds a non-keyframe (keyframes arrive only at encoder
+// batch boundaries; between boundaries the latest slot is a
+// non-keyframe and the §9.5 first-packet gate would otherwise starve —
+// the measured LIVE 0-packets mode).
+TEST(LatestFrameStoreTest, RetainsMostRecentKeyframe) {
+  app::LatestFrameStore store;
+  store.onEncodedFrame(frame(0, true, 'a'));   // kf: retained
+  store.onEncodedFrame(frame(1, false, 'a'));  // latest: n
+  store.onEncodedFrame(frame(2, false, 'a'));  // latest: n (kf retained)
+
+  const auto latest = store.latest(ScriptedFrames::kWin);
+  ASSERT_TRUE(latest.has_value());
+  EXPECT_EQ(latest->frame_seq, 2u);
+  EXPECT_FALSE(latest->keyframe);
+  const auto kf = store.latestKeyframe(ScriptedFrames::kWin);
+  ASSERT_TRUE(kf.has_value());
+  EXPECT_EQ(kf->frame_seq, 0u);
+  EXPECT_TRUE(kf->keyframe);
+  EXPECT_EQ(kf->payload, (std::vector<uint8_t>{'a', 'b', 'c'}));
+
+  // A newer keyframe (the next batch boundary) overwrites the retained
+  // one (bounded: exactly one retained keyframe per window).
+  store.onEncodedFrame(frame(0, true, 'b'));
+  const auto kf2 = store.latestKeyframe(ScriptedFrames::kWin);
+  ASSERT_TRUE(kf2.has_value());
+  EXPECT_EQ(kf2->payload, (std::vector<uint8_t>{'b', 'c', 'd'}));
+  // latest() still drop-obsolete: the newest frame.
+  EXPECT_EQ(store.latest(ScriptedFrames::kWin)->frame_seq, 0u);
+
+  // No keyframe yet for a window that only produced non-keyframes...
+  core::EncodedFrame only_n = frame(1, false, 'z');
+  only_n.window_id = "other-win";
+  store.onEncodedFrame(only_n);
+  EXPECT_EQ(store.latestKeyframe("other-win"), std::nullopt);
+  EXPECT_EQ(store.latest("missing"), std::nullopt);
+  EXPECT_EQ(store.latestKeyframe("missing"), std::nullopt);
+}
+
 // T2-DEBUG-2 (RW-H-014): portable store+gate harness for the LIVE
 // push-loop 0-packets defect. Drives the REAL LatestFrameStore + the
 // REAL MediaServer push loop with a synthetic feed that models the
@@ -442,11 +483,16 @@ TEST(LatestFrameStoreTest, DropObsoleteKeepsOneFramePerWindow) {
 // BEFORE the media client connects — in production shareWindow() starts
 // the session, the media handshake comes later).
 //
-// MEASURED (2026-12-01, macOS): with the store's latest() slot holding
-// a non-keyframe at connect time, the §9.5 gate waits for the next
-// keyframe to BECOME the latest — the first packet is only delivered
-// when batch 2's boundary keyframe arrives. §9.5 + the resync contract
-// require exactly that: a keyframe IS delivered, first, in bounded time.
+// MEASURED (2026-12-01, macOS, T2-DEBUG-2 instrumentation): with the
+// store's latest() slot holding a non-keyframe at connect time, the
+// §9.5 gate starves (skips every tick) until a keyframe BECOMES the
+// latest frame — permanent 0-packets when no further keyframe arrives
+// (a static window stops WGC from emitting). The production fix: the
+// store retains the most recent KEYFRAME alongside the drop-obsolete
+// latest slot (the §9.5 anchor), and the push loop starts a fresh
+// stream state on that retained keyframe. This test pins that: with
+// batch 2 gated until after the first packet, the FIRST packet MUST
+// be batch 1's retained keyframe ('a'), not a later batch boundary.
 // Bounded waits throughout (the client socket has a bounded receive,
 // mirroring the live client).
 TEST(MediaServerTest, RealStoreEncoderLikeFeedFirstPacketKeyframe) {
@@ -460,49 +506,56 @@ TEST(MediaServerTest, RealStoreEncoderLikeFeedFirstPacketKeyframe) {
   ASSERT_TRUE(server.start("127.0.0.1", 0, err));
   const uint16_t port = server.port(err);
 
-  std::thread feed_thread([&] {
-    // Batch 1 (BEFORE the client connects, as in production): kf(0)
-    // then non-keyframes, ~30ms apart (the live encoder's measured
-    // 1-2 fps order). By the time the client connects, the drop-
-    // obsolete latest() slot holds a NON-keyframe — batch 1's IDR was
-    // overwritten between ticks (the measured 0-packets mode: the §9.5
-    // gate starves until the next batch-boundary keyframe becomes the
-    // latest frame).
-    store.onEncodedFrame(frame(0, true, 'a'));
-    store.onEncodedFrame(frame(1, false, 'a'));
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    store.onEncodedFrame(frame(2, false, 'a'));
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    store.onEncodedFrame(frame(3, false, 'a'));
-  });
-  feed_thread.join();
+  // Batch 1 (BEFORE the client connects, as in production): kf(0)
+  // then non-keyframes, ~30ms apart (the live encoder's measured
+  // 1-2 fps order). By the time the client connects, the drop-
+  // obsolete latest() slot holds a NON-keyframe — batch 1's IDR was
+  // overwritten between ticks (the measured 0-packets starvation mode).
+  {
+    std::thread feed_thread([&] {
+      store.onEncodedFrame(frame(0, true, 'a'));
+      store.onEncodedFrame(frame(1, false, 'a'));
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      store.onEncodedFrame(frame(2, false, 'a'));
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      store.onEncodedFrame(frame(3, false, 'a'));
+    });
+    feed_thread.join();
+  }
 
-  // Connect AFTER batch 1 (the live ordering), once the push loop has
-  // ticked against a non-keyframe latest.
+  // Connect AFTER batch 1 (the live ordering).
   std::this_thread::sleep_for(std::chrono::milliseconds(120));
   MediaClient c;
   ASSERT_TRUE(c.connect(port, err));
   ASSERT_EQ(c.handshake(), 0x01);
 
-  // Batch 2 (MFT re-establish: frame_seq restarts at 0, fresh IDR with
-  // in-band SPS/PPS — the §9.5 resync point the gate waits for), fed
-  // while the client collects.
+  // Collect a few packets (bounded): the first MUST be a keyframe
+  // (§9.5) and MUST be batch 1's retained keyframe (payload tag 'a')
+  // — batch 2 is fed only after the first packet is in hand, so with
+  // the §9.5 anchor the only keyframe available at the first tick is
+  // the retained one.
+  std::atomic<bool> got_first{false};
   std::thread feed2([&] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // Bounded wait for the first packet, then batch 2 (MFT
+    // re-establish: frame_seq restarts at 0, fresh IDR with in-band
+    // SPS/PPS — the next §9.5 resync point).
+    const auto d2 =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!got_first && std::chrono::steady_clock::now() < d2) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (!got_first) return;
     store.onEncodedFrame(frame(0, true, 'b'));
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     store.onEncodedFrame(frame(1, false, 'b'));
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     store.onEncodedFrame(frame(2, false, 'b'));
   });
-
-  // Collect a few packets (bounded): the first MUST be a keyframe
-  // (§9.5), even though the store's latest slot held a non-keyframe
-  // at connect time.
   media::MediaHeader h;
   std::vector<uint8_t> pt;
   bool first = true;
   bool first_was_keyframe = false;
+  std::vector<uint8_t> first_payload;
   int au = 0;
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -512,6 +565,8 @@ TEST(MediaServerTest, RealStoreEncoderLikeFeedFirstPacketKeyframe) {
     if (first) {
       first = false;
       first_was_keyframe = (h.flags & media::kFlagKeyframe) != 0;
+      first_payload = pt;
+      got_first = true;
     }
   }
   feed2.join();
@@ -521,6 +576,9 @@ TEST(MediaServerTest, RealStoreEncoderLikeFeedFirstPacketKeyframe) {
   EXPECT_TRUE(first_was_keyframe)
       << "PROTOCOL §9.5: the first packet MUST be a keyframe even when "
          "the encoder started before the client connected";
+  EXPECT_EQ(first_payload, (std::vector<uint8_t>{'a', 'b', 'c'}))
+      << "the first packet must be the retained most-recent keyframe "
+         "(batch 1's IDR, the §9.5 anchor), not a later frame";
   server.stop();
 }
 

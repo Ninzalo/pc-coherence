@@ -1,38 +1,30 @@
 # Windows Host — STATUS
 
-Last updated: 2026-12-01 (RW-H-012 H.264 encoder backend — **MERGED to
-main** @ `7ef714ab8a66f0e71ae336371695fb3add227099`: clean
-fast-forward of branch `agent/H-MEDIA/RW-H-012` (main was @
-`90c77e8`; 17 commits: the RW-H-012 backend feat + MSVC/SDK fixes +
-caller-driven refactor + interactive-crash root-cause fixes `93eda8e`
-`758c327` `58e9978` `ce2f1b5` + tests + docs; pushed to origin/main).
-Merged-revision verification @ `7ef714a` (T1b integration gate):
-macOS **194/194 CTest** (exit 0, 1.76 s; Win32 app/encoder targets
-NOT RUN on macOS by design) + Windows runner (MSVC 14.51 / SDK
-10.0.26100 / CMake 4.5.1 / Ninja 1.13.2) `prepare 7ef714a` + `build`
-→ `RWH status=build_ok`, `unit-tests` → `100% tests passed out of 219`
-= 216 passed + 3 honest session-0 skips (#213 WgcCapture hermetic
-consent-gate, #214 WgcCaptureH264 live H.264 `--wgc-h264`-gated, #218
-H264EncoderMf.OnDemandKeyframe measured post-flush rejection),
-`Total Test time (real) = 44.55 s`, `RWH ctest_exit=0`, `RWH
-status=tests_ok` (note: the encode-path members now PASS in session 0
-too — the wedge-leak made MFT teardown safe there; only the measured
-post-flush `MF_E_NOTACCEPTING` member still honestly skips), `selftest`
-→ `RWH selftest_exit=0`, `RWH status=selftest_ok`. **Interactive
-regression @ `7ef714a` (DESKTOP-PC, schtasks, user session):
-`win32_h264_encoder_test.exe --gtest_filter=H264EncoderMf.*` → 4 PASS
-+ 1 measured-wedge SKIP, EXITCODE=0** — the crash fix survives the
-merge (`EncodeSyntheticFrames` PASS = 8-frame burst → 8 annex-B access
-units; `ReconfigureSizeMidStream` and `CleanShutdownWithPendingFrames`
-PASS; `OnDemandKeyframe` honest SKIP). Root cause + fix: the MFT's
-async worker thread races the MFT's own destruction — releasing the
-adopted MFT after EOS + drain faults `0xc0000005` — fixed with the
-bounded wedge-leak in `stop()` (terminal: one owned COM set per
-encoder session; the app layer re-creates the encoder for a new
-session/size change), and the second-in-box-MFT `SetInputType` fault
-forces name-based candidate selection (production MFT = first
-instance). Runner left at `7ef714a` (clean, no orphan jobs/processes).
-Full detail in the RW-H-012 section below.)
+Last updated: 2026-12-01 (RW-H-014, branch `agent/H-FOUND/RW-H-014` — NOT
+merged): the LIVE media push-loop 0-packets defect (T2-DEBUG-2) was
+ROOT-CAUSED and FIXED. Measured on DESKTOP-PC (consented
+`win32_wgc_capture_test.exe --wgc-media`, user session via schtasks,
+`C:\rwh\rwh-media-live.log`): WGC arrived=60 emitted=60; MFT encoded=56
+(7 keyframes, one per 8-frame batch boundary); the push loop saw
+`hit_kf=0` over 1837 ticks — the MFT batch output arrives as bursts
+(~8 frames in <100ms after the multi-second cold start), so the
+drop-obsolete `latest()` slot held the last (non-keyframe) frame of
+each burst and the 20ms tick never sampled a keyframe; the §9.5
+first-packet-must-be-keyframe gate then skipped every tick
+(`gate_skip_first_nonkey=1589`, `send_ok=0`, `send_fail=0`). Fix:
+`LatestFrameStore` retains the most recent KEYFRAME per window
+separately from the drop-obsolete latest slot (bounded: one frame per
+window, overwritten by each newer keyframe) and exposes it via
+`IMediaFrameProvider::latestKeyframe()`; the push loop starts a fresh
+stream state on that retained keyframe (the §9.5 anchor) when the live
+latest is absent or not a keyframe. No protocol change (interface
+default keeps existing providers source-compatible). The T2-DEBUG-2
+temporary diagnostics (PUSHDIAG/STOREDIAG) were removed in the fix
+commit. Portable harness: `MediaServerTest.RealStoreEncoderLikeFeedFirstPacketKeyframe`
+(strengthened: batch 2 gated until the first packet — the first packet
+must be batch 1's retained IDR) +
+`LatestFrameStoreTest.RetainsMostRecentKeyframe`. macOS 206/206 at
+`d61cb64`.
 
 Earlier header state (branch state, 2026-12-01, RW-H-014 branch — NOT
 merged): the `rwh-host --selftest` media stage was FAILING on the
@@ -174,23 +166,27 @@ cmake -S remote-windows-host -B remote-windows-host/build
 cmake --build remote-windows-host/build -j
 ctest --test-dir remote-windows-host/build --output-on-failure
 ```
-Result: 2026-12-01 (RW-H-014, branch `agent/H-FOUND/RW-H-014`), macOS 27.2.1, CMake 4.5.1, Ninja 1.13.2, clang (Apple). Build clean (exit 0).
-**204/204 tests PASSED** (previous 202 + 2 new
-`media_key_lifecycle_test` cases, 0 failed). The 2 new cases exercise
-the REAL §9.2 paired-key ACCEPT path (the selftest's media stage, which
-is bundled into the Windows-only `rwh-host` and so is not directly
-runnable on macOS): (a) `PairedKeyPersistsAcrossSignalingDisconnect` —
-a real `SignalingSessionHandler` + `PairedKeyStore` + `MediaServer`
-loopback: pair → signaling disconnect → the §9.2 handshake under the
-real session key is still ACCEPTED (and a wrong key is still rejected,
-§9.2 gate), per PROTOCOL §7.6 "pairing state persists" across a
-disconnect; (b) `NewPairingSupersedesPreviousKey` — a later pairing
-epoch (fresh one-time code) supersedes the previous key (old key
-rejected, new key accepted), so the store never accumulates stale keys.
-These guard the T2-DEBUG-1 fix: the paired key is released only when a
-new pairing epoch supersedes it, NEVER on a signaling disconnect. The 8
-`media_server_test` cases from the prior record (below) are unchanged.
-The WIN32-only suites
+Result: 2026-12-01 (RW-H-014, branch `agent/H-FOUND/RW-H-014` @
+`d61cb64`), macOS 27.2.1, CMake 4.5.1, Ninja 1.13.2, clang (Apple).
+Build clean (exit 0).
+**206/206 tests PASSED** (previous 205 + 1 new
+`LatestFrameStoreTest.RetainsMostRecentKeyframe`; the
+`MediaServerTest.RealStoreEncoderLikeFeedFirstPacketKeyframe` portable
+store+gate harness from the T2-DEBUG-2 diagnostics commit is now
+strengthened: batch 2 is gated until the first packet is in hand, so
+the first packet must be batch 1's RETAINED keyframe — the §9.5
+anchor — and is asserted byte-for-byte). The new retention test pins
+the T2-DEBUG-2 fix: the store keeps the most recent keyframe per
+window alongside the drop-obsolete latest() slot (overwritten by each
+newer keyframe; nullopt for windows without a keyframe). Prior record:
+204/204 after the T2-DEBUG-1 paired-key accept fix (the 2
+`media_key_lifecycle_test` cases — unchanged, still green; they guard
+the §9.2 accept path: (a) `PairedKeyPersistsAcrossSignalingDisconnect`
+— pair → signaling disconnect → the §9.2 handshake under the real
+session key is still ACCEPTED, per PROTOCOL §7.6 "pairing state
+persists"; (b) `NewPairingSupersedesPreviousKey` — a later pairing
+epoch supersedes the previous key). The 8 `media_server_test` cases
+from the prior record are unchanged. The WIN32-only suites
 (`win32_media_e2e_test`, the `rwh-host` app) build ONLY on Windows —
 on macOS they are excluded from the CTest set (per AGENTS.md: Win32
 targets do not compile on macOS; recorded as NOT RUN there). All

@@ -37,22 +37,6 @@ bool constantTimeEqual(const uint8_t* a, const uint8_t* b, size_t n) {
   return diff == 0;
 }
 
-// --------------------------------------------------- TEMP DIAGNOSTICS
-// T2-DEBUG-2 (REMOVE before merge): structured push-loop drop-point
-// measurement for the LIVE 0-packets defect. stderr (unbuffered) so
-// the .bat log captures the lines even if the process dies; values
-// are structured tokens only (no payload/key material).
-int64_t pushdiagMs() {
-  return std::chrono::duration_cast<std::chrono::milliseconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
-      .count();
-}
-void pushdiag(const std::string& line) {
-  std::fprintf(stderr, "[PUSHDIAG] %s %s\n",
-               std::to_string(pushdiagMs()).c_str(), line.c_str());
-  std::fflush(stderr);
-}
-
 }  // namespace
 
 MediaServer::MediaServer(const media::IAead& aead, media::StreamRegistry& streams,
@@ -275,44 +259,12 @@ void MediaServer::syncStreams(const std::string& key) {
 // --------------------------------------------------------------- push loop
 
 void MediaServer::pushLoop(std::shared_ptr<Conn> conn) {
-  // TEMP (T2-DEBUG-2, remove before merge): per-connection drop-point
-  // counters for the live 0-packets measurement.
-  const std::string ctag =
-      "c" + std::to_string(reinterpret_cast<uintptr_t>(conn.get()) & 0xFFFFu);
-  uint64_t ticks = 0, latest_nullopt = 0, latest_hit_kf = 0,
-           latest_hit_nonkey = 0, gate_skip_first_nonkey = 0,
-           gate_skip_dup = 0, gate_skip_gap = 0, send_ok = 0,
-           send_fail = 0;
-  int64_t last_skip_log = -1000000, last_nullopt_log = -1000000,
-          last_summary = 0;
-  bool key_empty_seen = false;
-  const auto diagSummary = [&]() {
-    return "ticks=" + std::to_string(ticks) + " nullopt=" +
-           std::to_string(latest_nullopt) + " hit_kf=" +
-           std::to_string(latest_hit_kf) + " hit_nonkey=" +
-           std::to_string(latest_hit_nonkey) +
-           " gate_skip_first_nonkey=" + std::to_string(gate_skip_first_nonkey) +
-           " gate_skip_dup=" + std::to_string(gate_skip_dup) +
-           " gate_skip_gap=" + std::to_string(gate_skip_gap) +
-           " send_ok=" + std::to_string(send_ok) + " send_fail=" +
-           std::to_string(send_fail);
-  };
-  pushdiag(ctag + " pushloop_start");
   while (running_.load()) {
     {
       std::this_thread::sleep_for(std::chrono::milliseconds(kPushTickMs));
     }
-    if (!conn->socket.isOpen()) {
-      pushdiag(ctag + " pushloop_exit socket_closed " + diagSummary());
-      break;
-    }
-    ++ticks;
-    const std::string key = keys_.latestKey();
-    if (key.empty() != key_empty_seen) {  // TEMP: log the transition
-      key_empty_seen = key.empty();
-      pushdiag(ctag + " key=" + (key.empty() ? "EMPTY" : "present"));
-    }
-    syncStreams(key);
+    if (!conn->socket.isOpen()) break;
+    syncStreams(keys_.latestKey());
     if (streams_.size() == 0) continue;
 
     // Snapshot the registered streams (the registry is thread-safe;
@@ -334,27 +286,23 @@ void MediaServer::pushLoop(std::shared_ptr<Conn> conn) {
       for (const std::string& id : ids) {
         const media::MediaStream* ms = streams_.find(id);
         if (!ms) continue;
+        auto& st = conn->streams[id];
         auto frame = frames_.latest(id);
-        if (!frame) {
-          // TEMP: rate-limited (1/s) — nullopt is the common state
-          // before the first encode.
-          ++latest_nullopt;
-          const int64_t now = pushdiagMs();
-          if (now - last_nullopt_log > 1000) {
-            last_nullopt_log = now;
-            pushdiag(ctag + " id=" + id + " latest=nullopt");
+        if (!st.has_sent) {
+          // §9.5: the first packet on this stream MUST be a keyframe.
+          // The encoder emits keyframes only at batch boundaries
+          // (PacedMfH264Encoder re-establish), so between boundaries
+          // the drop-obsolete latest() slot holds a NON-keyframe and
+          // a fresh connection would starve on the gate (measured
+          // T2-DEBUG-2: the gate skipped every tick while the live
+          // latest was a non-keyframe). The provider's retained most-
+          // recent keyframe is the §9.5 anchor: when the live latest
+          // is absent or not a keyframe, start on it instead.
+          if (!frame || !frame->keyframe) {
+            frame = frames_.latestKeyframe(id);
           }
-          continue;
         }
-        if (frame->keyframe) {
-          ++latest_hit_kf;
-        } else {
-          ++latest_hit_nonkey;
-        }
-        // TEMP: every hit (bounded: one per encode on the live path).
-        pushdiag(ctag + " id=" + id + " latest=hit seq=" +
-                 std::to_string(frame->frame_seq) + " kf=" +
-                 (frame->keyframe ? "1" : "0"));
+        if (!frame) continue;
         FrameJob j;
         j.stream = *ms;
         j.frame = std::move(*frame);
@@ -365,24 +313,14 @@ void MediaServer::pushLoop(std::shared_ptr<Conn> conn) {
     for (auto& j : jobs) {
       auto& st = conn->streams[j.stream.window_id];
       if (!st.has_sent) {
-        // §9.5: the first packet on this stream MUST be a keyframe.
-        if (!j.frame.keyframe) {
-          // TEMP: rate-limited (1/s).
-          ++gate_skip_first_nonkey;
-          const int64_t now = pushdiagMs();
-          if (now - last_skip_log > 1000) {
-            last_skip_log = now;
-            pushdiag(ctag + " id=" + j.stream.window_id +
-                     " gate=skip_not_keyframe_first seq=" +
-                     std::to_string(j.frame.frame_seq));
-          }
-          continue;
-        }
+        // §9.5: the first packet on this stream MUST be a keyframe
+        // (fresh state: job selection already prefers the provider's
+        // retained keyframe; the gate is the authoritative check).
+        if (!j.frame.keyframe) continue;
       } else if (j.frame.frame_seq == st.last_sent) {
         // The latest frame for this stream was already delivered on
         // the previous tick (drop-obsolete holds one frame; a static
         // window re-polls the same seq). Never resend it.
-        ++gate_skip_dup;  // TEMP
         continue;
       } else if (j.frame.frame_seq != st.last_sent + 1) {
         if (!j.frame.keyframe) {
@@ -390,33 +328,18 @@ void MediaServer::pushLoop(std::shared_ptr<Conn> conn) {
           // (never queue stale video, FR-06) and wait for the next
           // keyframe (resync point).
           obsolete_drops_++;
-          ++gate_skip_gap;  // TEMP
           continue;
         }
         // Keyframe after a gap (incl. an encoder re-establish that
         // restarts frame_seq at 0): resynchronize here.
       }
       if (!sendPacket(*conn, j.stream, j.frame, st)) {
-        // TEMP: sendPacket logged the failing step.
-        ++send_fail;
         conn_ok = false;
         break;
       }
-      ++send_ok;
-      pushdiag(ctag + " id=" + j.stream.window_id + " send=ok seq=" +
-               std::to_string(j.frame.frame_seq) + " kf=" +
-               (j.frame.keyframe ? "1" : "0"));
     }
     if (!conn_ok) break;
-    // TEMP: periodic summary (2s cadence).
-    const int64_t now_sum = pushdiagMs();
-    if (now_sum - last_summary >= 2000) {
-      last_summary = now_sum;
-      pushdiag(ctag + " summary " + diagSummary());
-    }
   }
-  // TEMP: final summary on loop exit.
-  pushdiag(ctag + " pushloop_done " + diagSummary());
 }
 
 bool MediaServer::sendPacket(Conn& conn, const media::MediaStream& ms,
@@ -424,18 +347,13 @@ bool MediaServer::sendPacket(Conn& conn, const media::MediaStream& ms,
   const uint8_t* pt = frame.payload.data();
   const size_t pt_len = frame.payload.size();
   if (pt_len + media::kMediaGcmTagBytes > media::kMediaMaxPayloadBytes) {
-    // §9.6: oversize -> malformed
-    // TEMP (T2-DEBUG-2): failing-step log.
-    pushdiag("send=fail step=oversize pt_len=" + std::to_string(pt_len));
-    return false;
+    return false;  // §9.6: oversize -> malformed
   }
   std::vector<uint8_t> ct(pt_len + media::kMediaGcmTagBytes);
   const auto nonce =
       media::buildNonce(ms.nonce_prefix, st.packet_counter++);
   size_t ct_len = ct.size();
   if (!aead_.seal(ms.key.data(), nonce.data(), pt, pt_len, ct.data(), ct_len)) {
-    // TEMP (T2-DEBUG-2): failing-step log.
-    pushdiag("send=fail step=seal pt_len=" + std::to_string(pt_len));
     return false;
   }
   media::MediaHeader h;
@@ -448,12 +366,7 @@ bool MediaServer::sendPacket(Conn& conn, const media::MediaStream& ms,
   std::memcpy(pkt.data(), header.data(), header.size());
   std::memcpy(pkt.data() + header.size(), ct.data(), ct_len);
   std::string err;
-  if (!conn.socket.sendAll(pkt.data(), pkt.size(), err)) {
-    // TEMP (T2-DEBUG-2): failing-step log.
-    pushdiag("send=fail step=sendall pkt_len=" + std::to_string(pkt.size()) +
-             " err=" + err);
-    return false;
-  }
+  if (!conn.socket.sendAll(pkt.data(), pkt.size(), err)) return false;
   st.last_sent = frame.frame_seq;
   st.has_sent = true;
   packets_++;
@@ -461,3 +374,4 @@ bool MediaServer::sendPacket(Conn& conn, const media::MediaStream& ms,
 }
 
 }  // namespace remotewindows::net
+
