@@ -456,26 +456,15 @@ void MfH264Encoder::releaseOwned() {
           ar->Release();
         }
       }
-      h264_diag("release:mft");
-      if (mft_) {
-        mft_->Release();
-        mft_ = nullptr;
+      h264_diag("release:sink");
+      if (event_sink_) {
+        event_sink_->Release();  // our ref; MFT holds its own ref
+        event_sink_ = nullptr;
       }
       h264_diag("release:gen");
       if (gen_) {
         gen_->Release();
-        gen_ = nullptr;  // may be the MFT's last external ref; the MFT
-                         // then releases the callback ref it holds
-      }
-      h264_diag("release:sink");
-      if (event_sink_) {
-        event_sink_->Release();  // our ref; self-deletes at refcount 0
-        event_sink_ = nullptr;
-      }
-      h264_diag("release:attrs");
-      if (mft_attrs_) {
-        mft_attrs_->Release();
-        mft_attrs_ = nullptr;
+        gen_ = nullptr;
       }
       if (out_type_) {
         out_type_->Release();
@@ -484,6 +473,11 @@ void MfH264Encoder::releaseOwned() {
       if (in_type_) {
         in_type_->Release();
         in_type_ = nullptr;
+      }
+      h264_diag("release:attrs");
+      if (mft_attrs_) {
+        mft_attrs_->Release();
+        mft_attrs_ = nullptr;
       }
       h264_diag("release:devmgr");
       if (d3d_mgr_) {
@@ -494,6 +488,19 @@ void MfH264Encoder::releaseOwned() {
       if (d3d12_) {
         d3d12_->Release();
         d3d12_ = nullptr;
+      }
+      // MFT LAST (the proven-clean releaseSetup order): releasing the
+      // MFT first destroys it while its async worker thread is still
+      // active, so the destructor/worker races our subsequent releases
+      // of gen/event_sink/attrs (measured 2026-12-01: AV at
+      // mft_attrs_->Release(), exit 3, interactive session). Releasing
+      // the companions first (the MFT holds its own refs, so they stay
+      // alive) and the MFT last lets the MFT tear down its worker
+      // thread before anything it touches is freed.
+      h264_diag("release:mft");
+      if (mft_) {
+        mft_->Release();
+        mft_ = nullptr;
       }
       h264_diag("release:done");
     } catch (...) {
