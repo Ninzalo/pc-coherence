@@ -2,8 +2,11 @@
 
 Last updated: 2026-12-02 (RW-H-019, H-WINDOWS — branch
 `agent/H-WINDOWS/RW-H-019`, base main @ `b70f97b`, code @
-`1d57564`; awaiting INTEGRATION — the integration task FF-merges to
-main and re-verifies the merged SHA):
+`1d57564`;
+**MERGED (FF) to main @
+`06cdcb3998634b79376ff22b75dbd7a109f6f2a1`** (fast-forward, 2 commits;
+the INTEGRATION task re-verified the MERGED SHA, evidence appended
+after the runner block below)):
 **paired-client window_action handling + Win32 window control — Stage
 3A source-side dismissal (host half) — IMPLEMENTED.** window_action of
 every kind was previously answered DENIED `not_implemented` even when
@@ -120,7 +123,25 @@ packets), `RWH selftest_exit=0`, `RWH status=selftest_ok`. Runner
 alive at the end (`RWH status=ok`); the user's interactive session was
 undisturbed (no real window control from the test suite — construct-
 only + malformed tokens only; selftest is headless loopback).
-
+**INTEGRATION re-verify of the MERGED main @ `06cdcb3` (this task,
+2026-12-02):** macOS portable — `cmake --build` green, `ctest`
+**253/253** (exit 0, 7.8 s; the 19 `WindowAction*` cases re-run in
+isolation ×3 = 19/19 each, deterministic, no flake); 4 WIN32-only
+`Win32WindowControlSmoke.*` cases + other WIN32 targets NOT RUN on
+macOS by design. Windows runner (DESKTOP-PC) at the MERGED SHA
+(`prepare 06cdcb3...`, `RWH status=prepared`, sha echoed) — `build`
+-> `RWH status=build_ok`; `unit-tests` -> **100% tests passed out of
+293** (`RWH ctest_exit=0`, `RWH status=tests_ok`; all
+`WindowActionService.*` / `WindowActionDispatch.*` /
+`Win32WindowControlSmoke.*` cases passed; the session-0 live-capture
+MediaE2E skips are by design; no pre-existing SignalingE2E flake
+hit); `selftest` -> selftest JSON `passed:true` (pairing accepted,
+launch started/unknown rejected, media handshake + keyframe, 3
+packets), `RWH selftest_exit=0`, `RWH status=selftest_ok`. Runner
+alive at the end (`RWH status=ok`; zero leftover
+rwh-host/test/ctest/ninja processes); the user's interactive session
+remained undisturbed (construct-only Win32 tests + malformed tokens
+only, headless selftest).
 Earlier header state (2026-12-02, RW-H-018, H-INPUT — branch
 `agent/H-INPUT/RW-H-018`, base main @ `81f8cd5`, code @ `aaddd46`;
 **MERGED (FF) to main @
