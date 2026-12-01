@@ -42,6 +42,16 @@
 #include "core/input_sink.hpp"
 #include "app/Win32Env.hpp"
 
+// The Windows documentation references KEYEVENTF_KEYDOWN (the "key
+// down" bit of KEYBDINPUT.dwFlags) but the installed SDK does not
+// define the macro — verified byte-level against
+// 10.0.26100.0\um\WinUser.h (only KEYEVENTF_EXTENDEDKEY / KEYUP /
+// UNICODE / SCANCODE are #defined). Documented value: 0x4000. Guarded
+// so the adapter and the smoke test share one source of truth.
+#ifndef KEYEVENTF_KEYDOWN
+#define KEYEVENTF_KEYDOWN 0x4000
+#endif
+
 namespace remotewindows::win32 {
 
 // Decodes the registry's opaque handle token ("0x1A2B" — the format
