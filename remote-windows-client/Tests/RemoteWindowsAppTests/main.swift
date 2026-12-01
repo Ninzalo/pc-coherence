@@ -23,8 +23,10 @@ harness.runAll(MediaStreamSuite.cases)
 harness.runAll(VideoConstructionSuite.cases)
 harness.runAll(NALParsingSuite.cases)
 harness.runAll(ShortcutAdaptationSuite.cases)
+harness.runAll(WindowRelationshipSuite.cases)
+harness.runAll(WindowPresentationSuite.cases)
 
 let total = harness.checks
 print("")
-print("TOTAL: \(total) checks across 15 suites, \(harness.failures) failure(s)")
+print("TOTAL: \(total) checks across 17 suites, \(harness.failures) failure(s)")
 exit(harness.failures == 0 ? 0 : 1)

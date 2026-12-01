@@ -24,6 +24,9 @@ final class VideoSurfaceView: VideoFrameSink {
     private let commandQueue: MTLCommandQueue?
     private let pipelineState: MTLRenderPipelineState?
     let windowID: String
+    /// Interaction blocker over the content view while a Host-side
+    /// modal dialog is open (RW-C-007); `nil` when unblocked.
+    private var interactionBlocker: ModalInteractionBlockerView?
 
     /// Minimal fullscreen-quad shader (vertex ID → corner + UV).
     private static let mslSource = """
@@ -53,21 +56,31 @@ final class VideoSurfaceView: VideoFrameSink {
 
     /// `title` is the announced window title (host data, rendered as-is;
     /// the caller passes the L10n fallback when the title is empty).
-    init(windowID: String, title: String, size: NSSize) {
+    /// `frame` is the target CONTENT rect in AppKit screen coordinates
+    /// (bottom-left origin, points), computed by the caller from the
+    /// Host's (DPI-aware) geometry (`RemoteWindowGeometry`, RW-C-007).
+    /// The window is NOT center-stacked: the origin preserves the
+    /// Host-side position on the client screen.
+    init(windowID: String, title: String, frame: NSRect) {
         self.windowID = windowID
         let device = MTLCreateSystemDefaultDevice()
         self.device = device
 
+        // Defensive minimum size (a tiny host window would be unusable);
+        // the origin is preserved from the Host geometry.
+        let contentRect = NSRect(origin: frame.origin,
+                                 size: NSSize(width: max(frame.width, 320),
+                                              height: max(frame.height, 240)))
         let win = NSWindow(
-            contentRect: NSRect(origin: .zero,
-                                size: NSSize(width: max(size.width, 320),
-                                             height: max(size.height, 240))),
+            contentRect: contentRect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false)
         win.title = title
         win.isReleasedWhenClosed = false
-        win.center()
+        // No win.center() (RW-C-007): the origin comes from the Host's
+        // (DPI-aware) geometry — windows present at their Host-side
+        // position, not stacked at the screen center.
 
         let metalLayer = CAMetalLayer()
         metalLayer.framebufferOnly = true
@@ -165,5 +178,63 @@ final class VideoSurfaceView: VideoFrameSink {
 
     func close() {
         window.close()
+    }
+
+    /// Update the window IN PLACE (idempotent upsert from a re-announce
+    /// or `window_update`, RW-C-007): set the title and/or move/resize
+    /// the CONTENT to the target screen-space rect. Never recreates the
+    /// window — a re-announce must not produce a duplicate.
+    func update(title: String? = nil, frame: NSRect? = nil) {
+        if let title { window.title = title }
+        if let frame {
+            let contentRect = NSRect(origin: frame.origin,
+                                     size: NSSize(width: max(frame.width, 320),
+                                                  height: max(frame.height, 240)))
+            // frameRect(forContentRect:) expands the rect to include
+            // the title bar so the CONTENT (the captured surface) keeps
+            // the Host-side size.
+            window.setFrame(window.frameRect(forContentRect: contentRect),
+                            display: true)
+        }
+    }
+
+    /// Interaction block (Host-side modal dialog, Stage 3A): while
+    /// blocked, a transparent hit-test-swallowing overlay covers the
+    /// content view — the window stays visible but non-interactive.
+    /// The overlay does NOT forward events to the Host (input routing
+    /// is a separate, later task); it only BLOCKS. Idempotent.
+    func setInteractionBlocked(_ blocked: Bool) {
+        if blocked {
+            guard interactionBlocker == nil,
+                  let content = window.contentView else { return }
+            let blocker = ModalInteractionBlockerView(frame: content.bounds)
+            blocker.translatesAutoresizingMaskIntoConstraints = false
+            // Added AFTER the Metal container → on top of it.
+            content.addSubview(blocker)
+            NSLayoutConstraint.activate([
+                blocker.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                blocker.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                blocker.topAnchor.constraint(equalTo: content.topAnchor),
+                blocker.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            ])
+            interactionBlocker = blocker
+        } else {
+            interactionBlocker?.removeFromSuperview()
+            interactionBlocker = nil
+        }
+    }
+}
+
+/// Transparent content overlay that swallows every hit test (RW-C-007):
+/// while a Host-side modal dialog is open, the blocked parent window
+/// stays visible but non-interactive (Stage 3A: "prevent interaction
+/// with a blocked modal parent").
+final class ModalInteractionBlockerView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // `point` arrives in THIS view's coordinate system (the
+        // framework converts before invoking a child's hitTest):
+        // swallow every hit inside the bounds — nothing reaches the
+        // video content view beneath.
+        bounds.contains(point) ? self : nil
     }
 }

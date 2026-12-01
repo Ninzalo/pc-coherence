@@ -127,6 +127,15 @@ public final class SignalingClient {
     /// stopped streaming — discard its media stream (RW-C-003).
     /// Same delivery contract as `onCatalog`.
     public var onWindowRemove: ((WindowRemove) -> Void)?
+    /// Host `window_update` (control kind, paired-only): a live field
+    /// update for an announced window (title/geometry/state/modal/
+    /// visible/active/dpi — RW-C-007). The Host currently (re)sends
+    /// `window_announce` for updates (the documented idempotent-upsert
+    /// workaround, RW-H-017); this route handles a native
+    /// `window_update` envelope — previously it was silently dropped by
+    /// the `default:` branch.
+    /// Same delivery contract as `onCatalog`.
+    public var onWindowUpdate: ((WindowUpdate) -> Void)?
 
     // MARK: Internals
 
@@ -377,10 +386,18 @@ public final class SignalingClient {
                     self?.onWindowRemove?(remove)
                 }
             }
+        case .windowUpdate(let update):
+            // Live field update for an announced window (RW-C-007):
+            // paired-only, like the other host-driven window kinds.
+            if _state == .paired {
+                pendingCallbacks.append { [weak self] in
+                    self?.onWindowUpdate?(update)
+                }
+            }
         case .heartbeat:
             break // liveness only; last activity already updated
         default:
-            break // other kinds (windows, input, power) are later tasks
+            break // other kinds (input, power, resize, ...) are later tasks
         }
     }
 

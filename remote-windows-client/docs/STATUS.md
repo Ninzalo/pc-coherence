@@ -1,12 +1,12 @@
 # macOS Client — STATUS
 
-Last updated: 2026-12-01 (RW-C-006 C-CONNECTION headless §9 media decode
-probe + Annex-B 4-byte start-code NAL parse fix — fast-forward-merged to
-main @ `67cdfbe` (from base `8880d66`); on merged main `swift build`
-exit 0 + 915/915 Swift checks (15 suites) + probe loopback 60/60 frames
-decoded (see build record below). Previous merged-main verifications:
-RW-C-005 @ `70b28656`, 905/905 (14 suites); RW-C-004 @ `8e812ae9`,
-887/887, 2026-11-27).
+Last updated: 2026-12-01 (RW-C-007 C-WINDOWS multi-window PRESENTATION +
+relationship graph + window_update handling — Stage 3A client half;
+task branch `agent/C-WINDOWS/RW-C-007` from base `275f24f`, NOT merged:
+`swift build` exit 0 + 1019/1019 Swift checks (17 suites) + probe
+loopback 60/60 decoded. Previous merged-main verifications: RW-C-006 @
+`67cdfbe` (915/915, 15 suites), RW-C-005 @ `70b28656`, 905/905, RW-C-004
+@ `8e812ae9`, 887/887, 2026-11-27).
 
 ## Implemented and verified
 
@@ -24,6 +24,7 @@ RW-C-005 @ `70b28656`, 905/905 (14 suites); RW-C-004 @ `8e812ae9`,
 | Localization: `L10n` helper + `Resources/Localizable.en.json` (English-only MVP, FR-14); all C-CONNECTION and C-CATALOG strings as L10n keys (`status.pairing/paired/rejected/locked`, `connect.button`, `pairingCode.*`, `catalog.*` incl. 12 C-CATALOG keys, ...) | `L10nSuite` 5 cases pass (incl. `connectionStringsResolve`, `catalogStringsResolve` — 12 new key checks) |
 | Localization (continued, RW-C-004): all new `shortcuts.*` L10n keys in `RemoteWindowsCore/Resources/Localizable.en.json` (section title, master toggle, interception note, per-built-in names, custom CRUD labels, 6 validation messages, 2 store-warning messages — additions only, no existing key touched) | covered by `ShortcutAdaptationSuite.l10nShortcutKeysResolve` (50 keys checked) |
 | **Keyboard Shortcuts settings UI (C-INPUT, task RW-C-004)**: `RemoteWindowsApp/Settings/KeyboardShortcutsSettingsView.swift` (AppKit renderer of the settings model: master checkbox, plan-mandated interception-limit disclosure, built-in table with per-rule toggles + `⌘X`/`Ctrl+X` columns, custom table with Add/Edit/Delete/Move-up/Move-down + enable toggles, capture-field source editor + target picker with live source→target preview; validation messages shown, never swallowed) + minimal `AppController` wiring (section mount via a toggle button; `service.reset()` on disconnect and on window focus loss — FR-07/8.1 input-state hygiene) | `swift build` exit 0; UI rendering NOT RUN (headless CLT, no display) — model logic unit-tested, rendering code-review-verified |
+| **Multi-window PRESENTATION + relationship graph + window_update handling (C-WINDOWS, task RW-C-007 — Stage 3A client half; branch `agent/C-WINDOWS/RW-C-007`, not merged)**: the plan's two C-WINDOWS coordinators, in `RemoteWindowsCore/Windows/` (headless, pure, unit-tested): (a) `RemoteWindowRelationshipCoordinator` — per-window record {parent/owner REMOTE window_ids, role, modal, z-order, state, title, DPI geometry} + `active`; `window_announce` → idempotent UPSERT by `window_id` (create-if-new / replace-in-place — the Host sends updates as re-sent announces, the documented workaround), `window_update` → partial apply (unknown windows are an honest no-op), `window_remove` → erase; (b) `ModalWindowCoordinator` → `RemoteWindowPresentationPlan` per window: z-order (host rank 0 = frontmost → client index 0 = top), visibility (hidden/minimized/visible=false → NSWindow hidden), modality blocking (a modal window blocks its window group — the parent/owner connected component — except itself and its own descendants, so nested confirmations stay interactive; an unattached modal blocks every other window), and the single key window (frontmost modal → frontmost host-active → frontmost visible). `RemoteWindowGeometry`: host physical-px client-area geometry (top-left origin) → client screen points (DPI-scaled; anchored to the same distance from the top-left of the client's primary screen, AppKit y-flip — no cross-display mapping: the v0.1.0 wire carries no host display enumeration). `SignalingClient`: new `onWindowUpdate` callback — `.windowUpdate` was silently dropped by the `default:` branch before; now routed paired-only like the other window kinds. `AppController`: `handleWindowAnnounce` is the idempotent upsert (new window → register cipher + ONE `VideoSurfaceView` at the Host's geometry + register decode sink; known window → update the existing NSWindow in place — title + frame, NEVER a duplicate; the stream cipher is re-registered ONLY when the Host's capture surface changed — width/height/DPI, mirroring the Host's `geometryChanged`, because the Host then recreates its encoder (new keyframe, `packet_counter` reset, §9.4/§9.5) — a position-only/metadata re-announce keeps the Host stream running and must NOT reset the client GCM counter); `handleWindowUpdate` (live partial update incl. `active`); `handleWindowRemove` (erase graph + close window + re-apply plan); `applyPresentationPlan()` after every mutation: frames from geometry (not `win.center()`), orderOut for hidden/minimized, z-order stacking (dialogs above their parent), a hit-test-swallowing content overlay (`ModalInteractionBlockerView`) on windows blocked by an open Host-side modal dialog, and `makeKeyAndOrderFront` on the plan's key window; disconnect tears down graph + surfaces with the channel. NSWindow/AppKit behavior is code-reviewed (headless CLT, no live display — the model-level plan is what the tests exercise) | 104 new checks, 2 new suites: `WindowRelationshipSuite` 14 cases (upsert idempotency, partial window_update, remove, z-order sort, DPI + screen-mapping geometry, hidden/minimized visibility, modal parent-group blocking, nested modals, owner edges, unattached modals, key-window precedence, full open→update→remove lifecycle with parent restore, capture-surface-change detection) + `WindowPresentationSuite` 5 cases (REAL `SignalingClient` + fake transport: paired-only announce delivery, re-announce upsert without duplicate, the previously-dropped window_update routing regression, pre-pairing suppression, and the Stage 3A lifecycle: 2 windows over the real callback path → dialog above parent, parent blocked while modal, parent restored on window_remove) |
 | Preferences: versioned UserDefaults model (`inactive_fps` default 10, range 1–60; host address/port 47987; master shortcut toggle; `settingsSchemaVersion = 1`) | `PreferencesSuite` 3 cases pass |
 | Pinned protocol contract snapshot v0.1.0 in `Protocol/Contract/` (27 files incl. the RW-H-006 media golden vectors `test-vectors/media/`, SHA256SUMS-verified) via `tools/sync_protocol_from_host.sh`; provenance `single-repo:<commit>` | `shasum -a 256 -c SHA256SUMS` → 27 OK (re-synced 2026-11-24 at host commit `d270d15`; sync tool updated to include `test-vectors/` subdirectories) |
 | Protocol adapter (`RemoteWindowsCore/Network/`): envelope JSON codec, semantic validation (1:1 port of Host `core/protocol_validation.cpp`, same error codes/bounds), framing (uint32 BE, 8 MiB cap, incremental `FrameReader`) — reused unchanged by the signaling client | `ProtocolCodecSuite` (20 cases), `ProtocolVectorSuite` (all 22 canonical vectors), `FramingSuite` (6 cases) pass |
@@ -32,8 +33,32 @@ RW-C-005 @ `70b28656`, 905/905 (14 suites); RW-C-004 @ `8e812ae9`,
 
 ## Last successful build (this tree, Mac mini)
 
-Commands (merged main @ `67cdfbe`, main checkout, fast-forward-merged
-2026-12-01 from `agent/C-CONNECTION/RW-C-006`, base `8880d66`):
+Commands (task branch `agent/C-WINDOWS/RW-C-007` @ RW-C-007, from base
+`275f24f` — NOT merged to main; the integration task merges):
+```
+cd remote-windows-client
+swift build                                          # exit 0
+swift run RemoteWindowsAppTests        # 1019 checks, exit 0
+swift run RemoteWindowsMediaProbe --loopback --duration 4   # exit 0
+```
+Result: 2026-12-01, macOS 27.2.1, Swift 6.4.2 (Command Line Tools —
+no full Xcode), SwiftPM. Build clean (exit 0).
+**1019/1019 test checks PASSED on the task branch, 0 failures**
+(exit code 0) — 915 baseline (merged main @ `275f24f`) + 104 new checks
+in `WindowRelationshipSuite` (14 cases) + `WindowPresentationSuite`
+(5 cases, RW-C-007). Probe loopback report (machine-parseable JSON on
+stdout): `decodedFrameCount: 60, decodeErrorCount: 0,
+droppedFrameCount: 0, receivedFrameCount: 60, receivedKeyframeCount: 2,
+handshakeOpened: true` (exit 0) — the decode path is unchanged by this
+task. NSWindow presentation (z-order/overlay/key ordering) NOT RUN
+headless (CLT, no display) — model-level plan unit-tested, AppKit
+mapping code-reviewed. Host tree and protocol snapshot untouched
+(client-only change; host ctest 222/222 on main unaffected — not
+re-run, no host file touched).
+
+Historical record (merged main @ `67cdfbe`, main checkout,
+fast-forward-merged 2026-12-01 from `agent/C-CONNECTION/RW-C-006`,
+base `8880d66`):
 ```
 cd remote-windows-client
 swift build                                          # exit 0
@@ -116,11 +141,15 @@ Historical pre-merge record: main @ `c5320e3` (2026-11-25) passed
 
 - Pixel-verified remote window display (C-WINDOWS / C-PERF display):
   the C-MEDIA pipeline (RW-C-003 @ `c5320e3`) opens one real NSWindow
-  per `window_id`, decodes H.264 and blits to a `CAMetalLayer` — but
-  decoded pixel output is NOT RUN headless (no display verification),
-  and there is no media-channel auto-reconnect after a §9.6 failure
-  (the channel tears down until re-pairing). The v0.1.0 control
-  protocol carries no video (by design).
+  per `window_id`, decodes H.264 and blits to a `CAMetalLayer`; the
+  C-WINDOWS presentation layer (RW-C-007 @ branch
+  `agent/C-WINDOWS/RW-C-007`) now presents those windows with their
+  relationships (z-order, dialogs above their parent, modality
+  blocking, role/state, DPI-aware geometry) and upserts on re-announce
+  — but decoded PIXEL output is still NOT RUN headless (no display
+  verification) and there is no media-channel auto-reconnect after a
+  §9.6 failure (the channel tears down until re-pairing). The v0.1.0
+  control protocol carries no video (by design).
 - Keyboard shortcut adaptation (FR-08) — **implemented, unit-tested
   and merged to main @ `8e812ae9` (RW-C-004; 518/518 new checks
   passing on the merged main revision)**. Still NOT
@@ -161,12 +190,21 @@ changed to `192.168.100.139` in the host-address field for the test
 
 ## Next tasks
 
-1. Input-pipeline stage (C-WINDOWS window tracking + H-INPUT): apply
+1. C-WINDOWS input routing + source-side dismissal (Stage 3A/4, the
+   remaining client half — the documented follow-up to RW-C-007):
+   capture mouse/key events on the video NSWindows → `InputEvent`
+   frames via a new public `SignalingClient` send API (respecting the
+   modality blocking: a blocked parent must not emit input; the key
+   window does), and Client-side dialog dismissal → `window_action
+   request_close` + wait for `window_action_result` (never only hide
+   the local copy). Requires the C-WINDOWS input seam + H-INPUT per
+   the plan's dependency gate.
+2. Input-pipeline stage (C-WINDOWS window tracking + H-INPUT): apply
    `ShortcutAdaptationService.translate` only while a remote window is
    the active input target and emit `.adapted` sequences as
    `input_event` key frames (the documented seam; FR-08 8.1 gate;
    `agent/C-INPUT/RW-C-004` merged to main 2026-11-27 @ `8e812ae9`).
-2. C-MEDIA follow-ups (post-integration): pixel-output verification of
+3. C-MEDIA follow-ups (post-integration): pixel-output verification of
    the decode/render path when a display is available (NOT RUN
    headless), and a media-channel reconnect policy after a §9.6 failure
    (currently: teardown until re-pairing).

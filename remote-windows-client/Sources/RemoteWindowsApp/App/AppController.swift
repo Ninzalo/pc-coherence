@@ -44,6 +44,16 @@ final class AppController: NSObject, NSWindowDelegate,
     private var mediaChannel: MediaChannel?
     private var mediaStatusLabel: NSTextField!
 
+    // Multi-window presentation (RW-C-007, role C-WINDOWS): the
+    // per-window relationship graph (parent/owner, role, modality,
+    // z-order, state, title, geometry — populated from
+    // `window_announce` upserts and `window_update` partials) and the
+    // per-window video surfaces it drives. `window_announce` is an
+    // IDEMPOTENT UPSERT (the Host sends updates as re-sent announces):
+    // create-if-new, update-in-place-if-known — never a duplicate.
+    private let windowGraph = RemoteWindowRelationshipCoordinator()
+    private var surfaces: [String: VideoSurfaceView] = [:]
+
     // Keyboard shortcut adaptation (RW-C-004, role C-INPUT): the
     // settings model (master/built-in/custom toggles + CRUD, persisted)
     // and the `ShortcutAdaptationService` seam. The service is NOT
@@ -102,6 +112,11 @@ final class AppController: NSObject, NSWindowDelegate,
         wiredClient.onWindowRemove = { [weak self] remove in
             DispatchQueue.main.async {
                 self?.handleWindowRemove(remove)
+            }
+        }
+        wiredClient.onWindowUpdate = { [weak self] update in
+            DispatchQueue.main.async {
+                self?.handleWindowUpdate(update)
             }
         }
     }
@@ -575,39 +590,203 @@ final class AppController: NSObject, NSWindowDelegate,
         mediaChannel?.close()
         mediaChannel = nil
         streamState = nil
-        pipeline.removeAll()
+        pipeline.removeAll()   // closes every video NSWindow
+        windowGraph.reset()
+        surfaces.removeAll()
     }
 
-    /// `window_announce` (control kind): register the stream's cipher
-    /// state and open the video window (title = the announced title,
-    /// rendered as host data — only the empty fallback is localized).
+    // MARK: Multi-window presentation (RW-C-007, role C-WINDOWS)
+
+    /// The client's primary-screen size in points (the anchor for the
+    /// host → client geometry mapping).
+    private var clientScreenSize: CGSize {
+        (NSScreen.main ?? NSScreen.screens.first)?.frame.size ?? .zero
+    }
+
+    /// The target content frame for a record: the Host's (DPI-aware)
+    /// geometry mapped to the client's primary screen
+    /// (`RemoteWindowGeometry`) — never the screen center.
+    private func windowFrame(for record: RemoteWindowRecord) -> NSRect {
+        let geo = RemoteWindowGeometry.fromRecord(record,
+                                                  clientScreenSize: clientScreenSize)
+        return NSRect(origin: geo.origin, size: geo.size)
+    }
+
+    /// `window_announce` (control kind): the IDEMPOTENT UPSERT of the
+    /// window lifecycle. The Host sends EVERY update (geometry,
+    /// z-order, focus, state, modality, relationships) as a RE-SENT
+    /// `window_announce` (the documented workaround for the wire
+    /// `window_update` gap, RW-H-017), so the handler is
+    /// create-if-new / update-in-place-if-known — never a duplicate:
+    /// - NEW window: register the stream cipher, create ONE
+    ///   `VideoSurfaceView` (NSWindow + CAMetalLayer) at the Host's
+    ///   (DPI-aware) position, register the decode sink.
+    /// - KNOWN window: update the EXISTING NSWindow in place (title +
+    ///   frame). The stream cipher is re-registered ONLY when the
+    ///   Host's capture surface changed (width/height/DPI — the Host's
+    ///   `geometryChanged`: its encoder session is recreated, new
+    ///   in-band keyframe, per-stream `packet_counter` reset,
+    ///   §9.4/§9.5). A position-only or metadata re-announce keeps the
+    ///   Host stream running: re-registering there would reset the
+    ///   client's GCM counter out of sync with the still-running Host
+    ///   counter and break decryption.
+    /// Afterwards the full presentation plan is re-applied (z-order,
+    /// modality blocking, visibility, key window).
     private func handleWindowAnnounce(_ announce: WindowAnnounce) {
         guard client.state == .paired, streamState != nil else { return }
-        do {
-            _ = try streamState?.register(windowID: announce.windowID)
-        } catch {
-            // Key derivation for this window failed (should not happen
-            // with a well-formed session key): surface it, skip the
-            // window — never a crash (FR-13).
-            mediaStatusLabel.stringValue =
-                String(format: L10n.t("video.channel.failed"),
-                       "stream registration")
-            return
+        let previous = windowGraph.record(for: announce.windowID)
+        let incoming = RemoteWindowRecord(announce: announce)
+        let needsCipherRegistration = previous == nil
+            || incoming.captureSurfaceChanged(from: previous!)
+        if needsCipherRegistration {
+            do {
+                _ = try streamState?.register(windowID: announce.windowID)
+            } catch {
+                // Key derivation for this window failed (should not
+                // happen with a well-formed session key): surface it,
+                // skip the window — never a crash (FR-13).
+                mediaStatusLabel.stringValue =
+                    String(format: L10n.t("video.channel.failed"),
+                           "stream registration")
+                return
+            }
         }
-        let title = announce.title.isEmpty
-            ? L10n.t("video.window.fallbackTitle") : announce.title
-        let size = NSSize(width: Double(announce.widthPx),
-                          height: Double(announce.heightPx))
-        let surface = VideoSurfaceView(windowID: announce.windowID,
-                                       title: title, size: size)
-        pipeline.register(windowID: announce.windowID, surface: surface)
+        windowGraph.upsert(incoming)
+        // Title = the announced title, rendered as host data — only
+        // the empty fallback is localized.
+        let title = incoming.title.isEmpty
+            ? L10n.t("video.window.fallbackTitle") : incoming.title
+        if let surface = surfaces[announce.windowID] {
+            // Re-announce of a known window: update the existing
+            // NSWindow IN PLACE (idempotent upsert — no duplicate).
+            surface.update(title: title, frame: windowFrame(for: incoming))
+            if needsCipherRegistration {
+                // Capture surface changed: fresh decode session (the
+                // Host's recreation starts with a new in-band
+                // keyframe, §9.5); the sink is the SAME surface.
+                pipeline.register(windowID: announce.windowID,
+                                  surface: surface)
+            }
+        } else {
+            let surface = VideoSurfaceView(windowID: announce.windowID,
+                                           title: title,
+                                           frame: windowFrame(for: incoming))
+            surfaces[announce.windowID] = surface
+            pipeline.register(windowID: announce.windowID, surface: surface)
+        }
+        applyPresentationPlan()
     }
 
-    /// `window_remove` (control kind): discard the stream and close its
-    /// window (idempotent).
+    /// `window_update` (control kind, RW-C-007): a live PARTIAL field
+    /// update (title/geometry/state/modal/visible/active/dpi) for a
+    /// known window. The Host currently delivers updates as re-sent
+    /// `window_announce` (upserted above); this route handles native
+    /// `window_update` envelopes (previously dropped by the
+    /// `SignalingClient`'s `default:` branch). A window never announced
+    /// is an honest no-op (the Host only updates announced windows).
+    private func handleWindowUpdate(_ update: WindowUpdate) {
+        guard client.state == .paired, streamState != nil,
+              let previous = windowGraph.record(for: update.windowID) else {
+            return
+        }
+        windowGraph.apply(update)
+        guard let record = windowGraph.record(for: update.windowID),
+              let surface = surfaces[update.windowID] else { return }
+        if record.captureSurfaceChanged(from: previous) {
+            // The Host recreated the capture session (new keyframe +
+            // counter reset): re-register the cipher and the fresh
+            // decode state; the surface is the same NSWindow.
+            do {
+                _ = try streamState?.register(windowID: update.windowID)
+            } catch {
+                mediaStatusLabel.stringValue =
+                    String(format: L10n.t("video.channel.failed"),
+                           "stream registration")
+                return
+            }
+            pipeline.register(windowID: update.windowID, surface: surface)
+        }
+        let title = record.title.isEmpty
+            ? L10n.t("video.window.fallbackTitle") : record.title
+        surface.update(title: title, frame: windowFrame(for: record))
+        applyPresentationPlan()
+    }
+
+    /// `window_remove` (control kind): discard the stream, erase the
+    /// window from the relationship graph, close its NSWindow
+    /// (idempotent), and re-apply the presentation plan — which
+    /// releases the modality blocking on its parent and restores the
+    /// parent's z-order and key state (Stage 3A: "restore the parent
+    /// window's normal interaction state").
     private func handleWindowRemove(_ remove: WindowRemove) {
         streamState?.remove(windowID: remove.windowID)
-        pipeline.remove(windowID: remove.windowID)
+        windowGraph.remove(windowID: remove.windowID)
+        surfaces.removeValue(forKey: remove.windowID)
+        pipeline.remove(windowID: remove.windowID) // closes the NSWindow
+        applyPresentationPlan()
+    }
+
+    /// Apply the relationship graph's presentation plan to the video
+    /// NSWindows (Stage 3A, client half) after EVERY graph mutation
+    /// (announce upsert / window_update / window_remove):
+    /// 1. position + size from the Host's (DPI-aware) geometry —
+    ///    never center-stacked;
+    /// 2. visibility: hidden/minimized/visible=false → `orderOut`,
+    ///    otherwise the window participates in ordering;
+    /// 3. z-order: host rank 0 = frontmost → the client stacks the
+    ///    windows accordingly (dialogs above their parent);
+    /// 4. modality: a window blocked by an open Host-side modal dialog
+    ///    gets the hit-test-swallowing overlay (visible but
+    ///    non-interactive);
+    /// 5. key window: the plan's single key entry (frontmost modal →
+    ///    frontmost active → frontmost visible) becomes key.
+    /// Code-reviewed AppKit mapping of the model-level plan (headless
+    /// CLT environment — no live display verification;
+    /// docs/STATUS.md).
+    private func applyPresentationPlan() {
+        let plan = ModalWindowCoordinator(
+            records: windowGraph.allRecords,
+            clientScreenSize: clientScreenSize).plan
+
+        // 1. Frames (position + size) from the DPI-aware geometry.
+        for record in windowGraph.allRecords {
+            surfaces[record.windowID]?.update(frame: windowFrame(for: record))
+        }
+        // 2. Visibility.
+        for entry in plan.entries {
+            guard let window = surfaces[entry.windowID]?.window else { continue }
+            if entry.isVisible {
+                if !window.isVisible { window.orderFront(nil) }
+            } else {
+                window.orderOut(nil)
+            }
+        }
+        // 3. Z-order, bottom-to-top: each visible window is ordered
+        //    immediately above the one below it (plan zIndex 0 =
+        //    topmost). The bottom-most is ordered front first; every
+        //    following `.above` restacks the final order.
+        var belowWindowNumber: Int?
+        for entry in plan.entries.reversed() where entry.isVisible {
+            guard let window = surfaces[entry.windowID]?.window else { continue }
+            if let below = belowWindowNumber {
+                window.order(.above, relativeTo: below)
+            } else {
+                window.orderFront(nil)
+            }
+            belowWindowNumber = window.windowNumber
+        }
+        // 4. Modality blocking (the overlay on the blocked parent).
+        for entry in plan.entries {
+            surfaces[entry.windowID]?
+                .setInteractionBlocked(entry.isInteractionBlocked)
+        }
+        // 5. Key window (the dialog while modal; otherwise the active
+        //    or frontmost visible window).
+        if let keyID = plan.keyWindowID,
+           let keyWindow = surfaces[keyID]?.window,
+           keyWindow.isVisible {
+            keyWindow.makeKeyAndOrderFront(nil)
+        }
     }
 
     private func refreshMediaLabel() {
