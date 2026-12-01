@@ -131,7 +131,10 @@ if(WIN32)
   add_library(rwh_win32_power STATIC
     win32/power/Win32PrivilegeChecker.cpp
     win32/power/Win32PowerAction.cpp)
-  target_link_libraries(rwh_win32_power PUBLIC rwh_core advapi32)
+  # powrprof: SetSuspendState (SDK 10.0.26100 declares it in um\powrprof.h;
+  # the import lib is powrprof.lib). advapi32: the token/privilege gate
+  # (OpenProcessToken / AdjustTokenPrivileges) + InitiateSystemShutdownExW.
+  target_link_libraries(rwh_win32_power PUBLIC rwh_core advapi32 powrprof)
 endif()
 
 # Windows Host application shell (H-FOUND, plan section 4.1). Console
