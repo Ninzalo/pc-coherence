@@ -18,6 +18,22 @@
 // safe to include on both old and new SDKs.
 #include <powrprof.h>
 
+// SDK 10.0.26100 note (plan rule 2, verified on the runner 2026-12-01):
+// the documented SHTDN_REASON_* shutdown-reason constants (winnt.h per
+// MSDN) are ABSENT from this SDK (searched um\ and shared\ — not found).
+// Define the three documented values locally, guarded so a future SDK
+// that declares them wins (same pattern as the SLGP_* defines in
+// win32/catalog/Win32Launcher.cpp).
+#ifndef SHTDN_REASON_PLANNED
+#define SHTDN_REASON_PLANNED 0x80000000L
+#endif
+#ifndef SHTDN_REASON_MAJOR_OTHER
+#define SHTDN_REASON_MAJOR_OTHER 0x00000400L
+#endif
+#ifndef SHTDN_REASON_MINOR_MAINTENANCE
+#define SHTDN_REASON_MINOR_MAINTENANCE 0x00000007L
+#endif
+
 namespace remotewindows::win32 {
 
 namespace {
@@ -70,7 +86,8 @@ PowerCallResult Win32PowerAction::shutdown() { return shutdownCall(); }
 
 core::PowerExecutor Win32PowerAction::executor() {
   Win32PowerAction* self = this;
-  return [self](core::PowerAction action, std::string& error_code) {
+  core::PowerExecutor ex;
+  ex.execute = [self](core::PowerAction action, std::string& error_code) {
     // Exactly one OS call per request — the adapter never retries
     // (duplicate power actions are dangerous; ADR-0004).
     const PowerCallResult r =
@@ -78,6 +95,7 @@ core::PowerExecutor Win32PowerAction::executor() {
     error_code = r.error_code;
     return r.ok;
   };
+  return ex;
 }
 
 }  // namespace remotewindows::win32
