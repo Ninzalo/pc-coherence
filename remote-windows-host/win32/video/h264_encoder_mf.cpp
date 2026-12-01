@@ -429,6 +429,20 @@ MfH264Encoder::MfH264Encoder(std::string window_id,
 
 MfH264Encoder::~MfH264Encoder() {
   stop();
+  // Release the shared D3D12 device/manager AFTER the MFT is fully torn
+  // down (stop() released the MFT last). Releasing the device here —
+  // with the MFT gone and its worker thread terminated — avoids the
+  // worker-thread/teardown race that faults when the device is freed
+  // during the MFT's own destruction (measured 2026-12-01: AV in
+  // mft_->Release(), exit 3, interactive session).
+  if (d3d_mgr_) {
+    d3d_mgr_->Release();
+    d3d_mgr_ = nullptr;
+  }
+  if (d3d12_) {
+    d3d12_->Release();
+    d3d12_ = nullptr;
+  }
   if (q_cs_inited_) DeleteCriticalSection(&q_cs_);
 }
 
@@ -479,24 +493,14 @@ void MfH264Encoder::releaseOwned() {
         mft_attrs_->Release();
         mft_attrs_ = nullptr;
       }
-      h264_diag("release:devmgr");
-      if (d3d_mgr_) {
-        d3d_mgr_->Release();
-        d3d_mgr_ = nullptr;
-      }
-      h264_diag("release:dev12");
-      if (d3d12_) {
-        d3d12_->Release();
-        d3d12_ = nullptr;
-      }
-      // MFT LAST (the proven-clean releaseSetup order): releasing the
-      // MFT first destroys it while its async worker thread is still
-      // active, so the destructor/worker races our subsequent releases
-      // of gen/event_sink/attrs (measured 2026-12-01: AV at
-      // mft_attrs_->Release(), exit 3, interactive session). Releasing
-      // the companions first (the MFT holds its own refs, so they stay
-      // alive) and the MFT last lets the MFT tear down its worker
-      // thread before anything it touches is freed.
+      // D3D12 device/manager are SHARED instance members (created once,
+      // reused across setups). Do NOT release them here: the MFT holds
+      // a ref (via the DXGI device manager), and releasing OUR ref
+      // before the MFT means the MFT's destruction frees the device
+      // while its async worker thread may still be using it
+      // (measured 2026-12-01: AV in mft_->Release(), exit 3). Keep our
+      // ref so the device survives the MFT's teardown (one device per
+      // instance, reused by the next start()).
       h264_diag("release:mft");
       if (mft_) {
         mft_->Release();
