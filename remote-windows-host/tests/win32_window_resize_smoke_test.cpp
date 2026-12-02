@@ -68,9 +68,8 @@ TEST(Win32WindowResizeSmoke, MalformedTokensFailBeforeAnyWin32Call) {
   // Construct-only: every token below is MALFORMED, so each call fails
   // the local handle parse and returns before ANY Win32 window API is
   // invoked — no WM_GETMINMAXINFO / MonitorFromWindow / SetWindowPos
-  // ever
-  // runs against the user's session from this test. (The parser is
-  // the same "0x"+hex contract the registry's HwndKeyImpl emits; a
+  // ever runs against the user's session from this test. (The parser
+  // is the same "0x"+hex contract the registry's HwndKeyImpl emits; a
   // valid token must NEVER be fed here — that would resize a REAL
   // window.)
   win32::Win32WindowResize c;
@@ -84,7 +83,8 @@ TEST(Win32WindowResizeSmoke, MalformedTokensFailBeforeAnyWin32Call) {
   EXPECT_FALSE(c.querySizeBounds("0xZZ", b));
   EXPECT_FALSE(c.querySizeBounds("1A2B", b));        // missing "0x"
   EXPECT_FALSE(c.querySizeBounds("0x1A2Bjunk", b));  // trailing garbage
-  EXPECT_FALSE(c.querySizeBounds("0x-1", b));        // negative
+  EXPECT_FALSE(c.querySizeBounds("0x-1", b));        // signed (strtoull
+  EXPECT_FALSE(c.querySizeBounds("0x+1", b));        // would wrap "-1")
   EXPECT_EQ(b.max_width_px, 3u);  // untouched by the failures
 
   // resizeWindow (SetWindowPos surface): malformed -> false, nothing
@@ -95,4 +95,6 @@ TEST(Win32WindowResizeSmoke, MalformedTokensFailBeforeAnyWin32Call) {
   EXPECT_FALSE(c.resizeWindow("bogus", 800, 600));
   EXPECT_FALSE(c.resizeWindow("0xZZ", 800, 600));
   EXPECT_FALSE(c.resizeWindow("0x1A2Bjunk", 800, 600));
+  EXPECT_FALSE(c.resizeWindow("0x-1", 800, 600));
+  EXPECT_FALSE(c.resizeWindow("0x+1", 800, 600));
 }

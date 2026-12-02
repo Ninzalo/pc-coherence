@@ -23,19 +23,22 @@ namespace {
 // Decodes the registry's opaque handle token ("0x1A2B" — the format
 // HwndKeyImpl in Win32WindowSource.cpp emits) back to an HWND. Returns
 // nullptr for malformed tokens (including the empty string) — never a
-// wild handle. (Same parser as win32/windows/Win32WindowControl.cpp's
-// and win32/input/Win32SendInput.cpp's; each Win32 target keeps a
-// local copy so no cross-target dependency is introduced — the token
-// format is an implementation detail of HwndKeyImpl, documented
-// there.)
+// wild handle. (Same "0x"+hex format as win32/windows/Win32WindowControl.cpp's
+// and win32/input/Win32SendInput.cpp's parsers, each a local copy so no
+// cross-target dependency is introduced — the token format is an
+// implementation detail of HwndKeyImpl, documented there. PLUS an
+// explicit sign rejection here: std::strtoull ACCEPTS a leading '-'
+// and would wrap "0x-1" to ULLONG_MAX — a wild handle. HwndKeyImpl
+// never emits a sign, so a signed token is malformed by definition.)
 HWND HwndFromKey(const std::string& hwnd_key) {
   if (hwnd_key.size() < 3 || hwnd_key[0] != '0' ||
       (hwnd_key[1] != 'x' && hwnd_key[1] != 'X'))
     return nullptr;
+  const char* hex = hwnd_key.c_str() + 2;
+  if (*hex == '-' || *hex == '+') return nullptr;  // signed: malformed
   char* end = nullptr;
-  const unsigned long long value =
-      std::strtoull(hwnd_key.c_str() + 2, &end, 16);
-  if (end == hwnd_key.c_str() + 2 || *end != '\0') return nullptr;
+  const unsigned long long value = std::strtoull(hex, &end, 16);
+  if (end == hex || *end != '\0') return nullptr;
   return reinterpret_cast<HWND>(static_cast<ULONG_PTR>(value));
 }
 
