@@ -34,6 +34,7 @@ add_library(rwh_core STATIC
   core/power_service.cpp
   core/window_control.cpp
   core/resize_service.cpp
+  core/frame_rate_service.cpp
   core/authorization.cpp
   core/capture_gate.cpp
   core/capture_session_manager.cpp)

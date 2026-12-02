@@ -1,8 +1,21 @@
 #include "app/LatestFrameStore.hpp"
 
+#include <chrono>
+
+#include "core/frame_rate_service.hpp"
+
 namespace remotewindows::app {
 
 void LatestFrameStore::onEncodedFrame(const core::EncodedFrame& frame) {
+  // RW-H-021 (FR-06 host): FPS pacing (frame drop in the push path). If a
+  // pacer is set and it says DROP (target below the capture rate, or
+  // paused), this AU does NOT advance the drop-obsolete latest() slot —
+  // the media push loop keeps emitting the last EMITTED frame at the
+  // target rate. Keyframes are retained by the pacer (never dropped when
+  // the target > 0), so the §9.5 keyframe anchor (latest_key_) and decode
+  // resync are preserved; the WGC capture cadence is unchanged (the pacer
+  // sits AFTER encode, before store).
+  if (pacer_ && !pacer_->push(frame, nowUs())) return;
   std::lock_guard<std::mutex> lk(mu_);
   encoded_total_++;
   latest_[frame.window_id] = frame;  // drop-obsolete: one frame per window
@@ -18,10 +31,20 @@ void LatestFrameStore::onEncodedFrame(const core::EncodedFrame& frame) {
 
 void LatestFrameStore::onEncoderError(const std::string& window_id,
                                       const std::string& reason) {
-  (void)window_id;
+  // RW-H-021 (FR-06 host): an encoder error forces a re-establish (a fresh
+  // IDR is the next frame). Mark the pacer's re-sync point so the next
+  // EMITTED AU is a keyframe (the decoder resyncs on it).
+  if (pacer_) pacer_->markResync(window_id, nowUs());
   std::lock_guard<std::mutex> lk(mu_);
   error_total_++;
   if (first_error_.empty() && !reason.empty()) first_error_ = reason;
+}
+
+uint64_t LatestFrameStore::nowUs() const {
+  if (now_us_) return now_us_();
+  return std::chrono::duration_cast<std::chrono::microseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
 }
 
 std::optional<core::EncodedFrame> LatestFrameStore::latest(

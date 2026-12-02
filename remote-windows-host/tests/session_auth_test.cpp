@@ -532,8 +532,9 @@ TEST(SessionAuth, PostPairingOtherControlNotImplemented) {
       {"launch_app", "launch_result"},
       // resize_request is now HANDLED (RW-H-020) — it is covered by
       // resize_service_test, not by this legacy-placeholder case.
+      // frame_rate_request is now HANDLED (RW-H-021) — it is covered by
+      // frame_rate_service_test, not by this legacy-placeholder case.
       {"window_action", "window_action_result"},
-      {"frame_rate_request", "stream_status"},
       {"system_power_request", "system_power_result"},
   };
   for (const auto& c : cases) {

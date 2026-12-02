@@ -10,6 +10,7 @@
 #include "core/power_service.hpp"
 #include "core/window_control.hpp"
 #include "core/resize_service.hpp"
+#include "core/frame_rate_service.hpp"
 
 namespace remotewindows::app {
 
@@ -320,14 +321,37 @@ std::vector<protocol::Envelope> SessionAuth::controlReply(
   }
 
   if (k == "frame_rate_request") {
+    // RW-H-021 (FR-06 host): frame_rate_request is now HANDLED for
+    // PAIRED clients. The per-window target FPS is set through the
+    // injected frame-rate service (each window's push-loop then paces
+    // ITS AUs to its OWN target via frame drop — keyframes retained,
+    // the first re-sync keyframe never dropped); the typed stream_status
+    // carries the stream state + the MEASURED (actual) fps (the real
+    // emitted AU rate, NOT the requested target). UNPAIRED requests are
+    // DENIED with error_code "not_paired" (PROTOCOL §6; nothing is
+    // applied). An unknown window_id -> typed not_found (nothing
+    // applied, never a wild handle); an out-of-range target -> typed
+    // invalid_fps. A missing service (null) keeps the legacy
+    // not_implemented placeholder. (v0.1.0 has no dedicated
+    // frame_rate_ack message — stream_status is the result kind; the
+    // request is fire-and-forget with feedback via stream_status, so
+    // request_id is NOT echoed.)
     protocol::Envelope out;
     out.kind = "stream_status";
-    protocol::StreamStatus ss;
-    if (const auto* fr = std::get_if<protocol::FrameRateRequest>(&in.payload))
-      ss.window_id = fr->window_id;
-    ss.state = protocol::StreamState::ERROR;
-    ss.error_code = paired ? "not_implemented" : "not_paired";
-    out.payload = ss;
+    if (paired && services_ && services_->frame_rate) {
+      protocol::FrameRateRequest req;
+      if (const auto* fr = std::get_if<protocol::FrameRateRequest>(&in.payload))
+        req = *fr;
+      out.payload = services_->frame_rate->handle(req, /*paired=*/true,
+                                                  nowMs() * 1000);
+    } else {
+      protocol::StreamStatus ss;
+      if (const auto* fr = std::get_if<protocol::FrameRateRequest>(&in.payload))
+        ss.window_id = fr->window_id;
+      ss.state = protocol::StreamState::ERROR;
+      ss.error_code = paired ? "not_implemented" : "not_paired";
+      out.payload = ss;
+    }
     return {out};
   }
 
@@ -675,6 +699,27 @@ bool SignalingSessionHandler::onEnvelope(net::Connection& c,
               {"applied", std::to_string(r->actual_width_px) + "x" +
                               std::to_string(r->actual_height_px)});
           fields.push_back({"ok", r->ok ? "true" : "false"});
+          if (!r->error_code.empty())
+            fields.push_back({"error", r->error_code});
+        }
+    } else if (e.kind == "frame_rate_request" &&
+               session->state() == SessionState::Paired) {
+      // RW-H-021 (FR-06 host): paired frame-rate request. Stable fields
+      // only: the window UUID (already sent to the client in
+      // window_announce — not PII) + the requested target + the applied
+      // state + the stable error code. Never log the measured fps as a
+      // secret (it is a rate, not content) but keep it bounded.
+      event = "session.frame_rate";
+      if (const auto* fr = std::get_if<protocol::FrameRateRequest>(&e.payload)) {
+        fields.push_back({"window", fr->window_id});
+        fields.push_back({"target", std::to_string(fr->target_fps)});
+      }
+      if (!replies.empty() && replies[0].kind == "stream_status")
+        if (const auto* r =
+                std::get_if<protocol::StreamStatus>(&replies[0].payload)) {
+          fields.push_back(
+              {"state", protocol::streamStateName(r->state)});
+          fields.push_back({"measured", std::to_string(r->actual_fps)});
           if (!r->error_code.empty())
             fields.push_back({"error", r->error_code});
         }

@@ -36,6 +36,7 @@ class LaunchService;
 class PowerService;      // RW-H-015 (FR-08): typed SYSTEM_POWER_REQUEST adapter
 class WindowActionService;  // RW-H-019 (Stage 3A): allow-listed WINDOW_ACTION
 class WindowResizeService;  // RW-H-020 (FR-04 host): RESIZE_REQUEST handling
+class FrameRateService;     // RW-H-021 (FR-06 host): FRAME_RATE_REQUEST
 }
 
 namespace remotewindows::app {
@@ -85,6 +86,13 @@ struct ControlServices {
   // (not_implemented for a paired client) so all pre-injection
   // behavior stays byte-identical.
   core::WindowResizeService* resize = nullptr;
+  // RW-H-021 (FR-06 host): the per-window FPS policy + push-loop pacer
+  // (frame_rate_request -> typed stream_status with the MEASURED fps;
+  // each window's push-loop paces its AUs to its own target via frame
+  // drop — keyframes retained, the first re-sync keyframe never
+  // dropped). nullptr = legacy placeholder (not_implemented for a
+  // paired client) so all pre-injection behavior stays byte-identical.
+  core::FrameRateService* frame_rate = nullptr;
 };
 
 

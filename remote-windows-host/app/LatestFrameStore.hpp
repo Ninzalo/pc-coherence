@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -22,6 +23,10 @@
 
 #include "core/capture_encoder.hpp"
 #include "network/media_server.hpp"
+
+namespace remotewindows::core {
+class FrameRateService;  // RW-H-021 (FR-06 host): per-window FPS pacer
+}
 
 namespace remotewindows::app {
 
@@ -54,7 +59,25 @@ class LatestFrameStore : public core::IEncodedFrameConsumer,
   uint64_t errorTotal() const;
   std::string firstError() const;  // first encoder error token; "" if none
 
+  // RW-H-021 (FR-06 host): the per-window FPS pacer. When set, the
+  // encode sink consults the pacer BEFORE storing an AU: a DROPPED AU
+  // (a target lower than the capture rate, or paused) does NOT advance
+  // the drop-obsolete latest() slot, so the media push loop (which
+  // emits the latest AU per stream) EMITS at the target rate — the FPS
+  // policy is enforced in the push path (frame drop), NOT the WGC
+  // capture (the capture stays event-driven at the display refresh
+  // rate). Keyframes are retained by the pacer (never dropped when the
+  // target is > 0), so the §9.5 keyframe anchor + decode resync are
+  // preserved. nullptr = no pacing (pre-injection behavior unchanged).
+  // `pacer` must outlive the store (the production AppController
+  // declares the pacer before the store references it stops).
+  void setFpsPacer(core::FrameRateService* pacer) { pacer_ = pacer; }
+  // A monotonic now() in microseconds (default: steady_clock). Tests
+  // inject a simulated clock for deterministic pacing.
+  void setNowUs(std::function<uint64_t()> now) { now_us_ = std::move(now); }
+
  private:
+  uint64_t nowUs() const;
   mutable std::mutex mu_;
   std::map<std::string, core::EncodedFrame> latest_;
   // §9.5 anchor: the most recent keyframe per window_id, retained
@@ -63,6 +86,8 @@ class LatestFrameStore : public core::IEncodedFrameConsumer,
   uint64_t encoded_total_ = 0;
   uint64_t error_total_ = 0;
   std::string first_error_;
+  core::FrameRateService* pacer_ = nullptr;  // RW-H-021 (FR-06 host)
+  std::function<uint64_t()> now_us_;
 };
 
 }  // namespace remotewindows::app

@@ -38,6 +38,7 @@
 #include "core/power_service.hpp"
 #include "core/window_control.hpp"
 #include "core/resize_service.hpp"
+#include "core/frame_rate_service.hpp"
 #include "core/window_registry.hpp"
 #include "media/aead_cng.hpp"
 #include "win32/catalog/StartMenuSource.hpp"
@@ -560,12 +561,25 @@ int AppController::runGui(const Options& opts) {
   // every provider alive while the consumers that reference it stop.
   app::PairedKeyStore key_store;  // the handler acquires/release keys here
   media::StreamRegistry stream_registry;
+  // window_registry is declared here (before the capture pipeline) so the
+  // FPS pacer below can be constructed against it and OUTLIVE the
+  // encode sink + capture manager in destruction order (the pacer must
+  // stay alive while capture_mgr stops delivering frames to the sink).
+  core::WindowRegistry window_registry;
+  // RW-H-021 (FR-06 host): the per-window FPS policy + push-path pacer.
+  // The encode sink (LatestFrameStore) consults it before storing each
+  // AU: a dropped AU does not advance the latest() slot, so the media
+  // push loop emits at the per-window target rate (frame drop — the WGC
+  // capture cadence is unchanged). frame_rate_request (SessionAuth)
+  // sets the per-window target through this same service. Declared
+  // before frame_store so it outlives the sink + capture manager.
+  core::FrameRateService fps_service(&window_registry);
   app::LatestFrameStore frame_store;
+  frame_store.setFpsPacer(&fps_service);
   win32::WgcCaptureSource capture_source;
   app::PacedMfH264EncoderFactory encoder_factory;
   core::CaptureSessionManager capture_mgr(capture_source, encoder_factory,
                                           frame_store);
-  core::WindowRegistry window_registry;
   // RW-H-018 (FR-05 host): paired-client INPUT routing. The portable
   // router (core/input_router.hpp) resolves the event's window_id to
   // the live HWND via the window registry, maps the client-space
@@ -652,6 +666,10 @@ int AppController::runGui(const Options& opts) {
   core::WindowResizeService resize_service(&window_registry,
                                            &window_resize);
   services.resize = &resize_service;
+  // RW-H-021 (FR-06 host): wire the frame-rate service into the request
+  // dispatch (frame_rate_request -> per-window target -> typed
+  // stream_status with the measured fps).
+  services.frame_rate = &fps_service;
   media::AeadCng media_aead;
   win32::Win32WindowSource window_source;
   ProductionWindowSink window_sink;

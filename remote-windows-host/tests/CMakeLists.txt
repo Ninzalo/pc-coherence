@@ -17,6 +17,7 @@ set(RWH_TESTS
   input_router_test
   window_action_test
   resize_service_test
+  frame_rate_service_test
   pairing_test
   power_policy_test
   power_adapter_test
@@ -67,6 +68,9 @@ set(window_action_test_sources
 set(resize_service_test_sources
     ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp
     ../app/window_emitter.cpp)
+set(frame_rate_service_test_sources
+    ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp
+    ../app/LatestFrameStore.cpp)
 set(media_server_test_sources
     ../app/PairedKeyStore.cpp ../app/LatestFrameStore.cpp)
 set(window_emission_test_sources
