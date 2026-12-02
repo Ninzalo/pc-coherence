@@ -1,9 +1,70 @@
 # macOS Client — STATUS
 
-Last updated: 2026-12-02 (RW-C-012 C-MEDIA dynamic frame rate, FR-06
-CLIENT — the client half; the host half is RW-H-021, already on
-main; merged to main @ `8d7c1a3` — the FR-06 "Dynamic Frame Rate"
-story is now COMPLETE end-to-end): (1) FPS CONTROLS — a per-window AND a global-default TARGET
+Last updated: 2026-12-02 (RW-C-013 C-APPS named-app launch, FR-09
+CLIENT — the client half; the host half is RW-H-019, already on
+main): (1) HOST CONTRACT (assessed read-only; NO protocol change —
+the canonical `remote_windows.proto` is byte-identical and the
+client's pinned snapshot matches it) — CATALOG DELIVERY is
+REQUEST-DRIVEN: the client sends `app_catalog_request` (request_id;
+force_rescan) exactly once per pairing (RW-C-001) and again on the
+host's `app_catalog_changed` notice (the host piggybacks it on its
+heartbeat reply when the revision changed); the host answers PAIRED
+sessions with `app_catalog` (catalog_revision +
+entries[app_id, display_name, type, icon_ref, available]) — unpaired
+requests are dropped (the kind carries no error field). LAUNCH is
+REQUEST/RESPONSE: `launch_app` (request_id; app_id ONLY — never paths
+or commands) → ONE typed `launch_result` (request_id echoed; app_id +
+state + error_code + safe_message + application_session_id) — host
+dispatch: paired + known allow-listed app_id → the app is launched,
+`started` + a fresh `application_session_id`; unknown app_id →
+`failed`/`unknown_app_id`; unpaired → `failed`/`not_paired`. (2)
+CATALOG DISPLAY — the `CatalogLaunchModel` (moved into
+RemoteWindowsCore so the model is unit-testable; the AppKit catalog
+section is the thin layer over it) stores the host's snapshot
+wholesale (paired-only: applied to a paired session's catalog and
+CLEARED on teardown — `reset()` on every exit from paired; no stale
+apps survive a re-pairing) and shows the host's app names (host data
+— never L10n keys; the section LABELS are L10n) in the AppKit catalog
+section (search + sorted table + Launch button — code-reviewed
+headless, CLT, no display). (3) LAUNCH-BY-APP_ID — the model's new
+`launch(appID:)` sends EXACTLY ONE `launch_app` (a fresh request_id;
+the paired-only `SignalingClient.launchApp` is the transport
+backstop) — GATED per the RW-C-011 RESIZE pattern:
+`launchControlsEnabled` = PAIRED + the Host's HELLO advertises the
+`launch` capability (RW-H-019): unpaired, or a HELLO without
+`launch`, the control is disabled and NO packet is ever sent (the
+AppKit Launch button mirrors the gate; a gated/unavailable click is
+surfaced with the new `catalog.launchUnsupported` / the existing
+`catalog.launchBlocked` L10n strings + a beep — never a silent
+no-op, rule 6); an app unknown to the catalog or marked unavailable
+by the host sends nothing (the `.unavailable` backstop — the client
+never sends for an id it does not show). (4) RESULT HANDLING — the
+host's ONE typed `launch_result` is routed PAIRED-ONLY
+(`onLaunchResult`) into the model: `accepted`/`starting` keep the
+phase `launching`; `started` records the host's
+`application_session_id` — and the launched app's WINDOWS arrive via
+the Host's EXISTING window-lifecycle emission (`window_announce` /
+`window_update` → the existing presentation path; ONE WRITER: the
+launch path creates, tracks, and touches NO window — the same
+discipline as resize/full-screen, RW-C-011); a `failed` result keeps
+the host's safe message VERBATIM (the machine error code is the safe
+fallback when the host sent none), shown in the row status — NO
+auto-retry (one request → one result; the model never resends — a
+retry is one explicit user re-launch). The named-app acceptance
+(File Explorer by app_id; Microsoft Access + SEE Electrical presence
++ launch on the target machine) is USER-GATED (HUMAN:APPS) and was
+NOT run here. NO protocol change (the existing `AppCatalog` /
+`AppEntry` / `LaunchApp` / `LaunchResult` types are consumed as-is).
+Task branch `agent/C-APPS/RW-C-013` (NOT merged — a separate
+integration task merges it; base main @ `ee234b8`): `swift build`
+exit 0 + 2191/2191 Swift checks (23 suites; +63 FR-09 model checks in
+CatalogLaunchSuite + L10nSuite) + probe loopback 60/60 decoded / 0
+errors. The host side is UNCHANGED (client-only — the host suite was
+not re-run). Previous: 2026-12-02 (RW-C-012 C-MEDIA dynamic frame
+rate, FR-06 CLIENT — the client half; the host half is RW-H-021,
+already on main; merged to main @ `8d7c1a3` — the FR-06 "Dynamic
+Frame Rate" story is now COMPLETE end-to-end): (1) FPS CONTROLS — a
+per-window AND a global-default TARGET
 FPS (0 = paused .. 240 — the host's bounds, enforced CLIENT-SIDE:
 out-of-range input is clamped, never put on the wire) sent as the
 FIRE-AND-FORGET `frame_rate_request` (window_id + target_fps + reason

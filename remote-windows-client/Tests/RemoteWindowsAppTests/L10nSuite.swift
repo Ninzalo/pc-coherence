@@ -37,6 +37,11 @@ enum L10nSuite {
             harness.expectEqual(L10n.t("catalog.column.status"), "Status")
             harness.expectEqual(L10n.t("catalog.launchBlocked"),
                                 "Launch is available only while paired with the Windows Host")
+            // Task RW-C-013 (FR-09): the capability-gated message — the
+            // Host's HELLO did not advertise the `launch` capability
+            // (distinct from the unpaired `catalog.launchBlocked`).
+            harness.expectEqual(L10n.t("catalog.launchUnsupported"),
+                                "The Windows Host does not support launching applications")
         },
     ]
 }

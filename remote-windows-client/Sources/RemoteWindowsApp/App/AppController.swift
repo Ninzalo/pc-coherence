@@ -2,19 +2,28 @@ import AppKit
 import RemoteWindowsCore
 
 /// Owns the main application window and the connection/pairing/catalog UI
-/// (task RW-C-001, extended by RW-C-002, role C-CATALOG). Every control
+/// (task RW-C-001, extended by RW-C-002, role C-CATALOG; the FR-09
+/// launch control by RW-C-013, role C-APPS). Every control
 /// performs a real action (plan rule 6): Connect/Disconnect drive the
 /// `SignalingClient`, the pairing-code field feeds the pairing handshake
 /// against the Windows Host, the status/host labels mirror the live
 /// session state, and the catalog section (search field, table, Launch
 /// button) lists the host's real app catalog with per-app launch state.
-/// No decorative controls.
+/// The Launch button is PAIRED-ONLY + CAPABILITY-GATED (task RW-C-013,
+/// FR-09: the model's `launchControlsEnabled` gate — the Host must
+/// advertise `launch` in its HELLO — mirrors the RW-C-011 RESIZE gate;
+/// disabled = no packet, the model is the backstop). No decorative
+/// controls.
 final class AppController: NSObject, NSWindowDelegate,
     NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     private var window: NSWindow?
     private let preferences: Preferences
     private let client: SignalingClient
-    private let model = CatalogLaunchModel()
+    /// The catalog + launch model (task RW-C-002; the FR-09 launch
+    /// control gates added by RW-C-013 — moved to RemoteWindowsCore so
+    /// the model is unit-testable; this controller is the thin AppKit
+    /// layer over it).
+    private var model: CatalogLaunchModel!
 
     private var stateLabel: NSTextField!
     private var hostNameLabel: NSTextField!
@@ -167,6 +176,10 @@ final class AppController: NSObject, NSWindowDelegate,
             transport: NWSignalingTransport(),
             config: .init(appVersion: AppController.clientVersion))
         self.client = wiredClient
+        // FR-09 (task RW-C-013): the catalog + launch model (moved to
+        // RemoteWindowsCore so the gates are unit-testable; the
+        // capability gate reads the Host's HELLO through the client).
+        self.model = CatalogLaunchModel(client: wiredClient)
         self.powerModel = PowerControlModel(client: wiredClient)
         self.resizeModel = RemoteWindowResizeController(client: wiredClient)
         // FR-06 (task RW-C-012): the frame-rate control model (the
@@ -768,28 +781,38 @@ final class AppController: NSObject, NSWindowDelegate,
     }
 
     /// Launch the selected catalog entry by its stable `app_id` only
-    /// (FR-02: the client never sends paths or commands). One click, one
-    /// `launch_app` — no retry, no auto-resend.
+    /// (FR-09: the client shows the catalog; the user launches one by
+    /// name/app_id; FR-02: the client never sends paths or commands).
+    /// The MODEL is the gate (task RW-C-013 — the same pattern as the
+    /// RW-C-011 RESIZE gate): PAIRED-ONLY + the Host's HELLO must
+    /// advertise the `launch` capability + the entry must be known and
+    /// available. One click, one `launch_app` — no retry, no auto-
+    /// resend; the host's typed `launch_result` is applied to the model
+    /// via `onLaunchResult` (success: the app's windows arrive through
+    /// the EXISTING host-driven window lifecycle path — this handler
+    /// touches no window; failure: the host's message is shown verbatim
+    /// in the row status, no auto-retry).
     @objc private func launchAction() {
-        guard let appID = selectedAppID(),
-              let entry = model.entry(for: appID), entry.available else {
+        guard let appID = selectedAppID() else {
             catalogStatusLabel.stringValue = L10n.t("catalog.launchBlocked")
             NSSound.beep()
             return
         }
-        guard client.state == .paired else {
+        switch model.launch(appID: appID) {
+        case .sent:
+            refreshCatalogUI()
+        case .gated:
+            // Paired but the Host did not advertise `launch` (or the
+            // session dropped between selection and click): surface the
+            // state instead of a silent no-op (rule 6).
+            catalogStatusLabel.stringValue = client.state == .paired
+                ? L10n.t("catalog.launchUnsupported")
+                : L10n.t("catalog.launchBlocked")
+            NSSound.beep()
+        case .unavailable:
             catalogStatusLabel.stringValue = L10n.t("catalog.launchBlocked")
             NSSound.beep()
-            return
         }
-        // Surface the state problem instead of a silent no-op (rule 6).
-        guard client.launchApp(appID: appID) else {
-            catalogStatusLabel.stringValue = L10n.t("catalog.launchBlocked")
-            NSSound.beep()
-            return
-        }
-        model.beginLaunch(appID: appID)
-        refreshCatalogUI()
     }
 
     // MARK: Power actions (task RW-C-010, FR-08 client)
@@ -1146,7 +1169,12 @@ final class AppController: NSObject, NSWindowDelegate,
     private func refreshLaunchButton() {
         let appID = selectedAppID()
         let available = appID.flatMap { model.entry(for: $0)?.available } ?? false
-        launchButton.isEnabled = client.state == .paired && available
+        // PAIRED-ONLY + CAPABILITY-GATED (task RW-C-013 — the same gate
+        // as the RW-C-011 RESIZE affordance: the model reads the
+        // Host's HELLO; unpaired, or a HELLO without `launch` ⇒
+        // disabled, and the model backstop keeps the packet off the
+        // wire anyway).
+        launchButton.isEnabled = model.launchControlsEnabled && available
     }
 
     private func selectedAppID() -> String? {

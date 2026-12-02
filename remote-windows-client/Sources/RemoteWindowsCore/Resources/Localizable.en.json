@@ -33,6 +33,7 @@
   "catalog.column.name": "Name",
   "catalog.column.status": "Status",
   "catalog.launchBlocked": "Launch is available only while paired with the Windows Host",
+  "catalog.launchUnsupported": "The Windows Host does not support launching applications",
   "power.title": "Power",
   "power.sleep.button": "Sleep",
   "power.shutdown.button": "Shut Down",
