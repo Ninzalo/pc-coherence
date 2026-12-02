@@ -1,5 +1,7 @@
 
 #include <gtest/gtest.h>
+
+#include <chrono>
 #include <thread>
 
 #include "core/pairing.hpp"
@@ -87,6 +89,23 @@ TEST(SignalingE2E, MalformedFramesCountedNotCrash) {
   std::string code;
   auto reply = client.readEnvelope(5000, err, code);
   ASSERT_TRUE(reply.has_value()) << err;
+  // FLAKE-HNET: the 3 malformed frames were sent on the raw connection,
+  // whose per-connection worker thread increments the atomic malformed_
+  // counter. That is a DIFFERENT connection (and worker thread) than the
+  // client connection that answered the HELLO above, so the HELLO reply
+  // is NOT a happens-before barrier for those increments: an immediate
+  // read of malformedFrames() can race the raw worker and under-report on
+  // a loaded/slow scheduler (the intermittent failure). The counter
+  // itself is std::atomic (no memory-visibility bug) — this is a pure
+  // async-processing ordering gap in the test, not a production race.
+  // Bounded wait for the persistent fact that exactly 3 malformed frames
+  // have been counted (monotonic, capped at 3 since no more frames are
+  // sent on raw) before asserting; the loop exits as soon as the fact
+  // holds — it is NOT a fixed sleep. Same idiom as the bounded wait on
+  // malformedFrames() in signaling_robustness_test.cpp and waitForConns
+  // in media_reconnect_test.cpp.
+  for (int i = 0; i < 500 && server.malformedFrames() < 3u; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
   EXPECT_EQ(server.malformedFrames(), 3u);
   EXPECT_GE(server.envelopesReceived(), 1u);
 
