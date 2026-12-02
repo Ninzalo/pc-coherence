@@ -1,5 +1,98 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-02 (RW-H-021, H-MEDIA — branch
+`agent/H-MEDIA/RW-H-021`, base main @ `bd5a30e`, code @ `4e79acb`;
+**NOT MERGED** — separate integration task): **paired-client
+frame_rate_request handling (FR-06, host half) — IMPLEMENTED.**
+frame_rate_request was previously answered with a typed
+`not_implemented` even for PAIRED clients (placeholder in
+app/SessionAuth.cpp; superseded — the RW-H-020 note "frame_rate_request
+remains not_implemented until T11" is now done). The host now HANDLES
+frame_rate_request from PAIRED clients: sets a PER-WINDOW target FPS,
+enforces it in the PUSH PATH (frame drop), and reports the MEASURED
+(actual) FPS:
+(1) PORTABLE SERVICE — NEW `core/frame_rate_service.{hpp,cpp}`:
+`FrameRateService` keeps a per-window target FPS keyed by window_id
+(the main window + each auto-shared auxiliary window each pace
+INDEPENDENTLY). `handle(FrameRateRequest, paired, now_us)` -> one typed
+protocol StreamStatus (state + actual_fps + error_code — v0.1.0 has NO
+dedicated frame_rate_ack message; stream_status is the result kind, and
+the request is fire-and-forget so no request_id is echoed). Unpaired ->
+DENIED `not_paired` (PROTOCOL §6, nothing applied). Unknown window_id ->
+typed `not_found` (nothing applied). REJECT-OUT-OF-RANGE (chosen
+documented behavior — REJECT, don't silently clamp): a target above the
+wire max kFrameRateMaxFps=240 is rejected typed `invalid_fps` (nothing
+applied); the wire-valid range is 0 (paused) .. 240. The PACE (the
+push-path pacer, `push()`) is a drift-corrected DOUBLE phase accumulator
+(an integer interval biases the rate low — verified by simulation): a
+LOWER target than the capture rate DROPS non-keyframe AUs to hit the
+target; a target at/above the capture rate emits every AU; target 0 =
+paused (emits nothing). KEYFRAME RETENTION: a keyframe (IDR) is never
+dropped when the target > 0 (decode resync points), and the first
+keyframe after a re-sync/encoder error is never dropped
+(awaiting_resync_keyframe, cleared by the first EMITTED keyframe).
+`measuredFps(window_id)` reports the ACTUAL emitted AU rate over a
+rolling 2 s window — the real rate, NOT the target (if the source only
+produces 30, the measured is 30 even if the target is 60).
+(2) REQUEST DISPATCH — app/SessionAuth.{hpp,cpp}: the not_implemented
+placeholder is REPLACED — a PAIRED frame_rate_request executes through
+the injected `ControlServices.frame_rate` service (new
+`core::FrameRateService*` member; a nullptr keeps the legacy
+not_implemented byte-identical) and returns a typed stream_status
+(window_id echoed, actual_fps = the measured rate, error_code). Unpaired
+-> not_paired. Audit event `session.frame_rate`.
+(3) PRODUCTION WIRING — the FPS policy is enforced in the PUSH PATH,
+NOT the WGC capture (the capture stays event-driven at the display
+refresh rate; cadence untouched). The encode sink (app/LatestFrameStore)
+consults the pacer (new `setFpsPacer`/`setNowUs` seams): a DROPPED AU
+does NOT advance the drop-obsolete `latest()` slot, so the H-NET media
+push loop emits at the target rate; the §9.5 keyframe anchor
+(`latest_key_`) is retained independently (a fresh media consumer still
+starts on a keyframe); `onEncoderError` marks the re-sync point.
+app/AppController.cpp (WIN32-only; NOT RUN on macOS by design)
+constructs the service + wires it into the sink + ControlServices
+(window_registry declared before the pipeline so the pacer outlives the
+capture manager in destruction order). No Win32 adapter needed — the
+service is fully portable (no platform ops).
+(4) CAPABILITY — the v0.1.0 Capability enum has NO frame-rate value
+(APP_CATALOG, LAUNCH, MULTI_WINDOW, INPUT, RESIZE, POWER,
+AUXILIARY_WINDOWS), so NONE is advertised in HELLO and NONE is added —
+adding a capability would be a protocol change (none made; the existing
+FrameRateRequest/StreamStatus types are consumed as-is).
+(5) TESTS — NEW portable tests/frame_rate_service_test.cpp (16 cases;
+real pacer + real registry + a fake capture/encode AU feed — NO real
+WGC capture / no real encode): a paired request sets the per-window
+target and the pacer paces to it (emission rate ~ target within
+tolerance over simulated time); a LOWER target than the capture rate
+drops AUs (measured ~ target); a target at/above the capture rate emits
+every AU; target == capture is a no-op near capture; the measured fps is
+the ACTUAL emitted rate (not the target); keyframe retention + the first
+re-sync keyframe is never dropped; paused emits nothing; per-window
+independence (setting window A's fps does not change window B);
+out-of-range -> invalid_fps (nothing applied); unknown window ->
+not_found; unpaired -> not_paired (nothing applied); encode-sink
+enforcement (a dropped AU does not advance `latest()`; the keyframe
+anchor is preserved); SessionAuth dispatch (paired -> typed
+stream_status with a non-zero measured actual_fps, unpaired -> not_paired,
+missing service -> legacy not_implemented, unknown window -> not_found).
+session_auth_test drops frame_rate_request from the paired
+not_implemented list (now covered by the new test).
+
+NO PROTOCOL CHANGE (the canonical remote_windows.proto + codec +
+validation are untouched; the existing frame_rate_request / stream_status
+types are consumed as-is).
+macOS: 288/288 CTest (272 baseline + 16 new; the frame-rate tests
+re-run in isolation 3x = 16/16 each — deterministic), build exit 0.
+Windows runner (DESKTOP-PC, VS 2026 BuildTools + CMake 4.5.1 + Ninja;
+prepare @ bd5a30e, branch fetched + checked out at 4e79acb per the
+pre-merge verification exception): build -> build_ok (the WIN32
+AppController wiring compiles under MSVC for the first time); unit-tests
+-> 333/333 (317 baseline + 16 new; ctest_exit=0, deterministic; the
+live-capture MediaE2E tests honest-skip in session 0 — no real WGC),
+selftest -> selftest_ok (media keyframe received). No pre-existing
+SignalingE2E.MalformedFramesCountedNotCrash flake hit. Runner healthy
+(status=ok) at the end.
+
 Last updated: 2026-12-02 (RW-H-020, H-WINDOWS — branch
 `agent/H-WINDOWS/RW-H-020`, base main @ `16ae42e`, code @
 `ef82043`; **MERGED (FF) to main @ `7961e7f`** (fast-forward, 4
