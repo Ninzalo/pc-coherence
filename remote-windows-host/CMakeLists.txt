@@ -96,7 +96,7 @@ endif()
 # (PostMessage WM_CLOSE + bounded decision wait; NEVER DestroyWindow /
 # terminate).
 # Win32WindowResize (RW-H-020, H-WINDOWS, plan FR-04 host half): the
-# real GetWindowInfo / MonitorFromWindow bound queries + the real
+# real WM_GETMINMAXINFO / MonitorFromWindow bound queries + the real
 # SetWindowPos SIZE-ONLY resize (SWP_NOMOVE — the position is NOT
 # changed) surface of the portable core::IWindowResizeControl seam
 # (core/resize_service.hpp).

@@ -5,10 +5,10 @@
 // WIN32 ONLY (RW-H-020, H-WINDOWS, plan FR-04 "the Host resizes the
 // remote window when requested" — host half). The Win32 surface of the
 // portable window-resize seam (core/resize_service.hpp,
-// IWindowResizeControl): real GetWindowInfo / MonitorFromWindow bound
-// queries and the real SetWindowPos SIZE-ONLY resize. Compiles only on
-// Windows (root CMakeLists: rwh_win32_windows, guarded on WIN32; NOT
-// RUN on macOS by design).
+// IWindowResizeControl): real WM_GETMINMAXINFO / MonitorFromWindow
+// bound queries and the real SetWindowPos SIZE-ONLY resize. Compiles
+// only on Windows (root CMakeLists: rwh_win32_windows, guarded on
+// WIN32; NOT RUN on macOS by design).
 //
 // SIZE ONLY (documented contract): the resize is SetWindowPos with
 // SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE — the window's POSITION
@@ -17,11 +17,14 @@
 // size follows the client's presentation resize (FR-04).
 //
 // BOUNDS: querySizeBounds reports the platform facts the portable
-// service clamps against — the window's minimum tracking size
-// (GetWindowInfo rcMinTrackSize) and the work area of the monitor
+// service clamps against — the window's minimum tracking size (the
+// documented WM_GETMINMAXINFO query: the window's WndProc fills
+// MINMAXINFO.ptMinTrackSize) and the work area of the monitor
 // containing the window (MonitorFromWindow MONITOR_DEFAULTTONEAREST +
-// GetMonitorInfoW rcWork, physical pixels). The service applies the
-// documented sane floor/ceiling on top (see core/resize_service.hpp).
+// GetMonitorInfoW rcWork, physical pixels; the app's explicit
+// ptMaxTrackSize, when set, further tightens the ceiling). The
+// service applies the documented sane floor/ceiling on top (see
+// core/resize_service.hpp).
 //
 // SCOPING: the adapter only ever operates on the HWND the portable
 // service resolved from a window_id the registry knows (the service

@@ -67,7 +67,8 @@ TEST(Win32WindowResizeSmoke, BuildResizePosRejectsZeroSize) {
 TEST(Win32WindowResizeSmoke, MalformedTokensFailBeforeAnyWin32Call) {
   // Construct-only: every token below is MALFORMED, so each call fails
   // the local handle parse and returns before ANY Win32 window API is
-  // invoked — no GetWindowInfo / MonitorFromWindow / SetWindowPos ever
+  // invoked — no WM_GETMINMAXINFO / MonitorFromWindow / SetWindowPos
+  // ever
   // runs against the user's session from this test. (The parser is
   // the same "0x"+hex contract the registry's HwndKeyImpl emits; a
   // valid token must NEVER be fed here — that would resize a REAL
@@ -75,7 +76,7 @@ TEST(Win32WindowResizeSmoke, MalformedTokensFailBeforeAnyWin32Call) {
   win32::Win32WindowResize c;
   core::ResizeBounds b{1, 2, 3, 4};
 
-  // querySizeBounds (GetWindowInfo / MonitorFromWindow surface):
+  // querySizeBounds (WM_GETMINMAXINFO / MonitorFromWindow surface):
   // malformed -> false
   EXPECT_FALSE(c.querySizeBounds("", b));
   EXPECT_FALSE(c.querySizeBounds("nothex", b));

@@ -9,6 +9,9 @@
 
 #include "win32/windows/Win32WindowResize.hpp"
 
+#include <algorithm>  // std::min
+#include <cstdlib>    // std::strtoull
+
 #ifndef _WIN32
 #error "Win32WindowResize is a Windows-only adapter (rwh_win32_windows)"
 #endif
@@ -55,21 +58,26 @@ bool Win32WindowResize::querySizeBounds(const std::string& hwnd_key,
   HWND target = HwndFromKey(hwnd_key);
   if (!target) return false;  // malformed token: no wild handle, ever
 
-  // Minimum tracking size (the window frame will not allow smaller).
-  WINDOWINFO wi{sizeof(WINDOWINFO)};
-  if (!GetWindowInfo(target, &wi)) return false;
-  out.min_width_px =
-      wi.rcMinTrackSize.cx > 0 ? static_cast<uint32_t>(wi.rcMinTrackSize.cx)
-                               : 0;
-  out.min_height_px =
-      wi.rcMinTrackSize.cy > 0 ? static_cast<uint32_t>(wi.rcMinTrackSize.cy)
-                               : 0;
+  out = {};
+
+  // Minimum tracking size, queried the documented way: send the
+  // window's WndProc WM_GETMINMAXINFO and read ptMinTrackSize back
+  // (the default handler fills it from the window class's minimum
+  // size; an app WndProc may set its own). A non-positive component
+  // means "no explicit constraint" -> 0 here (the portable layer
+  // then applies its documented 64x64 floor). ptMaxTrackSize is the
+  // app's explicit maximum (also negative = unlimited) and further
+  // tightens the ceiling below.
+  MINMAXINFO mmi{};
+  SendMessageW(target, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&mmi));
+  if (mmi.ptMinTrackSize.x > 0)
+    out.min_width_px = static_cast<uint32_t>(mmi.ptMinTrackSize.x);
+  if (mmi.ptMinTrackSize.y > 0)
+    out.min_height_px = static_cast<uint32_t>(mmi.ptMinTrackSize.y);
 
   // Maximum size: the work area of the monitor containing the window
   // (physical pixels). A window that spans monitors is bounded by the
   // monitor it is most associated with (MONITOR_DEFAULTTONEAREST).
-  out.max_width_px = 0;
-  out.max_height_px = 0;
   HMONITOR mon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
   if (mon) {
     MONITORINFO mi{sizeof(MONITORINFO)};
@@ -80,6 +88,12 @@ bool Win32WindowResize::querySizeBounds(const std::string& hwnd_key,
                                                 mi.rcWork.top);
     }
   }
+  if (mmi.ptMaxTrackSize.x > 0 && out.max_width_px > 0)
+    out.max_width_px = std::min(
+        out.max_width_px, static_cast<uint32_t>(mmi.ptMaxTrackSize.x));
+  if (mmi.ptMaxTrackSize.y > 0 && out.max_height_px > 0)
+    out.max_height_px = std::min(
+        out.max_height_px, static_cast<uint32_t>(mmi.ptMaxTrackSize.y));
   return true;
 }
 
