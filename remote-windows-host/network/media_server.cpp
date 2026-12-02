@@ -89,6 +89,13 @@ void MediaServer::stop() {
   }
   for (auto& w : workers)
     if (w.joinable()) w.join();
+  // RW-H-023: every worker has exited and released its media slot; clear
+  // any residue so a later start() begins with a clean one-connection-
+  // per-session table (defensive — releaseMedia already erased each).
+  {
+    std::lock_guard<std::mutex> lk(conns_mutex_);
+    active_media_.clear();
+  }
   // No orphaned state (scope 4): with no worker left, release every
   // registered stream (the registry is app-owned; a future start()
   // re-registers from the shared set on its first push tick).
@@ -127,7 +134,8 @@ void MediaServer::acceptLoop() {
       sock->close();
       continue;
     }
-    auto conn = std::make_shared<Conn>(std::move(*sock));
+    auto conn = std::make_shared<Conn>(std::move(*sock),
+                                       accept_seq_.fetch_add(1));
     {
       std::lock_guard<std::mutex> lk(conns_mutex_);
       conns_.push_back(conn);
@@ -138,11 +146,17 @@ void MediaServer::acceptLoop() {
 
 void MediaServer::connectionLoop(std::shared_ptr<Conn> conn) {
   const bool ok = handshake(conn);
-  if (ok && running_.load()) {
+  // RW-H-023: only a connection that WON the one-media-connection-per-
+  // session slot (claimMedia) may push. A rejected handshake never
+  // claims; a same-key connection superseded by a newer one does not.
+  bool claimed = false;
+  if (ok) claimed = claimMedia(conn);
+  if (ok && claimed && running_.load()) {
     pushLoop(conn);
   }
   conn->socket.close();
   std::lock_guard<std::mutex> lk(conns_mutex_);
+  releaseMedia(conn);
   for (auto it = conns_.begin(); it != conns_.end(); ++it)
     if (*it == conn) {
       conns_.erase(it);
@@ -179,19 +193,25 @@ bool MediaServer::handshake(std::shared_ptr<Conn> conn) {
     got += static_cast<size_t>(n);
   }
   // 3. Verify against EVERY currently-paired session key (§9.2: "for
-  //    each currently-paired session key and compares").
+  //    each currently-paired session key and compares"). RW-H-023: the
+  //    matched key is recorded on the connection (one-media-connection-
+  //    per-session supersession is keyed by it). A re-connection from
+  //    an already-paired client presents the SAME derived key and is
+  //    authenticated exactly as the initial connection — no re-pairing.
   const std::vector<std::string> keys = keys_.activeKeys();
   std::array<uint8_t, 32> key_bytes{};
   uint8_t msg[13 + 16];
   std::memcpy(msg, "rwh-media-v1|", 13);
   std::memcpy(msg + 13, nonce.data(), 16);
   bool accepted = false;
+  std::string matched_key;
   for (const std::string& key_hex : keys) {
     if (!unhex32(key_hex, key_bytes)) continue;
     const auto mac =
         media::hmacSha256(key_bytes.data(), 32, msg, sizeof(msg));
     if (constantTimeEqual(mac.data(), proof, 32)) {
       accepted = true;
+      matched_key = key_hex;
       break;
     }
   }
@@ -218,6 +238,10 @@ bool MediaServer::handshake(std::shared_ptr<Conn> conn) {
   // later send/timeout failure is a delivery fault (tracked by the
   // "handshake_failed" event), not a different decision.
   accepts_++;
+  // RW-H-023: record the §9.2 session key this connection authenticated
+  // under (before the result byte is observable), so claimMedia() can
+  // resolve the one-media-connection-per-session slot by it.
+  conn->session_key=matched_key;
   const uint8_t accept = 0x01;
   if (!conn->socket.sendAll(&accept, 1, err)) {
     if (on_event_) on_event_("handshake_failed", "accept_send");
@@ -234,6 +258,50 @@ bool MediaServer::handshake(std::shared_ptr<Conn> conn) {
 }
 
 // --------------------------------------------------------------- stream sync
+
+bool MediaServer::claimMedia(std::shared_ptr<Conn> conn) {
+  std::lock_guard<std::mutex> lk(conns_mutex_);
+  const std::string& key = conn->session_key;
+  if (key.empty()) return false;  // rejected handshake: never claims
+  auto it = active_media_.find(key);
+  if (it == active_media_.end()) {
+    // No live media connection for this session key: we claim the slot.
+    active_media_[key] = conn;
+    return true;
+  }
+  const std::shared_ptr<Conn>& cur = it->second;
+  if (cur == conn) return true;  // idempotent (should not happen)
+  if (cur->id < conn->id) {
+    // We are the NEWER connection: supersede the older one. Copy the old
+    // pointer BEFORE reassigning the slot (a reference to it->second would
+    // dangle to the NEW value after the assignment). Close the OLD
+    // connection's socket so its push loop stops immediately (its worker
+    // also checks `superseded` and closes its own socket on exit — the
+    // close is idempotent). No double-push: only one connection pushes.
+    const std::shared_ptr<Conn> old = cur;
+    it->second = conn;
+    old->superseded.store(true);
+    old->socket.close();
+    if (on_event_) on_event_("media_supersede", "");
+    return true;
+  }
+  // We are the OLDER (or concurrent-losing) connection: a newer one has
+  // taken the slot. Mark ourselves superseded; connectionLoop will NOT
+  // push for us and will close our socket.
+  conn->superseded.store(true);
+  if (on_event_) on_event_("media_superseded", "");
+  return false;
+}
+
+void MediaServer::releaseMedia(std::shared_ptr<Conn> conn) {
+  // Caller holds conns_mutex_ (see connectionLoop / stop()). Release the
+  // slot only if THIS connection still holds it — a successor that has
+  // already claimed it must not be erased.
+  const std::string& key = conn->session_key;
+  if (key.empty()) return;
+  auto it = active_media_.find(key);
+  if (it != active_media_.end() && it->second == conn) active_media_.erase(it);
+}
 
 void MediaServer::syncStreams(const std::string& key) {
   std::vector<std::string> shared;
@@ -287,7 +355,10 @@ void MediaServer::pushLoop(std::shared_ptr<Conn> conn) {
     {
       std::this_thread::sleep_for(std::chrono::milliseconds(kPushTickMs));
     }
-    if (!conn->socket.isOpen()) break;
+    // RW-H-023: a newer same-key connection has superseded us (or the
+    // server is stopping) — stop pushing immediately; the connection
+    // closes its own socket on exit.
+    if (conn->superseded.load() || !conn->socket.isOpen()) break;
     syncStreams(keys_.latestKey());
     if (streams_.size() == 0) continue;
 

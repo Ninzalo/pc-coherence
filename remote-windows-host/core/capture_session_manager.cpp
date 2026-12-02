@@ -221,6 +221,13 @@ CaptureError CaptureSessionManager::unshareWindow(const std::string& window_id) 
     auto it = impl_->sessions.find(window_id);
     if (it != impl_->sessions.end()) impl_->sessions.erase(it);
   }
+  // RW-H-023 (H-MEDIA): the session is fully released — tell the app
+  // encoded sink to free any per-window state it retained (the
+  // LatestFrameStore drops its drop-obsolete latest frame + the §9.5
+  // keyframe anchor for the window). Idempotent; a sink with no
+  // per-window state is a no-op. Called OUTSIDE the manager lock
+  // (unlock-before-callback, per the sink contract).
+  impl_->encoded_sink.onWindowReleased(window_id);
   return CaptureError::None;
 }
 
@@ -336,9 +343,15 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
   if (!encoder_ok) {
     // No worker was started and the encoder was released above: remove
     // the entry entirely (a failed share leaves no shared session).
-    std::lock_guard<std::mutex> mu(impl_->mu);
-    impl_->sessions.erase(record.window_id);
+    {
+      std::lock_guard<std::mutex> mu(impl_->mu);
+      impl_->sessions.erase(record.window_id);
+    }
+    // Notify the app sink OUTSIDE the manager lock (unlock-before-callback).
+    // RW-H-023: also release any per-window state the sink retained
+    // (idempotent no-op when nothing was stored).
     impl_->encoded_sink.onEncoderError(record.window_id, "start_failed");
+    impl_->encoded_sink.onWindowReleased(record.window_id);
     return CaptureError::InternalError;
   }
   enc->requestKeyframe();  // outside the lock (the sink may call back)
@@ -440,8 +453,15 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
   }
   if (failed_hard) {
     joinAndRelease(*s);
-    std::lock_guard<std::mutex> mu2(impl_->mu);
-    impl_->sessions.erase(record.window_id);
+    {
+      std::lock_guard<std::mutex> mu2(impl_->mu);
+      impl_->sessions.erase(record.window_id);
+    }
+    // RW-H-023: the session was hard-released (a surface start failure
+    // that will not be retried) — free the sink's per-window state
+    // (idempotent; covers the case where the encoder pushed a keyframe
+    // before the surface failed).
+    impl_->encoded_sink.onWindowReleased(record.window_id);
   }
   return err;
 }

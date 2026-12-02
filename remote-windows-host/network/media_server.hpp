@@ -24,6 +24,32 @@
 //    shared, and removed when it is no longer shared — closing one
 //    source releases only its stream (FR-04).
 //
+//  Media-channel AUTO-RECONNECT (RW-H-023, host half; PROTOCOL §9.2 /
+//  §9.5 / §9.6): the §9.2 handshake is verified against EVERY
+//  currently-paired session key (IMediaKeyProvider::activeKeys), so a
+//  peer that completed pairing over 47987 may open a FRESH media
+//  connection at any time — a re-connection after a network blip /
+//  socket close does NOT require a re-pairing (the signaling channel
+//  stays up, the session stays paired, the SAME derived session key
+//  authenticates the re-handshake). On a successful re-handshake the
+//  push loop starts fresh for that connection: the §9.5 keyframe
+//  anchor (IMediaFrameProvider::latestKeyframe) is intact, so the
+//  re-connected consumer's first packet on each stream is a keyframe.
+//
+//  ONE media connection per session: at most one LIVE media
+//  connection may push for a given session key at a time. A new
+//  connection that completes the §9.2 handshake SUPersedes any older
+//  live connection authenticated under the same key — the older
+//  connection's push loop is stopped (its socket closed + a
+//  superseded flag) so there is never a double-push. Supersession is
+//  resolved by accept-sequence order (the newest connection wins) and
+//  is claimed atomically under the connection mutex, so two concurrent
+//  same-key handshakes can never both win. The source-IP allow-list
+//  (RW-H-022) is consulted at accept time for the re-connection EXACTLY
+//  as for the initial one (setSourceIpAdmission) — an unauthenticated
+//  or disallowed re-connection is rejected (the §9.2 gate is not
+//  weakened).
+//
 // Portability: everything here is portable (framing/keys/AEAD from
 // the RW-H-007 media core; the AES-256-GCM backend is injected —
 // AeadCng on Windows, a deterministic fake in tests). The 16-byte
@@ -151,8 +177,20 @@ class MediaServer {
     bool has_sent = false;
   };
   struct Conn {
-    explicit Conn(TcpSocket s) : socket(std::move(s)) {}
+    Conn(TcpSocket s, uint64_t id) : socket(std::move(s)), id(id) {}
     net::TcpSocket socket;
+    // Accept-sequence number (monotonic per server instance): the
+    // connection accepted LATER has the HIGHER id and wins a
+    // same-session supersession (RW-H-023).
+    uint64_t id = 0;
+    // The §9.2 session key (64-hex) this connection authenticated
+    // under; "" until the handshake completes (a rejected handshake
+    // never claims a media slot). One live media connection per key.
+    std::string session_key;
+    // A newer same-key connection has taken over: the push loop stops
+    // on its next tick and the connection closes its own socket (the
+    // old connection never double-pushes past the handoff).
+    std::atomic<bool> superseded{false};
     // Per-connection per-stream state (keyed by window_id).
     std::map<std::string, ConnStream> streams;
   };
@@ -161,8 +199,22 @@ class MediaServer {
   void connectionLoop(std::shared_ptr<Conn> conn);
   // §9.2 handshake. On success the connection is marked and handed to
   // the push loop; on any failure (timeout, malformed proof, no
-  // paired key, mismatch) the connection is closed.
+  // paired key, mismatch) the connection is closed. Records the
+  // matched session key on the connection (RW-H-023: the one-media-
+  // connection-per-session supersession is keyed by it).
   bool handshake(std::shared_ptr<Conn> conn);
+  // RW-H-023: claim the one-media-connection-per-session slot for the
+  // connection's §9.2 session key. Resolves supersession by accept
+  // order (the newest connection wins) and marks every older same-key
+  // live connection superseded (its socket is closed so its push loop
+  // stops immediately — no double-push). Returns true iff this
+  // connection wins the slot (and may push). Claimed atomically under
+  // conns_mutex_ so concurrent same-key handshakes cannot both win.
+  bool claimMedia(std::shared_ptr<Conn> conn);
+  // RW-H-023: release the media slot when a connection exits — only if
+  // this connection still holds it (a successor has already taken it
+  // otherwise). Called with the connection about to be torn down.
+  void releaseMedia(std::shared_ptr<Conn> conn);
   // Push-loop body: bounded ticks; syncs stream registration against
   // the shared set + paired key, then pushes latest frames.
   void pushLoop(std::shared_ptr<Conn> conn);
@@ -189,6 +241,14 @@ class MediaServer {
   mutable std::mutex conns_mutex_;
   std::vector<std::shared_ptr<Conn>> conns_;
   std::vector<std::thread> workers_;  // tracked (never detached)
+  // RW-H-023: one-media-connection-per-session slot (session_key -> the
+  // live connection currently allowed to push). Guarded by conns_mutex_
+  // (the same mutex that guards conns_): a claim and the removal of a
+  // superseded connection happen atomically under it.
+  std::map<std::string, std::shared_ptr<Conn>> active_media_;
+  // RW-H-023: monotonic accept-sequence source (newest connection =
+  // highest id wins a same-key supersession).
+  std::atomic<uint64_t> accept_seq_{0};
 
   // Server-side registry bookkeeping (which shared windows are
   // registered under which key) — keeps add() idempotency explicit.

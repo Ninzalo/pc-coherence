@@ -47,6 +47,14 @@ class IEncodedFrameConsumer {
   // "encode_failed") — never pixel/contents data.
   virtual void onEncoderError(const std::string& window_id,
                               const std::string& reason) = 0;
+  // RW-H-023 (H-MEDIA): a sink that retains per-window state (the
+  // app-layer LatestFrameStore keeps a drop-obsolete latest frame + the
+  // §9.5 keyframe anchor per window) frees that state when a capture
+  // session for window_id is fully released (unshared / closed / ended).
+  // The CaptureSessionManager calls this exactly when the session is
+  // released; idempotent. A sink with no per-window state ignores it
+  // (default no-op) — existing sinks are unaffected.
+  virtual void onWindowReleased(const std::string& window_id) {}
 };
 
 // Portable video encoder seam — ONE INSTANCE PER CAPTURE SESSION

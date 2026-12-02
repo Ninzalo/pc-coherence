@@ -49,10 +49,17 @@ class LatestFrameStore : public core::IEncodedFrameConsumer,
   // start on a keyframe. Overwritten by each newer keyframe (bounded:
   // one frame per window_id).
   std::optional<core::EncodedFrame> latestKeyframe(const std::string& window_id) const override;
+  // RW-H-023 (H-MEDIA): free the per-window retained state (the
+  // drop-obsolete latest frame + the §9.5 keyframe anchor) when a capture
+  // session for window_id is fully released (unshared / closed / ended).
+  // Called by the CaptureSessionManager; idempotent. Without this the
+  // store would retain one latest frame + one keyframe per window
+  // FOREVER — a slow, unbounded memory leak as windows come and go.
+  void onWindowReleased(const std::string& window_id) override;
   // Every window_id that has produced at least one frame in this
   // process (for the media stream binder; the shared-window set from
   // the capture manager is the authoritative removal signal).
-  std::vector<std::string> knownWindowIds() const;
+  std::vector<std::string> knownWindowIds() const override;
 
   // Diagnostics (structured counters only — never payload content).
   uint64_t encodedTotal() const;

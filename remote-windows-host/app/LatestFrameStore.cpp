@@ -63,6 +63,15 @@ std::optional<core::EncodedFrame> LatestFrameStore::latestKeyframe(
   return it->second;
 }
 
+void LatestFrameStore::onWindowReleased(const std::string& window_id) {
+  // RW-H-023 (H-MEDIA): the capture session for this window is fully
+  // released — free the per-window retained state. Idempotent (a double
+  // release erases nothing the second time).
+  std::lock_guard<std::mutex> lk(mu_);
+  latest_.erase(window_id);
+  latest_key_.erase(window_id);
+}
+
 std::vector<std::string> LatestFrameStore::knownWindowIds() const {
   std::lock_guard<std::mutex> lk(mu_);
   std::vector<std::string> out;

@@ -36,7 +36,26 @@ set(RWH_TESTS
   # the MediaServer broken-frame_seq drop / §9.5 fresh-consumer keyframe).
   source_ip_policy_test
   signaling_robustness_test
-  media_robustness_test)
+  media_robustness_test
+  # RW-H-023 (H-NET/H-MEDIA, host half): the PROTOCOL §9 media-channel
+  # reliability suite. media_reconnect_test (media-channel AUTO-RECONNECT:
+  # a paired client's dropped media channel is re-established by a FRESH
+  # connection re-doing the §9.2 handshake under the EXISTING session key
+  # — no re-pairing; the push resumes keyframe-first; ONE live media
+  # connection per session (a newer same-key connection supersedes the
+  # older, no double-push); the §9.2 gate + the RW-H-022 source-IP
+  # allow-list are NOT weakened for a re-connection), media_multiwindow_load_test
+  # (a bounded MULTI-WINDOW LOAD: N=4 windows shared at once, each window's
+  # AUs routed to its OWN stream with no cross-corruption + per-window
+  # FPS pacing per RW-H-021 is independent), and media_cleanup_test
+  # (RESOURCE-CLEANUP: unsharing/closing a window frees its capture
+  # surface + per-session encoder + the LatestFrameStore's retained
+  # per-window state + the media stream — NO LEAKS; fixes a real
+  # unbounded leak where the store kept each window's last frame +
+  # keyframe anchor forever).
+  media_reconnect_test
+  media_multiwindow_load_test
+  media_cleanup_test)
 
 # session_auth_test additionally compiles the portable app-layer session
 # state machine + logger (RW-H-004) so the full handler is testable on
@@ -87,6 +106,13 @@ set(window_emission_test_sources
     ../app/window_emitter.cpp)
 set(media_key_lifecycle_test_sources
     ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp
+    ../app/LatestFrameStore.cpp)
+# RW-H-023 (H-NET/H-MEDIA): the resource-cleanup test compiles the REAL
+# app-layer media store (LatestFrameStore) — the encode sink whose
+# per-window state the fix frees on unshare. media_reconnect_test and
+# media_multiwindow_load_test need no app sources (they use fake frame /
+# key / shared providers + the portable core directly).
+set(media_cleanup_test_sources
     ../app/LatestFrameStore.cpp)
 
 foreach(t ${RWH_TESTS})
