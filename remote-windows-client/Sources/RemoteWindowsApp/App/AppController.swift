@@ -164,6 +164,27 @@ final class AppController: NSObject, NSWindowDelegate,
     /// The 1 Hz readout / automatic-policy tick (FR-06).
     private var fpsTimer: Timer?
 
+    // Remembered hosts (task RW-C-014, role C-SEC — FR-10 / Stage-11
+    // security, client half): the model is `RememberedHostsModel` over
+    // the `KeychainStore` seam (production: `MacOSKeychainStore` — one
+    // kSecClassGenericPassword item per host,
+    // .whenUnlockedThisDeviceOnly: never synced to iCloud, never on
+    // another device, never readable while locked; the headless unit
+    // tests use the in-memory fake). This controller is the thin
+    // AppKit layer: the list of remembered hosts + a per-host Connect /
+    // Forget, and the "remember on successful pairing" hook. HONEST:
+    // Connect pre-fills the stored identity and opens the connection;
+    // the Host challenges and the pairing code field still prompts for
+    // the FRESH 6-digit code (the v0.1.0 protocol has no host-issued
+    // long-lived credential — docs/STATUS.md). Code-reviewed AppKit
+    // (headless CLT, no display).
+    private var rememberedHosts: RememberedHostsModel!
+    private var rememberedHostsSection: NSStackView!
+    private var rememberedHostsHintLabel: NSTextField!
+    private var rememberedHostsRows: NSStackView!
+    private var hostConnectButtons: [NSButton] = []
+    private var hostForgetButtons: [NSButton] = []
+
     private static let catalogNameColumnID = NSUserInterfaceItemIdentifier("catalog.name")
     private static let catalogStatusColumnID = NSUserInterfaceItemIdentifier("catalog.status")
 
@@ -186,12 +207,22 @@ final class AppController: NSObject, NSWindowDelegate,
         // model owns the paired-only gate; the UI enables/disables
         // with it — unpaired, NO frame_rate_request is ever sent).
         self.frameRate = FrameRateControlModel(client: wiredClient)
+        // FR-10 / Stage-11 (task RW-C-014, role C-SEC): remembered
+        // hosts over the REAL Keychain store (the secure seam — one
+        // .whenUnlockedThisDeviceOnly item per host; the headless
+        // tests use the in-memory fake). The model reads on launch
+        // (init) so the section is populated at startup.
+        self.rememberedHosts = RememberedHostsModel(
+            store: MacOSKeychainStore(), client: wiredClient)
         self.shortcutsModel = KeyboardShortcutsSettingsModel(
             preferences: preferences, store: CustomShortcutStore())
         super.init()
         // Transport callbacks may arrive off the main queue — hop.
-        wiredClient.onStateChanged = { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshUI() }
+        wiredClient.onStateChanged = { [weak self] state in
+            DispatchQueue.main.async {
+                self?.rememberHostOnPairing(state)
+                self?.refreshUI()
+            }
         }
         wiredClient.onCatalog = { [weak self] catalog in
             DispatchQueue.main.async {
@@ -345,6 +376,11 @@ final class AppController: NSObject, NSWindowDelegate,
         // (headless CLT, no display).
         let fpsSection = makeFrameRateSection()
 
+        // Remembered hosts section (task RW-C-014, role C-SEC): the
+        // list of remembered hosts + per-host Connect / Forget
+        // (hidden while the Keychain store is empty — no fake rows).
+        let rememberedHostsSection = makeRememberedHostsSection()
+
         // Keyboard Shortcuts section (RW-C-004): hidden until the user
         // opens it from the toggle button (plan §6.1: Settings →
         // Keyboard Shortcuts).
@@ -359,7 +395,8 @@ final class AppController: NSObject, NSWindowDelegate,
         shortcutsSection.isHidden = true
 
         [title, version, hostRow, codeRow, stateLabel, hostNameLabel,
-         mediaStatusLabel, windowStatusLabel, powerSection, videoSizeSection,
+         mediaStatusLabel, windowStatusLabel, rememberedHostsSection,
+         powerSection, videoSizeSection,
          fpsSection,
          shortcutsToggleButton,
          shortcutsSection, catalogSection]
@@ -375,7 +412,7 @@ final class AppController: NSObject, NSWindowDelegate,
         win.center()
         win.makeKeyAndOrderFront(nil)
         window = win
-        refreshUI()
+        refreshUI()  // also refreshes the Remembered Hosts section
         startFpsTimer()
     }
 
@@ -780,6 +817,130 @@ final class AppController: NSObject, NSWindowDelegate,
         client.submitPairingCode(code)
     }
 
+    // MARK: Remembered hosts (task RW-C-014, role C-SEC)
+
+    /// FR-10 / Stage-11: "remember on successful pairing" — once the
+    /// Host ACCEPTS the pairing, persist the host identity (the name
+    /// from the pairing challenge + the endpoint the user connected
+    /// to) and the derived §9.3 session key to the Keychain (the
+    /// secure store — never a plaintext file, never UserDefaults,
+    /// never a log). A re-pairing UPSERTS: the same host account
+    /// refreshes its material (the session key is re-derived from the
+    /// fresh code). Identity-only when no session key is available
+    /// yet (should not happen: the key is set before the state lands
+    /// in `.paired`).
+    private func rememberHostOnPairing(_ state: SignalingState) {
+        guard state == .paired, let hostName = client.hostName else {
+            return
+        }
+        _ = rememberedHosts.remember(
+            hostName: hostName,
+            address: preferences.hostAddress,
+            port: preferences.hostPort,
+            sessionKeyHex: client.mediaSessionKey)
+        refreshRememberedHostsUI()
+    }
+
+    /// "Remembered Hosts" header + the HONEST hint (a reconnect still
+    /// requires the fresh 6-digit code — the v0.1.0 protocol has no
+    /// host-issued long-lived credential) + one row per remembered
+    /// host (identity label + Connect + Forget). HIDDEN while the
+    /// store is empty (no fake rows — plan rule 6). Code-reviewed
+    /// AppKit (headless CLT, no display).
+    private func makeRememberedHostsSection() -> NSStackView {
+        let headerLabel = makeLabel(L10n.t("hosts.title"), bold: true)
+        rememberedHostsHintLabel = makeLabel(L10n.t("hosts.hint"))
+        rememberedHostsHintLabel.textColor = .secondaryLabelColor
+        rememberedHostsHintLabel.lineBreakMode = .byWordWrapping
+        rememberedHostsHintLabel.preferredMaxLayoutWidth = 480
+        rememberedHostsRows = NSStackView()
+        rememberedHostsRows.orientation = .vertical
+        rememberedHostsRows.alignment = .leading
+        rememberedHostsRows.spacing = 6
+        let section = NSStackView(views: [headerLabel, rememberedHostsHintLabel,
+                                          rememberedHostsRows])
+        section.orientation = .vertical
+        section.alignment = .leading
+        section.spacing = 6
+        section.isHidden = true
+        rememberedHostsSection = section
+        return section
+    }
+
+    /// Rebuild the per-host rows (one row per remembered host: the
+    /// identity label + Connect + Forget). Called at launch, after
+    /// remember/forget, and on every state change (the Connect
+    /// enablement follows the session: enabled iff DISCONNECTED — a
+    /// live session is never torn down by a reconnect click).
+    private func refreshRememberedHostsUI() {
+        let hosts = rememberedHosts.hosts
+        rememberedHostsSection.isHidden = hosts.isEmpty
+        for view in rememberedHostsRows.arrangedSubviews {
+            rememberedHostsRows.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        hostConnectButtons.removeAll()
+        hostForgetButtons.removeAll()
+        let idle = client.state == .disconnected
+        for host in hosts {
+            let label = makeLabel(
+                "\(host.hostName) — \(host.address):\(host.port)")
+            let connect = makeButton(L10n.t("hosts.connect"),
+                                     action: #selector(rememberedHostConnectAction(_:)))
+            let forget = makeButton(L10n.t("hosts.forget"),
+                                    action: #selector(rememberedHostForgetAction(_:)))
+            connect.isEnabled = idle
+            forget.isEnabled = true
+            let row = NSStackView(views: [label, connect, forget])
+            row.orientation = .horizontal
+            row.spacing = 8
+            rememberedHostsRows.addArrangedSubview(row)
+            hostConnectButtons.append(connect)
+            hostForgetButtons.append(forget)
+        }
+    }
+
+    /// "Connect to a remembered host": the model uses the STORED
+    /// identity to open the connection. HONEST outcome: the Host
+    /// challenges and the pairing code field prompts for the FRESH
+    /// 6-digit code (the stored material never auto-pairs — see the
+    /// model's header + docs/STATUS.md). The stored endpoint is also
+    /// pre-filled in the address field + Preferences (one click = the
+    /// remembered identity). Gated outcomes are surfaced, never a
+    /// silent no-op (plan rule 6).
+    @objc private func rememberedHostConnectAction(_ sender: NSButton) {
+        guard let index = hostConnectButtons.firstIndex(where: { $0 === sender }),
+              index < rememberedHosts.hosts.count else { return }
+        let host = rememberedHosts.hosts[index]
+        switch rememberedHosts.connectToRemembered(accountID: host.accountID) {
+        case .connecting:
+            hostAddressField.stringValue = "\(host.address):\(host.port)"
+            preferences.hostAddress = host.address
+            preferences.hostPort = host.port
+        case .notFound:
+            NSSound.beep()
+        case .notIdle:
+            stateLabel.stringValue = L10n.t("hosts.busy")
+            NSSound.beep()
+        case .noClient:
+            NSSound.beep()
+        }
+        refreshUI()
+    }
+
+    /// "Forget a host": deletes the Keychain item (the secure store —
+    /// SecItemDelete in the real store; the secret is gone, and the
+    /// idempotent delete keeps an already-forgotten host an honest
+    /// no-op) and drops the row. Reversible: the host can be paired
+    /// again (fresh code) and is remembered again on acceptance.
+    @objc private func rememberedHostForgetAction(_ sender: NSButton) {
+        guard let index = hostForgetButtons.firstIndex(where: { $0 === sender }),
+              index < rememberedHosts.hosts.count else { return }
+        let accountID = rememberedHosts.hosts[index].accountID
+        _ = rememberedHosts.forget(accountID: accountID)
+        refreshRememberedHostsUI()
+    }
+
     /// Launch the selected catalog entry by its stable `app_id` only
     /// (FR-09: the client shows the catalog; the user launches one by
     /// name/app_id; FR-02: the client never sends paths or commands).
@@ -1102,6 +1263,11 @@ final class AppController: NSObject, NSWindowDelegate,
         powerSection.isHidden = !paired
         sleepButton.isEnabled = paired
         shutDownButton.isEnabled = paired
+        // FR-10 / Stage-11 (task RW-C-014): the Remembered Hosts
+        // section's Connect buttons follow the session state (enabled
+        // iff DISCONNECTED — a live session is never torn down by a
+        // reconnect click).
+        refreshRememberedHostsUI()
         syncMediaChannel()
         refreshCatalogUI()
         refreshVideoSizeUI()

@@ -137,5 +137,10 @@
   "video.fps.errorNoCode": "Stream error",
   "video.fps.autoOn": "auto on",
   "video.fps.autoOff": "auto off",
-  "video.fps.autoPaused": "auto paused (manual override — re-enable to resume)"
+  "video.fps.autoPaused": "auto paused (manual override — re-enable to resume)",
+  "hosts.title": "Remembered Hosts",
+  "hosts.hint": "One click reconnects to a remembered Windows Host. Pairing still requires the fresh 6-digit code shown on that Host (the code is one-time and expires).",
+  "hosts.connect": "Connect",
+  "hosts.forget": "Forget",
+  "hosts.busy": "Disconnect the current session before connecting to another host"
 }

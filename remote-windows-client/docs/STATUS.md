@@ -1,6 +1,62 @@
 # macOS Client — STATUS
 
-Last updated: 2026-12-02 (RW-C-013 C-APPS named-app launch, FR-09
+Last updated: 2026-12-02 (RW-C-014 C-SEC Keychain pairing-secret
+persistence, FR-10 / Stage-11 security — the CLIENT half): (1) PAIRING
+ASSESSMENT (read-only; NO protocol change — the canonical
+`remote_windows.proto` is byte-identical, sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c, and
+the client's pinned snapshot matches it) — the "shared secret" is the
+ONE-TIME 6-digit tray code (TTL 300 s, 5 attempts, 60 s lockout; the
+host rotates it); the session key is DERIVED deterministically by
+both sides from (code, host_name) — there is NO separate longer-lived
+credential: `PairingResult` carries only accepted/error_code/
+safe_message and EVERY new TCP connection starts Unpaired (HELLO
+re-issues the challenge). Pairing material lived NOWHERE persistent
+before this change (host identity in UserDefaults — address/port only;
+code + session key in-memory per launch); the user re-entered
+identity + fresh code every launch. RW-H-022's source-IP allow-list
+only keeps the socket ADMITTED at accept time — a reconnect from a
+trusted IP STILL needs a fresh code (trust ≠ passwordless). (2)
+KEYCHAIN SEAM — the `KeychainStore` protocol (store/read/delete/
+accounts) in RemoteWindowsCore with `MacOSKeychainStore` (Security:
+kSecClassGenericPassword, kSecAttrService = a stable product-
+namespaced id, per-host kSecAttrAccount, kSecAttrAccessible =
+`kSecAttrAccessibleWhenUnlockedThisDeviceOnly` — never synced to
+iCloud, never on another device, never readable while locked;
+SecItemAdd/SecItemUpdate/SecItemCopyMatching/SecItemDelete, idempotent
+delete; CORRUPT-ITEM SAFE: a malformed existing item is treated as
+absent, never a crash) — the REAL Keychain is CODE-REVIEWED, NOT
+executed in the headless tests (no user session in CI) — plus an
+in-memory `FakeKeychainStore` for the tests. (3) PAIRING-SECRET
+STORAGE — one Keychain item per host: JSON v1
+{v, hostName, address, port, sessionKeyHex?} keyed by account
+"hostName|address:port"; identity-only items are allowed (the key is
+optional); the secret bytes go ONLY through the store seam — NEVER a
+plaintext file, NEVER UserDefaults (a test deep-scans the suite's
+effective UserDefaults for the key material and asserts the persistent
+domain stays empty), NEVER logged. (4) REMEMBERED-HOSTS MODEL —
+`RememberedHostsModel` (AppKit-free; the store + a `SignalingClient?`
+are injected): remember-on-pair (invoked from the paired-state
+callback with the client's derived session key), read-on-launch
+(corrupt items skipped), forget (deletes the Keychain item),
+`connectToRemembered` — the HONEST reconnect flow: pre-fills the
+stored identity into Preferences + opens the TCP connection, but the
+Host still challenges and the pairing-code field STILL PROMPTS FOR THE
+FRESH 6-DIGIT CODE (no long-lived credential exists in the v0.1.0
+protocol — passwordless reconnect would require a NEW host-issued
+credential, i.e. a protocol change → out of scope, reported, NOT done;
+the L10n hint text says exactly that). (5) APPKIT LAYER — a
+"Remembered Hosts" section (L10n `hosts.*` keys; one row per host with
+Connect + Forget; hidden when there are no hosts; every control
+performs a real action — rule 6) — CODE-REVIEWED HEADLESS (CLT, no
+display; the GUI app was NOT launched). 83 new checks
+(`KeychainPersistenceSuite`, 8 cases) run against the FAKE store.
+PENDING integration (branch `agent/C-SEC/RW-C-014`, base main @
+`4e7f888`) — NOT merged; a separate INTEGRATION child reviews +
+FF-merges. Client verify on this revision: `swift build` exit 0 +
+2274/2274 Swift checks (24 suites; +83) + probe loopback 60/60 decoded
+/ 0 errors. The host side is UNCHANGED (client-only — the host suite
+was not re-run). Previous: 2026-12-02 (RW-C-013 C-APPS named-app launch, FR-09
 CLIENT — the client half; the host half is RW-H-019, already on
 main): (1) HOST CONTRACT (assessed read-only; NO protocol change —
 the canonical `remote_windows.proto` is byte-identical and the
