@@ -184,3 +184,42 @@ TEST(MediaAeadCng, OpenRejectsTamperedCiphertext) {
   EXPECT_EQ(back_len, pt.size());
   EXPECT_TRUE(vectorsEqual(back, pt, "untampered control"));
 }
+
+// RW-H-022 (H-NET/H-SEC): the REAL AES-256-GCM tag check rejects a
+// truncated ciphertext and a bad/short tag with NO partial write and no
+// crash (bounded; the portable media_robustness_test models the same with
+// a tag-checking fake — this is the real CNG/BCrypt backend).
+TEST(MediaAeadCng, OpenRejectsMalformedBounded) {
+  AeadCng aead;
+  std::vector<uint8_t> key(32), nonce(12), pt(64);
+  for (size_t i = 0; i < key.size(); ++i) key[i] = uint8_t(i);
+  for (size_t i = 0; i < nonce.size(); ++i) nonce[i] = uint8_t(0x40 + i);
+  for (size_t i = 0; i < pt.size(); ++i) pt[i] = uint8_t(i * 3 + 1);
+
+  std::vector<uint8_t> blob(pt.size() + kMediaGcmTagBytes);
+  size_t out_len = 0;
+  ASSERT_TRUE(aead.seal(key.data(), nonce.data(), pt.data(), pt.size(),
+                        blob.data(), out_len));
+  ASSERT_EQ(out_len, pt.size() + kMediaGcmTagBytes);
+
+  std::vector<uint8_t> back(64);
+  size_t n = 0;
+  // (a) Truncated: fewer than the 16-byte tag.
+  EXPECT_FALSE(aead.open(key.data(), nonce.data(), blob.data(), 10, back.data(),
+                         n));
+  // (b) Truncated ciphertext: more than 16 bytes but the wrong length (the
+  // "tag" region is really ciphertext -> auth fails).
+  EXPECT_FALSE(aead.open(key.data(), nonce.data(), blob.data(), 40, back.data(),
+                         n));
+  // (c) Bad/short GCM tag: intact length, one tag byte corrupted.
+  std::vector<uint8_t> badtag = blob;
+  badtag[badtag.size() - 1] ^= 0xFF;
+  EXPECT_FALSE(aead.open(key.data(), nonce.data(), badtag.data(), badtag.size(),
+                         back.data(), n));
+  // Control: the unmodified blob still opens.
+  n = 0;
+  ASSERT_TRUE(aead.open(key.data(), nonce.data(), blob.data(), blob.size(),
+                        back.data(), n));
+  EXPECT_EQ(n, pt.size());
+  EXPECT_TRUE(vectorsEqual(back, pt, "untampered control"));
+}

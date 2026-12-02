@@ -23,6 +23,7 @@
 #include "core/capture_encoder.hpp"
 #include "core/pairing.hpp"
 #include "core/protocol_types.hpp"
+#include "core/source_ip_policy.hpp"
 #include "media/hmac_sha256.hpp"
 #include "media/media_framing.hpp"
 #include "media/stream_registry.hpp"
@@ -703,6 +704,20 @@ int AppController::runGui(const Options& opts) {
   window_sink.emitter = &window_emitter;
   handler.setSignalingServer(&server);
 #endif
+  // RW-H-022 (H-NET/H-SEC): LAN-only source-IP hardening for the 0.0.0.0
+  // bind (Option C). One shared policy is consulted by BOTH the signaling
+  // and media accept loops (before a worker/handshake is spawned): the
+  // session handler records each paired client's IP (the trusted set) and
+  // exposes the open-pairing-window predicate; a NEW source IP is admitted
+  // only while a fresh pairing code is active. Installed ONLY on the
+  // production GUI host (this path) — every portable test and the selftest
+  // leave the policy null (byte-identical pre-RW-H-022 behavior). Declared
+  // here (before `media_server` below) so the shared_ptr outlives both
+  // servers; each admission lambda also captures it by value.
+  auto ip_policy = std::make_shared<core::SourceIpPolicy>();
+  handler.setSourceIpPolicy(ip_policy.get());
+  server.setSourceIpAdmission(
+      [p = ip_policy](const std::string& ip) { return p->admit(ip); });
   const std::string addr = opts.addr.empty() ? "0.0.0.0" : opts.addr;
   if (!server.start(addr, opts.port, err)) {
     log.write(LogLevel::Error, "host.start_failed",
@@ -731,12 +746,24 @@ int AppController::runGui(const Options& opts) {
         log.write(LogLevel::Info, "media." + event, fields);
       });
   static constexpr uint16_t kMediaPort = 47988;  // ADR-0008 / PROTOCOL §9
+  // RW-H-022: the media channel shares the SAME source-IP policy as
+  // signaling — a paired client's IP admits its separately-opened §9.2
+  // media handshake; a NEW IP is admitted only while the pairing window is
+  // open (then still must pass the §9.2 HMAC handshake, which the policy
+  // does not weaken).
+  media_server.setSourceIpAdmission(
+      [p = ip_policy](const std::string& ip) { return p->admit(ip); });
   if (!media_server.start(addr, kMediaPort, err)) {
     log.write(LogLevel::Error, "host.media_start_failed",
               {{"port", std::to_string(kMediaPort)}, {"error", err}});
   } else {
     log.write(LogLevel::Info, "host.media_start",
               {{"port", std::to_string(media_server.port(err))}});
+    // RW-H-022 (Option A): the structured LAN-posture line — listening on
+    // all interfaces, control gated by pairing, media AES-256-GCM, the
+    // source-IP allow-list, and the recommended firewall restriction.
+    log.write(LogLevel::Info, "host.lan_posture",
+              {{"banner", core::lanPostureBanner(addr, actual, kMediaPort)}});
   }
 #endif
 

@@ -79,6 +79,7 @@ size_t SignalingServer::connectionCount() const {
 
 uint64_t SignalingServer::malformedFrames() const { return malformed_; }
 uint64_t SignalingServer::envelopesReceived() const { return envelopes_; }
+uint64_t SignalingServer::ipRejects() const { return ip_rejects_; }
 
 std::vector<std::shared_ptr<Connection>>
 SignalingServer::liveConnections() const {
@@ -92,6 +93,16 @@ void SignalingServer::acceptLoop() {
     auto sock = listener_.accept(err);
     if (!sock) {
       if (!running_) break;
+      continue;
+    }
+    // RW-H-022: LAN source-IP admission (Option C), consulted BEFORE a
+    // worker is spawned. A rejected peer's accepted socket is closed
+    // immediately (bounded: no worker, no handshake, no DoS). Default
+    // (null predicate) accepts every peer.
+    if (admission_ && !admission_(sock->peerIp())) {
+      std::lock_guard<std::mutex> lk(conns_mutex_);
+      ip_rejects_++;
+      sock->close();
       continue;
     }
     auto conn = std::make_shared<Connection>(std::move(*sock), this);

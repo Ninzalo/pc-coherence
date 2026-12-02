@@ -107,6 +107,7 @@ uint64_t MediaServer::handshakeRejects() const { return rejects_.load(); }
 uint64_t MediaServer::packetsSent() const { return packets_.load(); }
 uint64_t MediaServer::obsoleteDrops() const { return obsolete_drops_.load(); }
 size_t MediaServer::streamsRegistered() const { return streams_.size(); }
+uint64_t MediaServer::ipRejects() const { return ip_rejects_.load(); }
 
 // ------------------------------------------------------------------ accept
 
@@ -116,6 +117,16 @@ void MediaServer::acceptLoop() {
     auto sock = listener_.accept(err);
     if (!running_.load()) break;
     if (!sock) continue;  // closed (stop) or transient accept error
+    // RW-H-022: LAN source-IP admission (shared policy with signaling),
+    // consulted BEFORE the §9.2 handshake worker is spawned. A rejected
+    // peer's accepted socket is closed immediately (bounded: no worker,
+    // no handshake, no DoS). Default (null predicate) accepts every peer.
+    if (admission_ && !admission_(sock->peerIp())) {
+      std::lock_guard<std::mutex> lk(conns_mutex_);
+      ip_rejects_++;
+      sock->close();
+      continue;
+    }
     auto conn = std::make_shared<Conn>(std::move(*sock));
     {
       std::lock_guard<std::mutex> lk(conns_mutex_);

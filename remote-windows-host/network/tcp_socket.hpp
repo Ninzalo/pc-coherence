@@ -41,6 +41,9 @@ class TcpSocket {
   bool close();
   bool isOpen() const;
   std::string peerName() const;
+  // Peer IP only, no port ("" if unknown). RW-H-022: the LAN source-IP
+  // admission decision at accept time.
+  std::string peerIp() const;
   int nativeFd() const;
 
  private:

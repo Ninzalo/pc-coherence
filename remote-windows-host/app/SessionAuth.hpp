@@ -37,6 +37,7 @@ class PowerService;      // RW-H-015 (FR-08): typed SYSTEM_POWER_REQUEST adapter
 class WindowActionService;  // RW-H-019 (Stage 3A): allow-listed WINDOW_ACTION
 class WindowResizeService;  // RW-H-020 (FR-04 host): RESIZE_REQUEST handling
 class FrameRateService;     // RW-H-021 (FR-06 host): FRAME_RATE_REQUEST
+class SourceIpPolicy;       // RW-H-022 (H-NET/H-SEC): LAN source-IP hardening
 }
 
 namespace remotewindows::app {
@@ -247,6 +248,18 @@ class SignalingSessionHandler : public net::SignalingServer::Handler,
   // before the server; locals destruct in reverse order).
   void setSignalingServer(net::SignalingServer* server) { server_ = server; }
 
+  // RW-H-022 (H-NET/H-SEC): install the shared LAN source-IP policy. The
+  // handler records each client's IP on its Paired transition (trusted set)
+  // and exposes the "pairing admission is open" predicate (a fresh,
+  // unexpired one-time code is active) to the policy. The policy must
+  // outlive the handler (or the last server that consults it). nullptr =
+  // no source-IP hardening (byte-identical pre-RW-H-022 behavior; the
+  // default for every test and the selftest).
+  void setSourceIpPolicy(core::SourceIpPolicy* p);
+  // True while a fresh, unexpired one-time code is active (the policy's
+  // "admission open" predicate). Never logs the code.
+  bool pairingOpen() const;
+
   // In-process access to the current one-time code (selftest only;
   // never logged).
   std::string currentPairingCode() const { return pairing_.currentCode(); }
@@ -272,6 +285,9 @@ class SignalingSessionHandler : public net::SignalingServer::Handler,
   // channel); nullptr = no push channel. Set once before the window
   // source starts (see setSignalingServer).
   net::SignalingServer* server_ = nullptr;
+  // RW-H-022: shared LAN source-IP policy (nullptr = no hardening). Owned
+  // by the app shell (a shared_ptr); this is a non-owning pointer.
+  core::SourceIpPolicy* ip_policy_ = nullptr;
   mutable std::mutex mu_;
   std::unordered_map<const net::Connection*, std::shared_ptr<SessionAuth>>
       sessions_;

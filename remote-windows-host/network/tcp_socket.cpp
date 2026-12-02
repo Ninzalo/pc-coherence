@@ -246,6 +246,18 @@ std::string TcpSocket::peerName() const {
   return std::string(buf) + ":" + std::to_string(ntohs(addr.sin_port));
 }
 
+std::string TcpSocket::peerIp() const {
+  if (fd_ < 0) return "";
+  sockaddr_in addr{};
+  socklen_t len = sizeof(addr);
+  if (::getpeername(fd_, reinterpret_cast<sockaddr*>(&addr), &len) != 0)
+    return "";
+  char buf[INET_ADDRSTRLEN] = {0};
+  if (inet_ntop(AF_INET, &addr.sin_addr, buf, sizeof(buf)) == nullptr)
+    return "";
+  return std::string(buf);
+}
+
 int TcpSocket::nativeFd() const { return fd_; }
 
 }  // namespace remotewindows::net

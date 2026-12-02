@@ -118,6 +118,14 @@ class MediaServer {
   // addr: "" or "0.0.0.0" = all interfaces (FR-10 LAN); port 0 =
   // ephemeral (tests). Returns false with `err` on bind failure.
   bool start(const std::string& addr, uint16_t port, std::string& err);
+  // RW-H-022 (H-NET/H-SEC): optional LAN source-IP admission predicate,
+  // consulted in the accept loop BEFORE a per-connection worker/handshake
+  // is spawned. A peer whose IP the predicate rejects has its accepted
+  // socket closed immediately (counted in ipRejects(); no worker, no DoS).
+  // Set BEFORE start(); a null predicate (default) accepts every peer.
+  void setSourceIpAdmission(std::function<bool(const std::string&)> fn) {
+    admission_ = std::move(fn);
+  }
   uint16_t port(std::string& err);
   // Stops the listener, closes every connection and JOINS the accept
   // thread and all per-connection workers (RW-H-013: no worker may
@@ -132,6 +140,9 @@ class MediaServer {
   uint64_t packetsSent() const;
   uint64_t obsoleteDrops() const;  // gap/non-keyframe frames dropped (FR-06)
   size_t streamsRegistered() const;
+  // RW-H-022: connections rejected at accept time by the source-IP
+  // admission predicate (counters only, secret-free).
+  uint64_t ipRejects() const;
 
  private:
   struct ConnStream {
@@ -189,6 +200,9 @@ class MediaServer {
   std::atomic<uint64_t> rejects_{0};
   std::atomic<uint64_t> packets_{0};
   std::atomic<uint64_t> obsolete_drops_{0};
+  // RW-H-022: source-IP admission (null = accept all, pre-RW-H-022).
+  std::function<bool(const std::string&)> admission_;
+  std::atomic<uint64_t> ip_rejects_{0};
 
   static constexpr int kHandshakeTimeoutMs = 5000;
   static constexpr int kSendTimeoutMs = 2000;

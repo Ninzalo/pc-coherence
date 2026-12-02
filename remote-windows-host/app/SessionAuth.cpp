@@ -11,6 +11,7 @@
 #include "core/window_control.hpp"
 #include "core/resize_service.hpp"
 #include "core/frame_rate_service.hpp"
+#include "core/source_ip_policy.hpp"
 
 namespace remotewindows::app {
 
@@ -499,7 +500,20 @@ SignalingSessionHandler::SignalingSessionHandler(std::string host_name,
   pairing_.beginEpoch(nowMs());
   if (log_)
     log_->write(LogLevel::Info, "host.pairing_epoch",
-                {{"host", host_name_}});  // no code material in logs
+                {{ "host", host_name_}});  // no code material in logs
+}
+
+void SignalingSessionHandler::setSourceIpPolicy(core::SourceIpPolicy* p) {
+  ip_policy_ = p;
+  if (p)
+    // The policy's "admission open" predicate: a fresh, unexpired one-time
+    // code is active (so a not-yet-paired LAN client can still connect and
+    // pair). Never logs the code.
+    p->setAdmissionOpenFn([this] { return pairingOpen(); });
+}
+
+bool SignalingSessionHandler::pairingOpen() const {
+  return pairing_.hasActiveCode(nowMs());
 }
 
 std::shared_ptr<SessionAuth> SignalingSessionHandler::sessionFor(
@@ -578,6 +592,15 @@ bool SignalingSessionHandler::onEnvelope(net::Connection& c,
       held_key_ = key;
     }
   }
+
+  // RW-H-022 (H-NET/H-SEC): record the paired client's source IP into the
+  // shared LAN source-IP policy (idempotent; a null policy = no hardening).
+  // This is what keeps the paired client's later reconnects AND the
+  // separately-opened media channel (PROTOCOL §9.2 / §7.6: pairing
+  // persists across a signaling disconnect) admitted after the pairing
+  // window closes. peerIp() is a stable, secret-free field (never logged).
+  if (ip_policy_ && session->state() == SessionState::Paired)
+    ip_policy_->addTrusted(c.peerIp());
 
   if (log_) {
     // Structured, secret-free audit log: peer, kind, state, and stable

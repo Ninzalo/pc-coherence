@@ -27,7 +27,16 @@ set(RWH_TESTS
   session_auth_test
   window_emission_test
   media_server_test
-  media_key_lifecycle_test)
+  media_key_lifecycle_test
+  # RW-H-022 (H-NET/H-SEC): the malformed/oversized robustness suite + the
+  # LAN source-IP hardening. source_ip_policy_test (the Option C admission
+  # decision + Option A posture banner), signaling_robustness_test (raw
+  # malformed/oversized bytes into the real signaling parse path), and
+  # media_robustness_test (the real §9.4 header parse + AEAD tag check +
+  # the MediaServer broken-frame_seq drop / §9.5 fresh-consumer keyframe).
+  source_ip_policy_test
+  signaling_robustness_test
+  media_robustness_test)
 
 # session_auth_test additionally compiles the portable app-layer session
 # state machine + logger (RW-H-004) so the full handler is testable on

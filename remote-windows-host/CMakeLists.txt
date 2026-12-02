@@ -37,7 +37,8 @@ add_library(rwh_core STATIC
   core/frame_rate_service.cpp
   core/authorization.cpp
   core/capture_gate.cpp
-  core/capture_session_manager.cpp)
+  core/capture_session_manager.cpp
+  core/source_ip_policy.cpp)
 target_include_directories(rwh_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(rwh_core PUBLIC nlohmann_json)
 
