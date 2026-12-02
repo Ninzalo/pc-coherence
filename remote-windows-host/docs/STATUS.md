@@ -1,5 +1,136 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-02 (RW-H-022, H-NET/H-SEC — branch
+`agent/H-NET/RW-H-022`, base main @ `5c56874`, code @ `f347034`;
+**NOT merged — a separate INTEGRATION task FF-merges to main +
+re-verifies the MERGED revision**): **FR-10/Stage-11 HOST security
+hardening — the LAN-only posture for the 0.0.0.0 bind + the
+malformed/oversized robustness suite + the offline (no-internet)
+verification — IMPLEMENTED.**
+
+Posture (assessed, then hardened — no existing security weakened; the
+canonical protocol is UNCHANGED, sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c):
+- **BIND:** the production host binds 0.0.0.0 (all interfaces) on TCP
+  47987 (signaling + control) + TCP 47988 (encrypted media). LAN-only
+  by design.
+- **PAIRING GATE:** an unpaired client can do nothing — every gated
+  control kind (input/resize/power/launch/frame-rate) is DENIED
+  `not_paired` (PROTOCOL §6; verified in the SessionAuth dispatch).
+- **ENCRYPTION (honest posture):** the media channel (47988) is
+  AES-256-GCM (13-byte header + ciphertext||16B tag; nonce =
+  nonce_prefix(8)||packet_counter). The signaling channel (47987) is
+  PLAINTEXT length-prefixed JSON — the pairing handshake is
+  HMAC-SHA256 authenticated (host_nonce(16) / 32B HMAC reply) but NOT
+  encrypted, and the derived session key is applied to the media
+  channel ONLY (never to 47987). A TLS upgrade of the signaling channel
+  is the documented next hardening step (ADR-0001 / SECURITY.md known
+  limitation).
+- **MALFORMED/OVERSIZED:** signaling rejects a frame > 8 MiB
+  (kMaxFrameBytes) on the length prefix, a truncated frame (EOF
+  mid-frame), non-object JSON, a wrong schema_major, an unknown control
+  kind, and a consecutive-malformed flood (kMaxConsecutiveMalformed);
+  media rejects a bad §9.4 header (magic/version/oversize
+  payload_len > 16 MiB/truncated), a truncated ciphertext, and a
+  bad/short GCM tag. All counted, no crash, no DoS.
+
+LAN-only hardening (approach: Option A + Option C, assessed + chosen):
+- **Option A (0.0.0.0 + the security properties that make it safe):**
+  an unpaired client can't act (pairing gate), the media is
+  AES-256-GCM, the pairing handshake is HMAC-authenticated, and
+  malformed/oversized frames are rejected. A structured
+  `host.lan_posture` startup log line states the bind + the
+  pairing-gated control channel + the AES-256-GCM media channel + the
+  active source-IP allow-list + the recommended firewall restriction
+  (`core/source_ip_policy.{hpp,cpp}:lanPostureBanner`).
+- **Option C (source-IP allow-list, the additive strong hardening):**
+  NEW `core/source_ip_policy.{hpp,cpp}` — a single shared, thread-safe
+  `SourceIpPolicy` consulted by BOTH the signaling (47987) and media
+  (47988) accept loops BEFORE a per-connection worker/handshake is
+  spawned. A peer is admitted iff (a) its source IP is trusted
+  (recorded on the Paired transition via `SessionAuth::addTrusted
+  (peerIp)`, so reconnects + the separately-opened §9.2 media channel
+  stay admitted) OR (b) the pairing window is currently open (a fresh
+  unexpired one-time code is active — a not-yet-paired LAN client can
+  still connect + pair). A rejected peer's accepted socket is closed
+  immediately (bounded: no worker, no handshake, no DoS) + counted in
+  `ipRejects()`. Default (a null admission predicate) accepts every
+  peer, and the policy is installed ONLY on the production Win32 GUI
+  host (`AppController::runGui`) — tests/selftest leave it null so
+  behavior is byte-identical to pre-RW-H-022.
+- **Recommended firewall** (belt-and-suspenders; the host never dials
+  out): allow inbound TCP 47987+47988 ONLY from private/LAN ranges
+  (10/8, 172.16/12, 192.168/16), default-deny elsewhere (documented in
+  SECURITY.md).
+
+Malformed/oversized robustness suite (REAL parse paths, bounded, no
+real WGC/encode):
+- NEW portable `tests/signaling_robustness_test.cpp` (6): oversized
+  length prefix (16 MiB > 8 MiB, rejected on the prefix alone — no
+  8 MiB+ allocation), truncated frame (declared length > bytes sent ->
+  EOF mid-frame), non-object JSON, wrong schema_major, unknown control
+  kind, malformed flood (>= 10 consecutive -> bounded drop). The
+  invalid-content cases (non-object / schema_major / unknown kind)
+  prove the CONNECTION SURVIVES (a valid hello on the same socket is
+  still answered); every case proves the host keeps serving fresh
+  clients (no DoS).
+- NEW portable `tests/media_robustness_test.cpp` (3): the §9.4 header
+  parse rejects bad magic/version/oversize (boundary: exactly 16 MiB
+  allowed, +1 rejected)/truncated; the AEAD open (a tag-checking fake —
+  the real CNG check is on the runner) rejects a truncated ciphertext +
+  a bad/short tag (no partial write); a non-keyframe with a broken
+  frame_seq (a gap) is DROPPED (counted, never queued) and a FRESH
+  consumer still starts on a keyframe (the §9.5 latest_keyframe
+  anchor).
+- EXTENDED WIN32-only `tests/media_aead_cng_test.cpp` (+1, NOT RUN on
+  macOS by design): the REAL AES-256-GCM tag check (CNG/BCrypt)
+  rejects a truncated ciphertext + a bad/short tag with no partial
+  write.
+- NEW portable `tests/source_ip_policy_test.cpp` (12): the Option C
+  admit() decision logic (untrusted+closed -> reject; untrusted+open ->
+  admit; trusted-overrides-closed; both -> admit; no-open-fn defaults
+  closed), addTrusted idempotency/distinct-count, empty-IP ignored,
+  clear, the live (not snapshot) open predicate, a thread-safety smoke,
+  + the lanPostureBanner content.
+
+NO PROTOCOL CHANGE (the canonical remote_windows.proto + codec +
+validation are UNCHANGED; sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c; the
+existing wire types are consumed as-is; no new protocol type).
+
+Offline (no-internet) verification: the host is a pure TCP server
+(bindAndListen + accept) with NO internet dependency on the start/pair/
+stream path — no DNS, no HTTP/URL fetch, no telemetry, no license or
+update check. The only getaddrinfo is the client-side
+TcpSocket::connectTo, used solely for 127.0.0.1 (a numeric IP literal,
+no DNS) in the selftest/probe/tests. The loopback e2e (SignalingE2E /
+MediaE2E / selftest) works with no internet (loopback is not the
+internet). Documented in SECURITY.md (control #8).
+
+macOS: build exit 0 + **309/309 ctest** (288 baseline + 21 new
+portable; the 3 new robustness/policy binaries are deterministic in
+isolation; the Win32-only CNG case + other Win32 targets NOT RUN on
+macOS by design). Note: the PRE-EXISTING FLAKE-HNET member
+`SignalingE2E.MalformedFramesCountedNotCrash` is intermittent (12/12 in
+isolation on this branch; a SEPARATE task — NOT touched here); 2 of 4
+full ctest runs hit it, 2 were 309/309 clean.
+Windows runner (DESKTOP-PC, MSVC 14.51 / SDK 10.0.26100 / CMake 4.5.1 /
+Ninja 1.13.2; branch fetched + checked out at f347034 — the runner's
+`prepare` fetches only origin/main, so the integration step re-verifies
+the merged main SHA): `build` -> **RWH status=build_ok** (the Win32
+AppController wiring incl. the SourceIpPolicy + admission gates compiles
+under MSVC); `unit-tests` -> **100% tests passed out of 355** (333
+baseline + 21 new portable + 1 new WIN32-only CNG; `RWH ctest_exit=0`,
+`RWH status=tests_ok`, 56.85 s; the session-0 consent-gated live-capture
+MediaE2E tests honest-skip by design — no real WGC); `selftest` ->
+**RWH selftest_exit=0, RWH status=selftest_ok** (JSON passed:true,
+pairing:accepted, media_handshake:accepted, media_handshake_reject:
+rejected, media_keyframe:received, media_packets:3). Runner healthy
+(RWH status=ok) at the end.
+
+Client tree UNCHANGED (host-only diff) — the client build/tests are
+unaffected (not re-run; no client file touched).
+
 Last updated: 2026-12-02 (RW-H-021, H-MEDIA — branch
 `agent/H-MEDIA/RW-H-021`, base main @ `bd5a30e`, code @ `4e79acb`;
 **MERGED (FF) to main @ `b7b68cf`** (fast-forward, 2 commits;
