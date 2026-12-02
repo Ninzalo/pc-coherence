@@ -1,12 +1,110 @@
 # Windows Host — STATUS
 
-Last updated: 2026-12-02 (RW-H-022, H-NET/H-SEC — branch
-`agent/H-NET/RW-H-022`, base main @ `5c56874`, code @ `f347034`;
-**MERGED (FF) to main @ `f1e953c0bc3332d804ac7a86e1d301dcc92e1135`**
-(fast-forward, 2 commits; branch head verified at `f1e953c` = the
-reported result_sha; the INTEGRATION task independently re-verified the
-MERGED revision: macOS fresh-rebuild 309/309 + Windows runner
-`prepare f1e953c` build_ok, 355/355, selftest_ok, runner healthy)):
+Last updated: 2026-12-02 (RW-H-023, H-NET/H-MEDIA — branch
+`agent/H-NET/RW-H-023`, base main @ `31f1f53`; pushed, **NOT merged**
+— T13-host, the HOST half of the media-channel reliability task;
+T13-client is the separate client half):
+**T13-host / FR reliability (HOST half) — PROTOCOL §9 media-channel
+AUTO-RECONNECT (a paired client's dropped media channel is re-
+established by a FRESH connection re-doing the §9.2 handshake under
+the EXISTING session key — no re-pairing; the push resumes
+keyframe-first; ONE media connection per session — a newer one
+supersedes cleanly, no double-push; the §9.2 gate + the RW-H-022
+source-IP allow-list are NOT weakened) + a BOUNDED multi-window load
+test + RESOURCE-CLEANUP tests (a real unbounded LatestFrameStore leak
+FIXED) + RELEASE (RelWithDebInfo) build verification — IMPLEMENTED +
+VERIFIED (host tree ONLY; the canonical protocol is UNCHANGED, sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c; the
+client tree is UNTOUCHED).**
+
+RW-H-023 (H-NET/H-MEDIA) — media-channel auto-reconnect + load +
+cleanup + release build:
+- **Current behavior (assessed, honest):** the §9.2 media handshake
+  ALREADY verifies the client's HMAC against EVERY currently-paired key
+  (`IMediaKeyProvider::activeKeys()`), so a FRESH media connection from
+  an already-paired session re-authenticates with the same derived
+  session key — NO re-pairing (the signaling channel + session stay up;
+  the host does NOT require a full re-pairing to resume media). The
+  host did NOT enforce one-media-connection-per-session: a second
+  same-key connection created a SECOND live push for the same stream
+  (double-push) until the older socket closed. RW-H-023 adds
+  accept-sequence supersession so the newest same-key connection wins
+  the slot cleanly. §9.6 failure handling (UNCHANGED by this task): a
+  GCM tag failure / framing error / socket close is counted + the
+  per-connection state is dropped (that socket's push stops; the
+  connection is torn down) — the session STAYS paired, so a
+  re-connection (the client's job, T13-client) resumes the push.
+- **Host change** (`network/media_server.{hpp,cpp}`): `Conn` gains an
+  accept-sequence `id` + the matched `session_key` + a `superseded`
+  atomic; `claimMedia()` (called after a successful §9.2 handshake)
+  atomically installs the NEWER connection into the one-per-session
+  media slot and supersedes the older (its `superseded` flag is set +
+  its socket closed) — no race, no double-push; `releaseMedia()` on
+  teardown; the push loop breaks on `superseded`. The §9.2 gate is
+  UNCHANGED (a re-connection must still pass the handshake — an
+  unauthenticated re-connection is rejected) and the RW-H-022
+  source-IP allow-list applies to the re-connection exactly as to the
+  initial one (the accept loop consults the policy before spawning a
+  worker — an unchanged path).
+- **Leak FIXED** (`core/capture_encoder.hpp` + `core/capture_session_
+  manager.cpp` + `app/LatestFrameStore.{hpp,cpp}`): a NEW default-no-op
+  `IEncodedFrameConsumer::onWindowReleased(window_id)` is called by the
+  CaptureSessionManager at every session-release site (unshare / close
+  / start-failure hard-release), OUTSIDE the manager lock (the
+  unlock-before-callback contract). The LatestFrameStore implements it
+  to free its per-window retained state (the drop-obsolete `latest_`
+  frame + the §9.5 `latest_key_` anchor). WITHOUT this the store kept
+  one latest frame + one keyframe per window FOREVER — a slow,
+  unbounded memory leak as windows come and go (the capture surface +
+  per-session encoder were already stopped; the app-layer store was the
+  missing cleanup).
+- **Tests (NEW portable — macOS + the Windows runner; fake
+  capture/encode, no real WGC):**
+  - `tests/media_reconnect_test.cpp` (4): re-connect after a drop
+    resumes the push (keyframe-first, §9.5 anchor intact) with NO
+    re-pairing (the existing session key re-authenticates); a newer
+    same-key connection SUPERSEDES the older (one media connection per
+    session, no double-push, the older is torn down); the §9.2 gate is
+    NOT weakened for a re-connection (a wrong-key re-connection is
+    rejected); the RW-H-022 source-IP allow-list is NOT weakened (a
+    disallowed-IP re-connection is rejected, a trusted one admitted).
+  - `tests/media_multiwindow_load_test.cpp` (2): a BOUNDED multi-window
+    load (N=4 windows shared at once, each its own stream_id +
+    LatestFrameStore) with NO cross-window corruption (each window's
+    AUs land on its own stream) + per-window independent FPS pacing per
+    RW-H-021 (one window's target does not affect another's; a paused
+    window drops, a higher target emits more).
+  - `tests/media_cleanup_test.cpp` (2): unsharing/closing a window
+    frees its capture surface + per-session encoder (stopped) + the
+    LatestFrameStore's per-window state (latest + §9.5 anchor freed, NO
+    LEAK) + the media stream (deregistered, push stopped); the cleanup
+    is isolated (one window's close frees only its state) + idempotent
+    (a double-unshare is a safe no-op).
+- **Release build (the production config, RelWithDebInfo + Ninja):**
+  macOS fresh `cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo` configure+build
+  exit 0 (app/ warning-free) + 317/317 ctest. Windows runner release
+  build + selftest verified on the runner (see the Windows-runner row).
+- **NO PROTOCOL CHANGE** (the canonical remote_windows.proto is
+  UNCHANGED, sha256
+  e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c; the
+  §9.2 handshake is used as-is — the host just accepts it on a
+  re-connection, not just the first). NO SECURITY WEAKENING (a
+  re-connection still does the §9.2 handshake — the session key is
+  verified; an unauthenticated re-connection is rejected; the RW-H-022
+  source-IP allow-list still applies). No real WGC capture in tests.
+- macOS: build exit 0 + **317/317 ctest** (309 baseline + 8 new
+  portable; deterministic in isolation). Note: the PRE-EXISTING
+  FLAKE-HNET member `SignalingE2E.MalformedFramesCountedNotCrash`
+  (the "loopback-E2E flake class", documented in the RW-H-011/RW-H-013
+  + RW-H-022 entries) is intermittent under full-suite load — clean in
+  isolation, ~10/12 full runs clean on this branch (the flakes pass on
+  the immediate re-run); NOT caused by this change (the changed code
+  paths — share/unshare, media supersession — are never executed by the
+  signaling test) and is a SEPARATE task.
+
+---
+
+RW-H-022 (H-NET/H-SEC) — PRIOR task (MERGED):
 **FR-10/Stage-11 HOST security hardening — the LAN-only posture for
 the 0.0.0.0 bind (Option A + C) + the malformed/oversized robustness
 suite + the offline (no-internet) verification — IMPLEMENTED +
