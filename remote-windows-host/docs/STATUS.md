@@ -1,6 +1,154 @@
 # Windows Host — STATUS
 
-Last updated: 2026-12-02 (RW-H-019, H-WINDOWS — branch
+Last updated: 2026-12-02 (RW-H-020, H-WINDOWS — branch
+`agent/H-WINDOWS/RW-H-020`, base main @ `16ae42e`, code @
+`ef82043`; pushed to origin, NOT merged — integration is a
+separate task): **paired-client resize_request handling (FR-04,
+host half) — IMPLEMENTED.** resize_request was previously answered
+with a typed `not_implemented` even for PAIRED clients (placeholder
+in app/SessionAuth.cpp; frame_rate_request remains
+not_implemented until T11) — a paired client could not resize the
+remote window at all. The host now HANDLES resize_request from
+PAIRED clients and answers a typed resize_ack:
+(1) PORTABLE SERVICE — NEW `core/resize_service.{hpp,cpp}`:
+`WindowResizeService` turns one protocol ResizeRequest (window_id +
+client_width_px + client_height_px) into one typed protocol
+ResizeAck, resizing ONLY the window the live registry knows for
+that window_id (unknown -> typed `not_found`; never a wild handle —
+not even the bounds query runs). Unpaired -> DENIED `not_paired`
+(PROTOCOL §6, nothing executed). SIZE ONLY: the platform seam
+resizes with SetWindowPos SWP_NOMOVE | SWP_NOZORDER |
+SWP_NOACTIVATE — the window's position is NOT changed (the local
+user's placement is preserved), no z-order change, no foreground
+steal. CLAMP (chosen documented behavior — clamp, don't reject):
+an out-of-range requested size is clamped to the bounds and the
+ack's actual_width_px/actual_height_px report the APPLIED size; a
+zero dimension is REJECTED typed `invalid_size` (defensive — wire
+validation already rejects it). Bounds: min = max(window minimum
+tracking size (platform), documented 64x64 floor); max = min(work
+area of the monitor containing the window (platform), documented
+38400x38400 ceiling == the wire kMaxDim); failed/empty platform
+query -> floor/ceiling fallback. MINIMIZED window: the resize is
+still applied (SetWindowPos updates the window's restore size; the
+new size takes effect on the next restore) — the host NEVER
+auto-restores (no restore surface in the seam; the rule is
+structural, tested). MAXIMIZED window: the explicit size wins
+immediately (the window leaves maximized — documented Win32
+behavior). Platform ops through the injected `IWindowResizeControl`
+seam (querySizeBounds + resizeWindow — same seam contract as
+IWindowControl, RW-H-019); fully portable, unit-tested on any host
+with a recording fake.
+(2) WIN32 ADAPTER — NEW `win32/windows/Win32WindowResize.{hpp,cpp}`
+(WIN32-only; NOT RUN on macOS by design): real bounds queries —
+minimum tracking size via the documented WM_GETMINMAXINFO message
+(window WndProc fills MINMAXINFO.ptMinTrackSize; non-positive = no
+explicit constraint; the app's explicit ptMaxTrackSize, when set,
+tightens the ceiling) + the monitor work area via
+MonitorFromWindow(MONITOR_DEFAULTTONEAREST)/GetMonitorInfoW
+(rcWork, physical pixels) — and the real SetWindowPos SIZE-ONLY
+resize (kResizeFlags = SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE; the
+current position is carried but ignored under SWP_NOMOVE).
+Malformed handle tokens fail the parse BEFORE any Win32 call (never
+a wild handle). If the application vetoes the size via
+WM_WINDOWPOSCHANGING the window keeps its own size — the registry's
+geometry observation is the source of truth clients follow.
+(3) REQUEST DISPATCH — app/SessionAuth.{hpp,cpp}: the
+not_implemented placeholder is REPLACED — a PAIRED resize_request
+executes through the injected `ControlServices.resize` service
+(new `core::WindowResizeService*` member; a nullptr keeps the
+legacy not_implemented placeholder byte-identical) and answers a
+typed ResizeAck (window_id + applied size echoed; request_id
+echoed) on the resize_ack envelope; UNPAIRED -> DENIED
+`not_paired` (gated path unchanged). HELLO now advertises the
+RESIZE capability (capability honesty: the request is handled).
+Audit event `session.resize` (window UUID + requested/applied size
++ outcome — no window titles, no handle values, no PII).
+(4) GEOMETRY EMISSION (verified; the registry detection is
+UNCHANGED): the registry's existing geometry-change detection
+(WinEvent LOCATIONCHANGE hook — SetWindowPos fires it — plus the
+2s reconciliation-scan backstop, RW-H-017) picks up the new size
+and the app layer re-announces the new geometry to PAIRED clients
+(the documented re-announce workaround; the wire's window_update
+kind remains unused). Verified for a PROGRAMMATIC resize two ways:
+(a) portable test drives the service (fake seam) + the exact
+LocationChange event the Win32 adapter delivers after a
+programmatic SetWindowPos and asserts the paired client receives a
+re-announce with the NEW geometry (position unchanged) and that a
+second identical change is idempotent; (b) hermetic WIN32 test
+resizes the test process's OWN window (the exact production
+SWP_NOMOVE contract) and asserts the registry picks up the new
+client-area geometry with position unchanged — bounded (3 s
+deadline; the hook is the low-latency path, the scan — 500 ms in
+tests / 2 s in production — is the backstop; the test logs which
+detector fired, diagnostic). Production latency: hook path when
+LOCATIONCHANGE fires, otherwise up to the 2 s scan.
+(5) PRODUCTION WIRING — app/AppController.cpp (WIN32 block):
+constructs `win32::Win32WindowResize` + `core::WindowResizeService`
+over the live registry and sets `services.resize`; locals'
+destruction order keeps the registry + adapter alive for the
+handler's lifetime.
+(6) TESTS — NEW portable `tests/resize_service_test.cpp` (19
+cases; fake seam + real registry + real loopback channel): paired
+resize executes via the seam + the ack carries the applied size;
+out-of-range clamps to the platform upper bound; clamps to the
+lower bound; platform bounds refine floor/ceiling; bounds-query
+failure -> floor/ceiling fallback; unknown window -> not_found
+with nothing executed (not even the bounds query); unpaired ->
+not_paired, nothing executed; zero size -> invalid_size; platform
+failure -> resize_failed (no applied size in the ack); minimized
+window still resized (takes effect on restore; never auto-
+restored); maximized window still resized (explicit size wins);
+missing seam -> not_implemented; SessionAuth dispatch — unpaired
+denied typed (request_id echoed), paired executed typed, paired
+clamped size in the ack, paired unknown -> not_found typed,
+paired without service -> legacy not_implemented byte-identical,
+HELLO advertises RESIZE; geometry emission — the programmatic
+resize re-announces the new geometry to the paired client (position
+unchanged) and an identical LocationChange is idempotent. NEW
+WIN32-only `tests/win32_window_resize_smoke_test.cpp` (4 cases; NOT
+RUN on macOS by design): SAFETY — CONSTRUCT-ONLY: the SetWindowPos
+parameters build exactly as the SIZE-ONLY contract requires
+(SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE; width/height passthrough;
+current position carried + ignored), zero sizes rejected, malformed
+tokens fail the parse BEFORE any Win32 call (querySizeBounds /
+resizeWindow are only ever fed MALFORMED tokens — no real window is
+ever resized from the test suite). NEW hermetic WIN32 case in
+`tests/win32_windows_registry_test.cpp`:
+ProgrammaticResizeUpdatesRegistryGeometry (the registry picks up a
+programmatic SetWindowPos size change on the test's OWN window;
+bounded; position unchanged; the detector that fired is logged).
+Existing tests updated to the new behavior: `session_auth_test`
+(resize_request removed from the paired not_implemented list —
+frame_rate_request stays) and `input_router_test` (HELLO capability
+honesty: RESIZE is now advertised). NO protocol change (the
+existing ResizeRequest/ResizeAck types + codec + validation are
+consumed as-is). macOS: 272/272 CTest (253 baseline + 19 new, exit
+0, ~9 s; the resize-related tests re-run in isolation 3x = 21/21
+each — deterministic). Windows runner: Windows runner (DESKTOP-PC, Win11 26H2 build 26300, session 0;
+`prepare` at 16ae42e, branch fetched + checked out at the final
+code sha per the pre-merge verification exception): `RWH
+status=build_ok`; unit-tests `RWH status=tests_ok` — 317/317
+(293 baseline + 24 new: 19 portable + 4 WIN32 construct-only
+smoke + 1 hermetic registry-detection), 5 honest session-0 /
+live-capture skips (unchanged set), ctest exit 0 —
+deterministic, the known SignalingE2E.MalformedFramesCountedNotCrash
+flake did NOT hit; selftest `RWH status=selftest_ok` (selftest
+binary JSON: passed:true, pairing accepted, launch started,
+media handshake accepted, 3 media packets, launch_unknown
+rejected). Two runner findings drove the follow-up fix commits on
+this branch: (a) MSVC C2039 — WINDOWINFO has no rcMinTrackSize
+member (the minimum tracking size is the WM_GETMINMAXINFO query;
+the adapter is WIN32-only so macOS never compiled it), (b) the
+smoke test catching that std::strtoull ACCEPTS a leading '-'
+("0x-1" would wrap to ULLONG_MAX — a wild handle reaching the
+seam); both fixed and re-verified on the runner at the final sha
+above. The runner is healthy at the end (`RWH status=ok`); the
+user's interactive session is UNDISTURBED — the test suite never
+resizes a user window (the smoke tests feed only malformed tokens;
+the registry-detection test resizes only the test process's OWN
+window; the selftest is loopback-only).
+
+Earlier header state (2026-12-02, RW-H-019, H-WINDOWS — branch
 `agent/H-WINDOWS/RW-H-019`, base main @ `b70f97b`, code @
 `1d57564`;
 **MERGED (FF) to main @
