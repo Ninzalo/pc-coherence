@@ -422,7 +422,14 @@ TEST(MediaReconnectTest, ReconnectionVerifiesSessionKey_NotWeakened) {
       << "an unauthenticated re-connection must be rejected";
   EXPECT_EQ(server.handshakeRejects(), 1u);
   // Only the good re-connection claimed a media slot (1 live connection).
-  EXPECT_EQ(server.connectionCount(), 1u);
+  // The rejected connection is added to the connection set at ACCEPT time
+  // and removed by its (async) connection-loop teardown after the
+  // rejection — a bounded wait for that teardown (portable across the
+  // slower Windows scheduler; on the faster macOS loop it is often already
+  // gone by this point).
+  ASSERT_TRUE(waitForConns(server, 1))
+      << "only the good re-connection must remain live (the rejected one "
+         "is torn down)";
   server.stop();
 }
 
