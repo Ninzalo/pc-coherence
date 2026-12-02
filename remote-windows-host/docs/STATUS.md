@@ -82,8 +82,14 @@ cleanup + release build:
     (a double-unshare is a safe no-op).
 - **Release build (the production config, RelWithDebInfo + Ninja):**
   macOS fresh `cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo` configure+build
-  exit 0 (app/ warning-free) + 317/317 ctest. Windows runner release
-  build + selftest verified on the runner (see the Windows-runner row).
+  exit 0 (app/ warning-free) + 317/317 ctest. Windows runner
+  (RelWithDebInfo, MSVC 14.51 / SDK 26100 — the production release
+  config) @ this branch: `build` -> build_ok; `unit-tests` ->
+  **100% out of 363** (355 baseline + 8 new portable; the 5
+  WGC/consent-gated members skip by design in session 0 — no real WGC);
+  `selftest` -> selftest_ok (pairing accepted, the media §9.2 handshake
+  accepted + the wrong-key reject rejected, the media keyframe
+  received, 3 media packets).
 - **NO PROTOCOL CHANGE** (the canonical remote_windows.proto is
   UNCHANGED, sha256
   e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c; the
