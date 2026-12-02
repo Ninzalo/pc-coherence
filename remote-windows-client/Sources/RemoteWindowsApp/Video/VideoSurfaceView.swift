@@ -51,22 +51,42 @@ final class VideoSurfaceView: VideoFrameSink {
     /// modal dialog is open (RW-C-007); `nil` when unblocked.
     private var interactionBlocker: ModalInteractionBlockerView?
 
-    /// Minimal fullscreen-quad shader (vertex ID → corner + UV).
+    /// Minimal letterboxed-quad shader (FR-04): the full-quad corners
+    /// are mapped to the ASPECT-FIT rect (a uniform, computed on the
+    /// CPU by the pure `VideoContentScale.aspectFit` transform — the
+    /// same transform that fits fresh frames and the stale frame
+    /// during a resize transition). The fit rect is in DRAWABLE
+    /// PIXELS with a TOP-LEFT origin (Metal texture coordinates).
     private static let mslSource = """
     #include <metal_stdlib>
     using namespace metal;
+
+    struct VideoUniforms {
+        // Fit rect in drawable pixels, top-left origin: x, y, width,
+        // height (the pure aspect-fit letterbox transform, FR-04).
+        float4 fitRectPx;
+        // Drawable size in pixels (width, height).
+        float2 drawablePx;
+    };
 
     struct VSOut {
         float4 position [[position]];
         float2 uv;
     };
 
-    vertex VSOut vs_main(uint vid [[vertex_id]]) {
+    vertex VSOut vs_main(uint vid [[vertex_id]],
+                         constant VideoUniforms& u [[buffer(0)]]) {
         VSOut out;
-        float2 uv = float2(float(vid & 1), float(vid >> 1));
-        out.position = float4(uv * 2.0 - 1.0, 0.0, 1.0);
-        out.position.y = -out.position.y;
-        out.uv = uv;
+        float2 corner = float2(float(vid & 1), float(vid >> 1));
+        // Fit-rect pixel position of this quad corner (top-left
+        // origin) → clip space (NDC y up: the top row of the drawable
+        // is +1).
+        float2 px = float2(u.fitRectPx.x + corner.x * u.fitRectPx.z,
+                           u.fitRectPx.y + corner.y * u.fitRectPx.w);
+        out.position = float4(px.x * (2.0 / u.drawablePx.x) - 1.0,
+                              1.0 - px.y * (2.0 / u.drawablePx.y),
+                              0.0, 1.0);
+        out.uv = corner;
         return out;
     }
 
@@ -76,6 +96,31 @@ final class VideoSurfaceView: VideoFrameSink {
         return tex.sample(s, in.uv);
     }
     """
+
+    /// CPU mirror of the shader's `VideoUniforms` (24 valid bytes:
+    /// float4 + float2 — written into a fresh `MTLBuffer` per frame via
+    /// `makeBuffer(bytes:length:options:)`; the redesigned SDK 27.2
+    /// Metal overlay has no `setBytes`, so the buffer is bound with
+    /// `setVertexBuffers(_:offsets:range:)`).
+    private struct VideoUniforms {
+        var fitRectPx: SIMD4<Float>
+        var drawablePx: SIMD2<Float>
+    }
+
+    /// The LAST decoded frame (task RW-C-011, FR-04 stale-frame
+    /// scaling): retained so a resize transition can re-fit it to the
+    /// NEW content size (`redrawLastFrame`) — the window never shows a
+    /// black flash or the old-size frame stretched. Nil until the
+    /// first frame arrives / on `close`.
+    private var lastPixelBuffer: CVPixelBuffer?
+    /// The last decoded frame's size (physical px).
+    private var lastFrameSize: CGSize = .zero
+    /// Test/inspection surface for the stale-frame path.
+    var hasLastFrame: Bool { lastPixelBuffer != nil }
+    var lastDecodedFrameSize: CGSize { lastFrameSize }
+    /// The window's current content size (points) — the fit transform's
+    /// content input (the capture view IS the content view).
+    var contentPointSize: CGSize { captureView.bounds.size }
 
     /// `title` is the announced window title (host data, rendered as-is;
     /// the caller passes the L10n fallback when the title is empty).
@@ -101,6 +146,12 @@ final class VideoSurfaceView: VideoFrameSink {
             defer: false)
         win.title = title
         win.isReleasedWhenClosed = false
+        // FR-04 (task RW-C-011): the window is full-screenable — the
+        // standard green-button full-screen AND the main window's
+        // "Full Screen" affordance (the AppController applies the
+        // NSWindow enter/exit; the per-window state machine is
+        // `WindowFullScreenState`).
+        win.collectionBehavior.insert(.fullScreenPrimary)
         // No win.center() (RW-C-007): the origin comes from the Host's
         // (DPI-aware) geometry — windows present at their Host-side
         // position, not stacked at the screen center.
@@ -166,21 +217,99 @@ final class VideoSurfaceView: VideoFrameSink {
     }
 
     /// Blit one decoded pixel buffer into the window (main thread).
+    /// FR-04 (task RW-C-011): the buffer is FIRST retained as the
+    /// stale-frame source (the resize transition re-fits it via
+    /// `redrawLastFrame` — no black flash), then rendered with the
+    /// pure aspect-fit letterbox transform into the CURRENT content
+    /// size.
     func present(pixelBuffer: CVPixelBuffer) {
+        lastPixelBuffer = pixelBuffer
+        lastFrameSize = CGSize(width: CVPixelBufferGetWidth(pixelBuffer),
+                               height: CVPixelBufferGetHeight(pixelBuffer))
+        render(pixelBuffer)
+    }
+
+    /// STALE-FRAME SCALING (task RW-C-011, FR-04): re-render the LAST
+    /// decoded frame into the CURRENT content size. The AppController
+    /// calls this on EVERY window resize (`windowDidResize`) — the
+    /// user's local resize AND the host-driven re-track after a
+    /// synchronized resize (the `window_update` path) — so a resize
+    /// transition shows the last frame scaled to the new size
+    /// (aspect-fit, the same pure transform as fresh frames) instead
+    /// of a black flash or the old-size frame. No-op until the first
+    /// frame has arrived (the cleared-black drawable is the honest
+    /// "no frame yet" state).
+    func redrawLastFrame() {
+        if let last = lastPixelBuffer {
+            render(last)
+        }
+    }
+
+    /// Render `pixelBuffer` into the drawable with the aspect-fit
+    /// letterbox transform (FR-04): the pure `VideoContentScale`
+    /// transform maps (decoded frame size, content size) → fit rect in
+    /// content POINTS; here it is converted to drawable PIXELS with a
+    /// TOP-LEFT origin (Metal texture coordinates — AppKit's bottom-
+    /// left points are y-flipped at the drawable edge). The drawable
+    /// is cleared to BLACK so the letterbox bars (and the no-frame
+    /// state) are black, never garbage.
+    private func render(_ pixelBuffer: CVPixelBuffer) {
         guard let commandQueue, let pipelineState,
               let drawable = layer.nextDrawable() else { return }
         guard let texture = makeTexture(from: pixelBuffer) else { return }
 
+        let frameSize = CGSize(width: CVPixelBufferGetWidth(pixelBuffer),
+                               height: CVPixelBufferGetHeight(pixelBuffer))
+        let contentPt = contentPointSize
+        guard let fit = VideoContentScale.aspectFit(frameSize: frameSize,
+                                                    contentSize: contentPt) else {
+            // The content is not laid out (zero-sized) yet: nothing to
+            // fit. The next frame or redraw presents it — never a
+            // distorted one.
+            return
+        }
+        // Content points → drawable pixels (per-axis ratios keep the
+        // rect exact when the drawable size does not divide evenly).
+        let drawablePx = layer.drawableSize
+        let rx = contentPt.width > 0 ? drawablePx.width / contentPt.width : 1
+        let ry = contentPt.height > 0 ? drawablePx.height / contentPt.height : 1
+        var uniforms = VideoUniforms(
+            fitRectPx: SIMD4(Float(fit.fitRect.minX * rx),
+                             Float((contentPt.height - fit.fitRect.maxY) * ry),
+                             Float(fit.fitRect.width * rx),
+                             Float(fit.fitRect.height * ry)),
+            drawablePx: SIMD2(Float(drawablePx.width),
+                              Float(drawablePx.height)))
+        guard let device else { return }
+        let uniformBuffer: (any MTLBuffer)? = withUnsafeBytes(of: &uniforms) {
+            device.makeBuffer(bytes: $0.baseAddress!,
+                              length: MemoryLayout<VideoUniforms>.stride,
+                              options: [])
+        }
+        guard let uniformBuffer else { return }
+
         let commandBuffer = commandQueue.makeCommandBuffer()
         guard let commandBuffer else { return }
         let passDescriptor = MTLRenderPassDescriptor()
-        passDescriptor.colorAttachments[0].loadAction = .dontCare
+        // Black clear: the letterbox bars (and the region outside the
+        // fit rect) are black — the documented fit mode, FR-04.
+        passDescriptor.colorAttachments[0].loadAction = .clear
+        passDescriptor.colorAttachments[0].clearColor = MTLClearColor(
+            red: 0, green: 0, blue: 0, alpha: 1)
         passDescriptor.colorAttachments[0].storeAction = .store
         passDescriptor.colorAttachments[0].texture = drawable.texture
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor)
         else { return }
         encoder.setRenderPipelineState(pipelineState)
         encoder.setFragmentTexture(texture, index: 0)
+        // The fit-rect uniform (vertex buffer 0 — the redesigned SDK
+        // 27.2 Metal overlay exposes the batched
+        // `setVertexBuffers(_:offsets:range:)`, not `setBytes`).
+        encoder.setVertexBuffers([uniformBuffer], offsets: [0], range: 0..<1)
+        // Keep the per-frame uniform buffer alive until the GPU is done
+        // with it (the buffer is a Swift local — the completion handler
+        // is the lifetime bridge).
+        commandBuffer.addCompletedHandler { _ in _ = uniformBuffer }
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
         commandBuffer.present(drawable)
@@ -208,6 +337,10 @@ final class VideoSurfaceView: VideoFrameSink {
         // Capture is disabled before the window goes away (task
         // RW-C-008): no event can outlive the surface.
         onInput = nil
+        // The stale frame goes with the surface (FR-04): release the
+        // retained last decoded pixel buffer.
+        lastPixelBuffer = nil
+        lastFrameSize = .zero
         window.close()
     }
 

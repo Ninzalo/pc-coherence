@@ -1,24 +1,70 @@
 # macOS Client — STATUS
 
-Last updated: 2026-12-02 (RW-C-010 C-POWER power controls UI, FR-08
-client — completes the power story with the host power adapter
-RW-H-015: Sleep + Shut Down controls, each with a CONFIRMATION dialog
-that NAMES the PC (the paired host name, substituted — never
-hardcoded) + warns about the effect (Shut Down: "This will shut down
-the Windows computer. Any unsaved data will be lost." — the honest
-generic warning, since the v0.1.0 host power result carries no
-unsaved-data/warning field; Sleep: "The Windows computer will go to
-sleep."); CANCEL sends NO packet, CONFIRM sends exactly one
-`system_power_request` (the right action SLEEP/SHUTDOWN, fresh
-`request_id` + shared `sequence`); the typed `system_power_result`
-(previously dropped by the `SignalingClient` `default:` branch) is now
-routed paired-only and REPORTED (the host's safe message verbatim)
-with NO auto-retry (one request → one result end to end; the user
-retries explicitly by re-invoking — fresh confirmation + fresh
-request); PAIRED-ONLY (unpaired → controls disabled + no packet, the
-same gate as input/window_action, RW-C-008); merged to main @
-`d0f70e8` (2026-12-02, fast-forward from base `56dc67d`), re-verified
-on the merged revision):
+Last updated: 2026-12-02 (RW-C-011 C-WINDOWS/C-MEDIA window resize +
+full-screen + local scale, FR-04 CLIENT — the client half of the
+synchronized-resize story; the host half is RW-H-020, already on main
+@ `fb7df41`): (1) LOCAL SCALE — the video window is user-resizable; a
+user resize only changes the CLIENT presentation: the decoded frame
+scales to the new content size ASPECT-FIT LETTERBOX (the documented
+fit mode — no distortion, no cropping) via the pure, unit-tested
+`VideoContentScale.aspectFit` transform (frame size + content size →
+fit rect + uniform scale factor), re-run on EVERY resize so the
+transition never shows a black flash or a stretched old-size frame
+(STALE-FRAME SCALING: `VideoSurfaceView` keeps the last decoded
+frame + its size and redraws it fit at the new content size on
+`windowDidResize`); the Host's announced geometry remains the
+window's RESTING size — on `window_update` the existing RW-C-007 path
+re-tracks the NSWindow to the host (DPI-aware) geometry; (2)
+SYNCHRONIZED RESIZE — an explicit "Resize Remote Window" affordance
+sends EXACTLY ONE `resize_request` (window_id + the window's current
+local content size converted to REMOTE physical pixels at the window's
+own DPI scale via `RemoteWindowGeometry.remotePixelSize`, the inverse
+of the RW-C-007 host→client mapping); DEBOUNCED — a continuous resize
+gesture calls `noteLocalResize` per step (records only, SENDS
+NOTHING), the single packet goes out on the commit; one request in
+flight at a time; a same-size re-commit is an honest no-op; the typed
+`resize_ack` (previously dropped by the `SignalingClient` `default:`
+branch — now routed paired-only) carries the APPLIED post-clamp size,
+updated in the local model + surfaced via L10n (the host's clamp-down
+is the honest result; a failed ack reports the host's error code
+verbatim — the v0.1.0 ack has no safe message) with NO auto-retry;
+PAIRED-ONLY (unpaired → disabled + no packet, the RW-C-008 gate) and
+CAPABILITY-GATED (the host must advertise `resize` in its HELLO —
+otherwise the affordance is hidden/disabled and no packet is ever
+sent); the host's subsequent `window_update` re-tracks the window to
+the applied size (existing RW-C-007 path); (3) FULL-SCREEN — per VIDEO
+WINDOW toggle via `WindowFullScreenState` (windowed/entering/fullScreen/
+exiting; a mid-transition toggle is refused; delegate notifications
+are the truth — out-of-band transitions converge the state machine)
+driving AppKit's `toggleFullScreen` — the main control-panel window is
+NEVER full-screened; (4) DPI-aware throughout. The AppKit layer
+(affordances, the NSWindow resize, the CAMetalLayer fit, full-screen)
+is code-reviewed headless (CLT, no display — NOT RUN for pixels);
+model + wire level unit-tested. NO protocol change (the canonical
+`remote_windows.proto` is byte-identical, sha256 `e1875235…` in both
+trees; consumes the existing `resize_request` / `resize_ack` types).
+Committed to `agent/C-WINDOWS/RW-C-011` (base `75c6e56`), PENDING
+fast-forward merge by the INTEGRATION role child (no self-merge):
+`swift build` exit 0 + 1909/1909 Swift checks (22 suites) + probe
+loopback 60/60 decoded / 0 errors. Previous: RW-C-010 C-POWER power
+controls UI, FR-08 client — completes the power story with the host
+power adapter RW-H-015: Sleep + Shut Down controls, each with a
+CONFIRMATION dialog that NAMES the PC (the paired host name,
+substituted — never hardcoded) + warns about the effect (Shut Down:
+"This will shut down the Windows computer. Any unsaved data will be
+lost." — the honest generic warning, since the v0.1.0 host power
+result carries no unsaved-data/warning field; Sleep: "The Windows
+computer will go to sleep."); CANCEL sends NO packet, CONFIRM sends
+exactly one `system_power_request` (the right action SLEEP/SHUTDOWN,
+fresh `request_id` + shared `sequence`); the typed
+`system_power_result` (previously dropped by the `SignalingClient`
+`default:` branch) is now routed paired-only and REPORTED (the host's
+safe message verbatim) with NO auto-retry (one request → one result
+end to end; the user retries explicitly by re-invoking — fresh
+confirmation + fresh request); PAIRED-ONLY (unpaired → controls
+disabled + no packet, the same gate as input/window_action, RW-C-008);
+merged to main @ `d0f70e8` (2026-12-02, fast-forward from base
+`56dc67d`), re-verified on the merged revision):
 `swift build` exit 0 + 1707/1707 Swift checks (21 suites) + probe
 loopback 60/60 decoded. Previous: RW-C-009 C-INPUT input-pipeline
 shortcut adaptation, FR-08 8.1 — the input story is complete: while a

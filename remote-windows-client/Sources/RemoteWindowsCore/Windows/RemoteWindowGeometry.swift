@@ -51,4 +51,31 @@ public struct RemoteWindowGeometry: Equatable {
         return RemoteWindowGeometry(origin: origin,
                                     size: CGSize(width: width, height: height))
     }
+
+    /// The INVERSE of `fromRecord`'s size mapping (task RW-C-011,
+    /// FR-04 client — synchronized resize): a requested CLIENT content
+    /// size in POINTS → the requested REMOTE client-area size in
+    /// PHYSICAL PIXELS, at the window's own DPI scale (the same scale
+    /// `fromRecord` divides by: `physical = points × dpi/100`, rounded
+    /// to whole pixels, floored at 1). This is the DPI-aware conversion
+    /// the `resize_request`'s `clientWidthPx` / `clientHeightPx` need
+    /// (the host treats them as the remote window's client-area size in
+    /// physical pixels, RW-H-020).
+    ///
+    /// Returns `nil` for a non-positive client size or an out-of-wire-
+    /// bounds DPI scale (the host would reject the request anyway —
+    /// the honest failure is surfaced, not a clipped value).
+    public static func remotePixelSize(forClientSize clientSize: CGSize,
+                                       record: RemoteWindowRecord)
+        -> (widthPx: UInt32, heightPx: UInt32)? {
+        guard clientSize.width > 0, clientSize.height > 0 else { return nil }
+        // Mirror `fromRecord`: a 0 (absent) scale means 100 percent.
+        let percent = record.dpiScalePercent == 0 ? 100 : record.dpiScalePercent
+        guard percent >= 1, percent <= 1000 else { return nil }
+        let scale = CGFloat(percent) / 100.0
+        let width = max(1, Int((clientSize.width * scale).rounded()))
+        let height = max(1, Int((clientSize.height * scale).rounded()))
+        guard width < Int(UInt32.max), height < Int(UInt32.max) else { return nil }
+        return (UInt32(width), UInt32(height))
+    }
 }

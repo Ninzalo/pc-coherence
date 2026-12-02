@@ -102,6 +102,29 @@ final class AppController: NSObject, NSWindowDelegate,
     private var shutDownButton: NSButton!
     private var powerStatusLabel: NSTextField!
 
+    // Synchronized resize + local scale + full-screen (task RW-C-011,
+    // role C-WINDOWS/C-MEDIA, FR-04 client; host half RW-H-020): the
+    // model is `RemoteWindowResizeController` (paired-only + RESIZE
+    // capability gate; DEBOUNCE — noteLocalResize never sends, one
+    // commit = one resize_request; the typed resize_ack's applied
+    // post-clamp size is reported, no auto-retry); per-window full-
+    // screen state machines (`WindowFullScreenState` — the toggle
+    // decision; the NSWindow enter/exit is applied here); and the
+    // "Remote Window Size" section (the "Resize Remote Window" +
+    // "Full Screen" affordances). The video windows themselves are
+    // user-resizable (the `VideoSurfaceView` style mask, RW-C-003) and
+    // scale the decoded frame to the content size ASPECT-FIT LETTERBOX
+    // (the pure `VideoContentScale` transform; stale-frame scaling on
+    // every resize via `redrawLastFrame`). The Host's announced
+    // geometry stays the window's RESTING size (the RW-C-007
+    // re-announce / window_update path re-tracks the NSWindow).
+    private var resizeModel: RemoteWindowResizeController!
+    private var fullScreenState: [String: WindowFullScreenState] = [:]
+    private var videoSizeSection: NSStackView!
+    private var resizeButton: NSButton!
+    private var fullscreenButton: NSButton!
+    private var videoSizeStatusLabel: NSTextField!
+
     private static let catalogNameColumnID = NSUserInterfaceItemIdentifier("catalog.name")
     private static let catalogStatusColumnID = NSUserInterfaceItemIdentifier("catalog.status")
 
@@ -115,6 +138,7 @@ final class AppController: NSObject, NSWindowDelegate,
             config: .init(appVersion: AppController.clientVersion))
         self.client = wiredClient
         self.powerModel = PowerControlModel(client: wiredClient)
+        self.resizeModel = RemoteWindowResizeController(client: wiredClient)
         self.shortcutsModel = KeyboardShortcutsSettingsModel(
             preferences: preferences, store: CustomShortcutStore())
         super.init()
@@ -162,6 +186,11 @@ final class AppController: NSObject, NSWindowDelegate,
         wiredClient.onSystemPowerResult = { [weak self] result in
             DispatchQueue.main.async {
                 self?.handleSystemPowerResult(result)
+            }
+        }
+        wiredClient.onResizeAck = { [weak self] ack in
+            DispatchQueue.main.async {
+                self?.handleResizeAck(ack)
             }
         }
     }
@@ -242,6 +271,14 @@ final class AppController: NSObject, NSWindowDelegate,
         // Code-reviewed AppKit (headless CLT, no display).
         let powerSection = makePowerSection()
 
+        // Remote Window Size section (task RW-C-011, FR-04 client):
+        // "Resize Remote Window" (the debounced synchronized
+        // resize_request) + "Full Screen" (per-video-window toggle) +
+        // the applied-size / status line. Hidden until paired AND a
+        // remote window is presented. Code-reviewed AppKit (headless
+        // CLT, no display).
+        let videoSizeSection = makeVideoSizeSection()
+
         // Keyboard Shortcuts section (RW-C-004): hidden until the user
         // opens it from the toggle button (plan §6.1: Settings →
         // Keyboard Shortcuts).
@@ -256,7 +293,7 @@ final class AppController: NSObject, NSWindowDelegate,
         shortcutsSection.isHidden = true
 
         [title, version, hostRow, codeRow, stateLabel, hostNameLabel,
-         mediaStatusLabel, windowStatusLabel, powerSection,
+         mediaStatusLabel, windowStatusLabel, powerSection, videoSizeSection,
          shortcutsToggleButton,
          shortcutsSection, catalogSection]
             .forEach { stack.addArrangedSubview($0) }
@@ -360,6 +397,39 @@ final class AppController: NSObject, NSWindowDelegate,
         section.spacing = 4
         section.isHidden = true
         powerSection = section
+        return section
+    }
+
+    // MARK: Remote Window Size section (task RW-C-011, FR-04 client)
+
+    /// "Remote Window Size" header + hint + the two affordances
+    /// ("Resize Remote Window" + "Full Screen") + the status line
+    /// (the applied post-clamp size / resize state / full-screen
+    /// availability). HIDDEN while unpaired or while no remote window
+    /// is presented (`refreshVideoSizeUI`); the resize button is
+    /// additionally gated on the Host's RESIZE capability (RW-H-020 —
+    /// without it, NO packet is ever sent, the model is the backstop).
+    /// Code-reviewed AppKit (headless CLT, no display).
+    private func makeVideoSizeSection() -> NSStackView {
+        let headerLabel = makeLabel(L10n.t("video.resize.title"), bold: true)
+        let hintLabel = makeLabel(L10n.t("video.resize.hint"))
+        hintLabel.textColor = .secondaryLabelColor
+        resizeButton = makeButton(L10n.t("video.resize.button"),
+                                  action: #selector(resizeRemoteWindowAction))
+        fullscreenButton = makeButton(L10n.t("video.fullscreen.button"),
+                                      action: #selector(fullscreenAction))
+        let buttonsRow = NSStackView(views: [resizeButton, fullscreenButton])
+        buttonsRow.orientation = .horizontal
+        buttonsRow.spacing = 8
+        videoSizeStatusLabel = makeLabel("")
+        videoSizeStatusLabel.textColor = .secondaryLabelColor
+        let section = NSStackView(views: [headerLabel, hintLabel, buttonsRow,
+                                          videoSizeStatusLabel])
+        section.orientation = .vertical
+        section.alignment = .leading
+        section.spacing = 4
+        section.isHidden = true
+        videoSizeSection = section
         return section
     }
 
@@ -493,6 +563,156 @@ final class AppController: NSObject, NSWindowDelegate,
         }
     }
 
+    // MARK: Synchronized resize + full-screen actions (task RW-C-011,
+    // FR-04 client)
+
+    /// The TARGET video window for the size affordances: the KEY video
+    /// window (the user's focus is on it), else the first VISIBLE video
+    /// window (windowID order — deterministic). The main application
+    /// window is never a target (it is the control panel, not a
+    /// presentation surface).
+    private func targetVideoWindow() -> (windowID: String, window: NSWindow)? {
+        if let key = NSApp.keyWindow,
+           let surface = surfaces.values.first(where: { $0.window === key }) {
+            return (surface.windowID, key)
+        }
+        for windowID in surfaces.keys.sorted() {
+            guard let surface = surfaces[windowID],
+                  surface.window.isVisible else { continue }
+            return (windowID, surface.window)
+        }
+        return nil
+    }
+
+    /// "Resize Remote Window" (the synchronized resize, FR-04): send
+    /// the DEBOUNCED `resize_request` for the target video window — its
+    /// CURRENT local content size (points) converted to the Host's
+    /// physical pixels at the window's own DPI scale (the inverse of
+    /// the RW-C-007 mapping; the continuous drag only NOTED sizes via
+    /// `windowDidResize` → `noteLocalResize` — no per-pixel packets).
+    /// The Host resizes the remote window (SIZE-only, clamped,
+    /// RW-H-020), acks with the APPLIED size (reported below), and its
+    /// subsequent `window_update` re-announces the new geometry — the
+    /// existing RW-C-007 path re-tracks the window (the new resting
+    /// size). Gated outcomes (unpaired / no RESIZE capability / in
+    /// flight / unchanged size) are surfaced, never silent (rule 6).
+    @objc private func resizeRemoteWindowAction() {
+        guard let (windowID, window) = targetVideoWindow(),
+              let record = windowGraph.record(for: windowID) else {
+            videoSizeStatusLabel.stringValue = L10n.t("video.resize.unavailable")
+            NSSound.beep()
+            return
+        }
+        // The window's current CONTENT size (points) — the local
+        // (user-resized) size the Host is being asked to match.
+        let size = window.contentRect(forFrameRect: window.frame).size
+        resizeModel.noteLocalResize(size, for: windowID)
+        switch resizeModel.commitResize(for: windowID, record: record, size: size) {
+        case .sent:
+            videoSizeStatusLabel.stringValue = resizeModel.statusText()
+        case .gated:
+            videoSizeStatusLabel.stringValue = L10n.t("video.resize.unavailable")
+            NSSound.beep()
+        case .inFlight:
+            // A request is already in flight: the pending status is
+            // the honest state (no duplicate request).
+            videoSizeStatusLabel.stringValue = resizeModel.statusText()
+            NSSound.beep()
+        case .unchanged:
+            // Same size as the last committed request: an honest no-op
+            // (the debounce tail) — show the last reported state.
+            videoSizeStatusLabel.stringValue = resizeModel.statusText()
+        case .invalidSize:
+            videoSizeStatusLabel.stringValue = L10n.t("video.resize.unavailable")
+            NSSound.beep()
+        }
+    }
+
+    /// "Full Screen" / "Exit Full Screen" (FR-04): toggle full-screen
+    /// for the TARGET video window (the NSWindow toggle —
+    /// code-reviewed headless; the redesigned SDK 27.2 AppKit exposes
+    /// only `toggleFullScreen(_:)` — `enterFullScreen`/`exitFullScreen`
+    /// were removed — so the single toggle call performs the direction
+    /// the model decided). DOCUMENTED SCOPE: per video window — each
+    /// remote window toggles independently and the video fills the
+    /// screen (still aspect-fit letterboxed — the
+    /// `VideoContentScale` transform, never stretched); the main
+    /// application window is never full-screened. The per-window
+    /// `WindowFullScreenState` machine decides enter/exit (windowed →
+    /// enter; fullScreen → exit; a mid-transition window REFUSES a new
+    /// command — the beep is the honest "already moving").
+    @objc private func fullscreenAction() {
+        guard let (windowID, window) = targetVideoWindow() else {
+            videoSizeStatusLabel.stringValue =
+                L10n.t("video.fullscreen.unavailable")
+            NSSound.beep()
+            return
+        }
+        let state = fullScreenState[windowID] ?? {
+            let fresh = WindowFullScreenState()
+            fullScreenState[windowID] = fresh
+            return fresh
+        }()
+        guard state.toggleDecision() != nil else {
+            // A full-screen transition is already in progress: no new
+            // command (surface it, do not queue a second transition).
+            NSSound.beep()
+            return
+        }
+        // The model's decision (enter/exit) is the GATE; the toggle
+        // performs it (AppKit toggles the window's actual direction —
+        // the delegate notifications then confirm the model's state).
+        window.toggleFullScreen(nil)
+        videoSizeStatusLabel.stringValue = ""
+    }
+
+    /// Host `resize_ack` (the typed reply to our `resize_request`;
+    /// previously dropped by the `SignalingClient`'s `default:`
+    /// branch): apply it to the model + report the APPLIED (post-clamp)
+    /// size in the status line (a clamp-down is the honest result —
+    /// the Host may have applied a smaller size than requested). NO
+    /// auto-retry: a failure is reported; the user retries by
+    /// re-invoking the affordance (a fresh commit with the current
+    /// size). The Host's subsequent `window_update` re-announces the
+    /// new geometry — the existing RW-C-007 path re-tracks the window
+    /// to the applied size (the new resting size); this handler does
+    /// NOT resize the local NSWindow itself (one writer: the
+    /// geometry-tracking path).
+    private func handleResizeAck(_ ack: ResizeAck) {
+        guard client.state == .paired else { return }
+        resizeModel.applyAck(ack)
+        videoSizeStatusLabel.stringValue = resizeModel.statusText()
+        if !ack.ok {
+            NSSound.beep()
+        }
+        refreshVideoSizeUI()
+    }
+
+    /// Refresh the "Remote Window Size" section (task RW-C-011):
+    /// visible iff PAIRED + at least one video window is presented;
+    /// the resize button enabled iff the model's gate holds (paired +
+    /// the Host advertised RESIZE) and no request is in flight; the
+    /// full-screen button's title/state follow the TARGET window's
+    /// `WindowFullScreenState`.
+    private func refreshVideoSizeUI() {
+        let paired = client.state == .paired
+        let visible = paired && !surfaces.isEmpty
+        videoSizeSection.isHidden = !visible
+        guard visible else { return }
+        resizeButton.isEnabled = resizeModel.controlsEnabled
+            && !resizeModel.isInFlight
+        if let (windowID, _) = targetVideoWindow(),
+           let state = fullScreenState[windowID] {
+            fullscreenButton.isEnabled = state.toggleDecision() != nil
+            fullscreenButton.title = state.isFullScreen
+                ? L10n.t("video.fullscreen.exitButton")
+                : L10n.t("video.fullscreen.button")
+        } else {
+            fullscreenButton.isEnabled = false
+            fullscreenButton.title = L10n.t("video.fullscreen.button")
+        }
+    }
+
     /// Accepts `host` or `host:port` (port 1...65535; default 47987).
     static func parseHostAddress(_ raw: String) -> (host: String, port: Int)? {
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
@@ -527,6 +747,13 @@ final class AppController: NSObject, NSWindowDelegate,
             // FR-07/8.1: connection loss → reset tracked key state so
             // a key cannot remain logically pressed.
             shortcutsModel.service.reset()
+            // FR-04 (task RW-C-011): resize state + per-window full-
+            // screen state go with the session (the same hygiene as
+            // the power / dismissal state) — no pending resize
+            // request or full-screen state survives a re-pairing.
+            resizeModel.reset()
+            fullScreenState.removeAll()
+            videoSizeStatusLabel.stringValue = ""
         }
         stateLabel.stringValue = statusText(for: state)
         hostNameLabel.stringValue = client.hostName.map {
@@ -547,6 +774,7 @@ final class AppController: NSObject, NSWindowDelegate,
         shutDownButton.isEnabled = paired
         syncMediaChannel()
         refreshCatalogUI()
+        refreshVideoSizeUI()
     }
 
     private func statusText(for state: SignalingState) -> String {
@@ -760,6 +988,11 @@ final class AppController: NSObject, NSWindowDelegate,
         // RW-C-008): no pending request survives a re-pairing.
         dismissal.reset()
         setWindowStatus("", for: nil)
+        // FR-04 (task RW-C-011): resize state + per-window full-screen
+        // state go with the session too (this is the unpairing point
+        // for EVERY exit from paired — disconnect, reject, lock).
+        resizeModel.reset()
+        fullScreenState.removeAll()
         surfaces.removeAll()
     }
 
@@ -866,10 +1099,15 @@ final class AppController: NSObject, NSWindowDelegate,
                 self?.routeInput(from: id, input: input)
             }
             surface.window.delegate = self
+            // FR-04 (task RW-C-011): the per-window full-screen state
+            // machine (the toggle decision; the AppController feeds it
+            // the NSWindow full-screen delegate notifications).
+            fullScreenState[id] = WindowFullScreenState()
             surfaces[announce.windowID] = surface
             pipeline.register(windowID: announce.windowID, surface: surface)
         }
         applyPresentationPlan()
+        refreshVideoSizeUI()
     }
 
     /// `window_update` (control kind, RW-C-007): a live PARTIAL field
@@ -927,8 +1165,12 @@ final class AppController: NSObject, NSWindowDelegate,
             statusWindowID = nil
         }
         surfaces.removeValue(forKey: remove.windowID)
+        // FR-04 (task RW-C-011): the window's full-screen state goes
+        // with the window it describes.
+        fullScreenState.removeValue(forKey: remove.windowID)
         pipeline.remove(windowID: remove.windowID) // closes the NSWindow
         applyPresentationPlan()
+        refreshVideoSizeUI()
     }
 
     /// Apply the relationship graph's presentation plan to the video
@@ -1148,6 +1390,72 @@ final class AppController: NSObject, NSWindowDelegate,
     /// "reset outstanding key state on focus loss or connection loss").
     func windowDidResignKey(_ notification: Notification) {
         shortcutsModel.service.reset()
+    }
+
+    /// Window resize — user drag OR host-driven re-track (task
+    /// RW-C-011, FR-04 client). TWO effects, both main-thread:
+    /// 1. STALE-FRAME SCALING: re-fit the LAST decoded frame to the
+    ///    NEW content size (`redrawLastFrame` — the aspect-fit pure
+    ///    transform, the same one fresh frames use). This is what keeps
+    ///    a resize transition from showing a black flash or the
+    ///    old-size frame stretched, while new host frames are still in
+    ///    flight (between a synchronized resize and the
+    ///    Host's re-announced geometry / new frames).
+    /// 2. DEBOUNCE: note the new LOCAL size in the resize model —
+    ///    NOTHING is sent. The Host is only resized by the explicit
+    ///    commit (the "Resize Remote Window" affordance). The Host's
+    ///    announced geometry stays the window's RESTING size: the next
+    ///    host re-announce / `window_update` re-tracks the window to
+    ///    the Host size (the existing RW-C-007 path).
+    func windowDidResize(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow,
+              let surface = surfaces.values.first(where: { $0.window === win })
+        else { return } // the main app window: nothing to scale/note
+        surface.redrawLastFrame()
+        resizeModel.noteLocalResize(win.contentRect(forFrameRect: win.frame).size,
+                                    for: surface.windowID)
+    }
+
+    // MARK: Full-screen lifecycle (task RW-C-011, FR-04 client)
+
+    /// The NSWindow full-screen delegate notifications feed the
+    /// per-window `WindowFullScreenState` machine (the toggle decision
+    /// — the AppKit enter/exit is what triggered these) and keep the
+    /// "Full Screen" / "Exit Full Screen" affordance in sync. Only the
+    /// VIDEO windows reach these methods' effect (the main window's
+    /// full-screening is disabled by its style mask — it has no
+    /// `.resizable`, so AppKit offers no full-screen for it).
+    private func fullScreenState(for window: NSWindow) -> WindowFullScreenState? {
+        surfaces.values.first { $0.window === window }
+            .flatMap { fullScreenState[$0.windowID] }
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow,
+              let state = fullScreenState(for: win) else { return }
+        state.willEnterFullScreen()
+        refreshVideoSizeUI()
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow,
+              let state = fullScreenState(for: win) else { return }
+        state.didEnterFullScreen()
+        refreshVideoSizeUI()
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow,
+              let state = fullScreenState(for: win) else { return }
+        state.willExitFullScreen()
+        refreshVideoSizeUI()
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow,
+              let state = fullScreenState(for: win) else { return }
+        state.didExitFullScreen()
+        refreshVideoSizeUI()
     }
 
     // MARK: View helpers

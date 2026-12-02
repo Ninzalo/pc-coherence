@@ -145,6 +145,15 @@ public final class SignalingClient {
     /// keeps it visible until the authoritative `window_remove`.
     /// Same delivery contract as `onCatalog`.
     public var onWindowActionResult: ((WindowActionResult) -> Void)?
+    /// Host `resize_ack` (control kind, paired-only): the typed reply
+    /// to a `resize_request` this client sent (`sendResizeRequest`,
+    /// task RW-C-011; host RW-H-020) — `ok` + the APPLIED (post-clamp)
+    /// size in physical pixels, or a failure error code (the v0.1.0 ack
+    /// carries no safe message). Previously dropped by the `default:`
+    /// branch. One request → at most one ack; the caller (AppController
+    /// / `RemoteWindowResizeController`) reports it — no auto-retry.
+    /// Same delivery contract as `onCatalog`.
+    public var onResizeAck: ((ResizeAck) -> Void)?
     /// Host `system_power_result` (control kind, paired-only): the typed
     /// reply to a `system_power_request` this client sent
     /// (`sendSystemPowerRequest`, task RW-C-010; host RW-H-015) — state
@@ -334,6 +343,33 @@ public final class SignalingClient {
         }
     }
 
+    // MARK: Synchronized resize (task RW-C-011, FR-04 client; host RW-H-020)
+
+    /// Send a synchronized resize request for a remote window (FR-04:
+    /// the Host resizes the remote window — SIZE-only, clamped — and
+    /// answers with a typed `resize_ack` carrying the applied size,
+    /// routed to `onResizeAck`). PAIRED-ONLY — unpaired sends nothing
+    /// and returns `false` (the same gate as input / window_action,
+    /// RW-C-008; the `RemoteWindowResizeController`'s capability gate —
+    /// the Host must have advertised `resize` in its HELLO — is applied
+    /// by the caller). Carries a fresh `request_id` + the shared
+    /// per-connection `sequence` (both required per PROTOCOL §3 for
+    /// resize_request — the same counter as input_event /
+    /// window_action / system_power_request). NO auto-retry: one
+    /// request → at most one ack; a failure is reported, never
+    /// resent.
+    @discardableResult
+    public func sendResizeRequest(_ request: ResizeRequest) -> Bool {
+        return withSyncResult {
+            guard _state == .paired else { return false }
+            sendEnvelope(Envelope(kind: .resizeRequest,
+                                  requestID: nextRequestID(),
+                                  sequence: nextSequence(),
+                                  payload: .resizeRequest(request)))
+            return true
+        }
+    }
+
     // MARK: Power (task RW-C-010, FR-08 client; host RW-H-015)
 
     /// Send a system power request (SLEEP or SHUTDOWN — the only two
@@ -503,6 +539,16 @@ public final class SignalingClient {
                     self?.onWindowActionResult?(result)
                 }
             }
+        case .resizeAck(let ack):
+            // Typed reply to a `resize_request` this client sent
+            // (task RW-C-011; host RW-H-020). Paired-only, like the
+            // other control-result kinds — previously dropped by the
+            // `default:` branch.
+            if _state == .paired {
+                pendingCallbacks.append { [weak self] in
+                    self?.onResizeAck?(ack)
+                }
+            }
         case .heartbeat:
             break // liveness only; last activity already updated
         case .systemPowerResult(let result):
@@ -516,7 +562,7 @@ public final class SignalingClient {
                 }
             }
         default:
-            break // other kinds (resize_ack, stream_status, ...) are later tasks
+            break // other kinds (stream_status, ...) are later tasks
         }
     }
 
