@@ -203,7 +203,7 @@ services, telemetry, or external endpoints. The media re-connection
 
 - **Automated (code-level, headless):** host 317/317 CTest (macOS,
   RelWithDebInfo verified) + Windows runner suites; client
-  `RemoteWindowsAppTests` (2,342 checks) incl. the media auto-reconnect
+  `RemoteWindowsAppTests` (2,317 checks) incl. the media auto-reconnect
   loopback tests (fake transport on 127.0.0.1 — no real network) and the
   probe loopback decode (60 frames / 0 errors). The frame-rate service
   tests use a FAKE capture/encode AU feed (no real WGC).

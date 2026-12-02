@@ -124,9 +124,42 @@ The host tree is UNCHANGED (client-only — the host suite was NOT
 re-run). The canonical protocol is UNCHANGED (sha256
 e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c —
 the client's pinned snapshot matches). No secrets committed (only
-synthetic derived values in tests). NOT MERGED — on branch
-`agent/C-MEDIA/RW-C-015` (base main @ `80e8337`); a separate
-INTEGRATION child merges. Previous: 2026-12-02 (RW-C-014 C-SEC Keychain pairing-secret
+synthetic derived values in tests). MERGED to main @ `99d8f89`
+(FF-merge from base main @ `80e8337`; independent INTEGRATION
+re-verify at the EXACT branch head AND the MERGED revision: `swift
+build` exit 0 + `swift run RemoteWindowsAppTests` 2317/2317 (25
+suites, 0 failures — two consecutive green runs at the branch head,
+a third green at the merged head) + `swift run RemoteWindowsMediaProbe
+--loopback` 60 decoded / 0 errors. Review findings: client-tree only
+(11 files, all under remote-windows-client/ — 0 diff lines under
+remote-windows-host/ or protocol/); no protocol change (canonical
+sha256 e1875235… unchanged); NO-REPAIR invariant holds (the session
+key is derived ONCE at pairing and reused for every re-handshake —
+the fake server observes the IDENTICAL 32-byte 9.2 MAC on connection
+2 as on connection 1, and the session stays paired through the
+incident; NO re-pairing, no code re-entry; unauthenticated
+re-connections are still rejected by the host); STREAM-STATE RESET
+verified (FRESH MediaStreamState per (re)connect — the re-connection's
+per-window packet_counter == 1 after one packet, restarted at 0, NOT
+continued from 3, matching the host's per-Conn reset; the 8-byte GCM
+nonce prefix re-derived; known windows re-registered;
+resetDecoders() installs fresh VT sessions with the sinks retained);
+STARTS-ON-KEYFRAME verified with REAL H.264 through the production
+pipeline (exactly ONE frame decoded after the drop — the keyframe;
+the mid-GOP P is counted in decodeErrorCount, never a crash, FR-13);
+BOUNDED + HONEST verified (the exact backoff sequence [1000, 2000,
+4000, 8000, 8000] ms asserted, at most 5 attempts per drop incident,
+then the honest .mediaLost — no further retry scheduled; a healthy
+re-open restarts the budget; unpaired → .idle, stop() cancels the
+pending retry); NO-TWO-CONNECTIONS (the old channel is closed BEFORE
+the new one exists; the client relies on the host's one-per-session
+supersession, RW-H-023); the decode-resolution CORRECTNESS FIX is
+real + correct (a late VT completion after resetDecoders() settles on
+the FED session, not a by-windowID re-lookup); the tests are real
+(fake in-test transport on 127.0.0.1, no real network, no GUI
+launch — the AppKit layer is code-reviewed headless); no secrets
+(only synthetic derived values in tests); PERFORMANCE.md §7 check
+count corrected to the actual 2317). Previous: 2026-12-02 (RW-C-014 C-SEC Keychain pairing-secret
 persistence, FR-10 / Stage-11 security — the CLIENT half): (1) PAIRING
 ASSESSMENT (read-only; NO protocol change — the canonical
 `remote_windows.proto` is byte-identical, sha256
