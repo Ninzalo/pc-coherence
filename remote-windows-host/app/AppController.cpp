@@ -37,6 +37,7 @@
 #include "core/input_router.hpp"
 #include "core/power_service.hpp"
 #include "core/window_control.hpp"
+#include "core/resize_service.hpp"
 #include "core/window_registry.hpp"
 #include "media/aead_cng.hpp"
 #include "win32/catalog/StartMenuSource.hpp"
@@ -47,6 +48,7 @@
 #include "win32/power/Win32PowerAction.hpp"
 #include "win32/power/Win32PrivilegeChecker.hpp"
 #include "win32/windows/Win32WindowControl.hpp"
+#include "win32/windows/Win32WindowResize.hpp"
 #include "win32/windows/Win32WindowSource.hpp"
 #endif
 
@@ -633,6 +635,23 @@ int AppController::runGui(const Options& opts) {
                                            &window_control,
                                            &session_stopper);
   services.window = &window_service;
+  // RW-H-020 (FR-04 host): paired-client RESIZE handling. The portable
+  // service (core/resize_service.hpp) resolves window_id -> live
+  // registry record (never a wild handle; unknown -> typed
+  // not_found), clamps the requested size to the documented sane
+  // bounds (the window's minimum tracking size / the containing
+  // monitor's work area, via the seam), and resizes through the Win32
+  // seam (SetWindowPos SIZE only — SWP_NOMOVE: the window's position
+  // is NOT changed; no z-order change, no activation). The registry's
+  // EXISTING geometry-change detection (WinEvent LOCATIONCHANGE + the
+  // 2 s reconciliation scan, RW-H-017) then re-announces the new
+  // geometry to the paired clients. Declared after window_registry
+  // (its source of truth); local destruction order keeps the registry
+  // + adapter alive while the handler references the service.
+  win32::Win32WindowResize window_resize;
+  core::WindowResizeService resize_service(&window_registry,
+                                           &window_resize);
+  services.resize = &resize_service;
   media::AeadCng media_aead;
   win32::Win32WindowSource window_source;
   ProductionWindowSink window_sink;

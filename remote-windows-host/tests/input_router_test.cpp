@@ -14,7 +14,8 @@
 //   - SessionAuth dispatch: unpaired input_event DENIED by the drop,
 //     paired input_event routed (no typed result kind on the wire in
 //     schema v0.1.0 — the reply stays empty in both states)
-//   - HELLO capability honesty: INPUT re-advertised, RESIZE still absent
+//   - HELLO capability honesty: INPUT + RESIZE advertised (both
+//     handled: RW-H-018 / RW-H-020)
 
 #include <gtest/gtest.h>
 
@@ -502,7 +503,7 @@ TEST(InputSessionDispatch, PairedInputEventIsRouted) {
   EXPECT_EQ(h.sink.actions[2].vk, 0x45);
 }
 
-TEST(InputSessionDispatch, HelloAdvertisesInputButNotResize) {
+TEST(InputSessionDispatch, HelloAdvertisesInputAndResize) {
   InputHarness h;
   const auto replies = h.session->handle(h.hello());
   ASSERT_FALSE(replies.empty());
@@ -519,6 +520,6 @@ TEST(InputSessionDispatch, HelloAdvertisesInputButNotResize) {
       std::find(hello->capabilities.begin(), hello->capabilities.end(),
                 proto::Capability::MULTI_WINDOW) != hello->capabilities.end();
   EXPECT_TRUE(has_input);      // RW-H-018: input is now handled (real)
-  EXPECT_FALSE(has_resize);    // T10: resize_request still not_implemented
+  EXPECT_TRUE(has_resize);     // RW-H-020: resize_request is now handled
   EXPECT_TRUE(has_multi);      // unchanged (RW-H-017)
 }

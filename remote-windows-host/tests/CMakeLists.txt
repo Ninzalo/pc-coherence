@@ -16,6 +16,7 @@ set(RWH_TESTS
   input_test
   input_router_test
   window_action_test
+  resize_service_test
   pairing_test
   power_policy_test
   power_adapter_test
@@ -42,7 +43,14 @@ set(RWH_TESTS
 # request dispatch (unpaired window_action denied with the typed
 # result; paired window_action executed through the fake IWindowControl
 # + ICaptureSessionStopper seams with the registry-resolved target) is
-# testable on any host. media_server_test compiles the
+# testable on any host. resize_service_test (RW-H-020, FR-04 host)
+# compiles the same app-layer session state machine + the window
+# lifecycle emitter so the REAL request dispatch (unpaired
+# resize_request denied typed; paired resize_request executed through
+# the fake IWindowResizeControl seam with the registry-resolved
+# target, clamped to the documented bounds; the registry's geometry
+# change re-announced to the paired client) is testable on any host.
+# media_server_test compiles the
 # portable app-layer media stores (RW-H-014: PairedKeyStore +
 # LatestFrameStore).
 # media_key_lifecycle_test (T2-DEBUG-1) compiles the portable app-layer
@@ -56,6 +64,9 @@ set(input_router_test_sources
     ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp)
 set(window_action_test_sources
     ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp)
+set(resize_service_test_sources
+    ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp
+    ../app/window_emitter.cpp)
 set(media_server_test_sources
     ../app/PairedKeyStore.cpp ../app/LatestFrameStore.cpp)
 set(window_emission_test_sources
@@ -240,6 +251,34 @@ if(WIN32)
     Threads::Threads
     user32)
   gtest_discover_tests(win32_window_control_smoke_test DISCOVERY_TIMEOUT 30)
+endif()
+
+# Win32 window-resize adapter smoke test (RW-H-020, H-WINDOWS, plan
+# FR-04 host half). Created ONLY on Windows: win32/windows/
+# Win32WindowResize.cpp (and this test) must NOT compile on macOS.
+# SAFETY: construct-only — asserts the SetWindowPos parameter build
+# for a resize (SIZE ONLY: SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+# width/height passthrough, current position carried + ignored under
+# SWP_NOMOVE) and that malformed handle tokens fail the parse BEFORE
+# any Win32 call (querySizeBounds / resizeWindow fed ONLY malformed
+# tokens — never a valid one, which would resize a REAL window in the
+# user's session). The real execution path (SetWindowPos on a live
+# window) is NOT RUN by the test suite (production path of the
+# interactive-session host); the portable logic over a fake seam is
+# covered by resize_service_test, and the real programmatic-resize
+# DETECTION (the registry picks up the new geometry) is covered
+# hermetically on the test process's OWN window by
+# win32_windows_registry_test.
+if(WIN32)
+  add_executable(win32_window_resize_smoke_test
+    win32_window_resize_smoke_test.cpp)
+  target_link_libraries(win32_window_resize_smoke_test PRIVATE
+    rwh_win32_windows
+    GTest::gtest
+    GTest::gtest_main
+    Threads::Threads
+    user32)
+  gtest_discover_tests(win32_window_resize_smoke_test DISCOVERY_TIMEOUT 30)
 endif()
 
 # Win32 production-path media integration test (RW-H-014, H-FOUND).

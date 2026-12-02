@@ -1,0 +1,108 @@
+
+// RW-H-020 (H-WINDOWS, plan FR-04 host half): the Win32 window-resize
+// adapter. See Win32WindowResize.hpp for the documented SIZE-ONLY
+// contract (SetWindowPos SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE),
+// the bounds queries, the scoping, and the SAFETY contract (the unit
+// tests only ever feed malformed tokens / construct-only helpers —
+// no real window resize ever reaches the user's interactive session
+// from the test suite).
+
+#include "win32/windows/Win32WindowResize.hpp"
+
+#ifndef _WIN32
+#error "Win32WindowResize is a Windows-only adapter (rwh_win32_windows)"
+#endif
+
+namespace remotewindows::win32 {
+
+namespace {
+
+// Decodes the registry's opaque handle token ("0x1A2B" — the format
+// HwndKeyImpl in Win32WindowSource.cpp emits) back to an HWND. Returns
+// nullptr for malformed tokens (including the empty string) — never a
+// wild handle. (Same parser as win32/windows/Win32WindowControl.cpp's
+// and win32/input/Win32SendInput.cpp's; each Win32 target keeps a
+// local copy so no cross-target dependency is introduced — the token
+// format is an implementation detail of HwndKeyImpl, documented
+// there.)
+HWND HwndFromKey(const std::string& hwnd_key) {
+  if (hwnd_key.size() < 3 || hwnd_key[0] != '0' ||
+      (hwnd_key[1] != 'x' && hwnd_key[1] != 'X'))
+    return nullptr;
+  char* end = nullptr;
+  const unsigned long long value =
+      std::strtoull(hwnd_key.c_str() + 2, &end, 16);
+  if (end == hwnd_key.c_str() + 2 || *end != '\0') return nullptr;
+  return reinterpret_cast<HWND>(static_cast<ULONG_PTR>(value));
+}
+
+}  // namespace
+
+bool Win32WindowResize::buildResizePos(int cur_x, int cur_y,
+                                       uint32_t width_px, uint32_t height_px,
+                                       ResizePos& out) {
+  if (width_px == 0 || height_px == 0) return false;  // defensive
+  out.x = cur_x;  // ignored by SetWindowPos under SWP_NOMOVE
+  out.y = cur_y;  // ignored by SetWindowPos under SWP_NOMOVE
+  out.width = static_cast<int>(width_px);
+  out.height = static_cast<int>(height_px);
+  out.flags = kResizeFlags;
+  return true;
+}
+
+bool Win32WindowResize::querySizeBounds(const std::string& hwnd_key,
+                                        core::ResizeBounds& out) {
+  HWND target = HwndFromKey(hwnd_key);
+  if (!target) return false;  // malformed token: no wild handle, ever
+
+  // Minimum tracking size (the window frame will not allow smaller).
+  WINDOWINFO wi{sizeof(WINDOWINFO)};
+  if (!GetWindowInfo(target, &wi)) return false;
+  out.min_width_px =
+      wi.rcMinTrackSize.cx > 0 ? static_cast<uint32_t>(wi.rcMinTrackSize.cx)
+                               : 0;
+  out.min_height_px =
+      wi.rcMinTrackSize.cy > 0 ? static_cast<uint32_t>(wi.rcMinTrackSize.cy)
+                               : 0;
+
+  // Maximum size: the work area of the monitor containing the window
+  // (physical pixels). A window that spans monitors is bounded by the
+  // monitor it is most associated with (MONITOR_DEFAULTTONEAREST).
+  out.max_width_px = 0;
+  out.max_height_px = 0;
+  HMONITOR mon = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+  if (mon) {
+    MONITORINFO mi{sizeof(MONITORINFO)};
+    if (GetMonitorInfoW(mon, &mi)) {
+      out.max_width_px = static_cast<uint32_t>(mi.rcWork.right -
+                                               mi.rcWork.left);
+      out.max_height_px = static_cast<uint32_t>(mi.rcWork.bottom -
+                                                mi.rcWork.top);
+    }
+  }
+  return true;
+}
+
+bool Win32WindowResize::resizeWindow(const std::string& hwnd_key,
+                                     uint32_t width_px, uint32_t height_px) {
+  HWND target = HwndFromKey(hwnd_key);
+  if (!target) return false;  // malformed token: no wild handle, ever
+
+  // The current window position is carried through (ignored by
+  // SetWindowPos under SWP_NOMOVE — the position is NOT changed).
+  RECT rc{};
+  if (!GetWindowRect(target, &rc)) return false;
+  ResizePos pos;
+  if (!buildResizePos(rc.left, rc.top, width_px, height_px, pos))
+    return false;
+  // SIZE ONLY: SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE (no
+  // position change, no z-order change, no foreground steal). If the
+  // application vetoes the size via WM_WINDOWPOSCHANGING, the window
+  // keeps its own size — the registry's geometry observation (the
+  // reconciliation scan / LOCATIONCHANGE, RW-H-017) is the source of
+  // truth the clients follow.
+  return SetWindowPos(target, nullptr, pos.x, pos.y, pos.width, pos.height,
+                      pos.flags) != FALSE;
+}
+
+}  // namespace remotewindows::win32

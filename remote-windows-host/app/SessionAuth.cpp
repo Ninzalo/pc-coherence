@@ -9,6 +9,7 @@
 #include "core/input_router.hpp"
 #include "core/power_service.hpp"
 #include "core/window_control.hpp"
+#include "core/resize_service.hpp"
 
 namespace remotewindows::app {
 
@@ -122,16 +123,19 @@ protocol::Envelope SessionAuth::helloReply() const {
   // MULTI_WINDOW + AUXILIARY_WINDOWS are real (the host emits
   // window_announce / window_remove to paired clients — the window
   // lifecycle emission path, incl. session-correlated auxiliary
-  // dialogs). RW-H-018 (FR-05 host): INPUT is RE-ADVERTISED —
-  // input_event is now routed to the target window (window registry
-  // HWND resolution + SendInput via the injected input router) and its
-  // per-session key/button state is released on disconnect. RESIZE is
-  // still NOT advertised: resize_request still answers
-  // not_implemented until the resize task (T10) lands.
+  // dialogs). INPUT is RE-ADVERTISED — input_event is now routed to
+  // the target window (window registry HWND resolution + SendInput
+  // via the injected input router) and its per-session key/button
+  // state is released on disconnect. RESIZE is RE-ADVERTISED
+  // (RW-H-020, FR-04 host): resize_request is now handled for paired
+  // clients (window registry HWND resolution + SIZE-ONLY SetWindowPos
+  // resize via the injected IWindowResizeControl seam, clamped to the
+  // documented sane bounds; typed resize_ack with the applied size).
   h.capabilities = {protocol::Capability::APP_CATALOG,
                     protocol::Capability::LAUNCH,
                     protocol::Capability::MULTI_WINDOW,
                     protocol::Capability::INPUT,
+                    protocol::Capability::RESIZE,
                     protocol::Capability::POWER,
                     protocol::Capability::AUXILIARY_WINDOWS};
   reply.payload = h;
@@ -244,14 +248,35 @@ std::vector<protocol::Envelope> SessionAuth::controlReply(
   }
 
   if (k == "resize_request") {
+    // RW-H-020 (FR-04 host): resize_request is now HANDLED for PAIRED
+    // clients. The window_id is resolved to the live registry record
+    // (never a wild handle; unknown -> typed not_found), the window is
+    // resized to the requested size — SIZE ONLY (the Win32 seam uses
+    // SetWindowPos SWP_NOMOVE: the position is NOT changed) — through
+    // the injected window-resize service, clamped to the documented
+    // sane bounds (minimum tracking size / monitor work area). The
+    // typed resize_ack carries the APPLIED (post-clamp) size; the
+    // registry's EXISTING geometry-change detection (WinEvent
+    // LOCATIONCHANGE + the 2 s reconciliation scan, RW-H-017) then
+    // re-announces the new geometry to the paired clients. UNPAIRED
+    // requests are DENIED with error_code "not_paired" (PROTOCOL §6;
+    // nothing is executed). A missing service (null) keeps the legacy
+    // not_implemented placeholder.
     protocol::Envelope out;
     out.kind = "resize_ack";
     out.request_id = in.request_id;
     protocol::ResizeAck ra;
     if (const auto* rr = std::get_if<protocol::ResizeRequest>(&in.payload))
       ra.window_id = rr->window_id;
-    ra.ok = false;
-    ra.error_code = paired ? "not_implemented" : "not_paired";
+    if (paired && services_ && services_->resize) {
+      protocol::ResizeRequest req;
+      if (const auto* rr = std::get_if<protocol::ResizeRequest>(&in.payload))
+        req = *rr;
+      ra = services_->resize->handle(req, /*paired=*/true);
+    } else {
+      ra.ok = false;
+      ra.error_code = paired ? "not_implemented" : "not_paired";
+    }
     out.payload = ra;
     return {out};
   }
@@ -627,6 +652,29 @@ bool SignalingSessionHandler::onEnvelope(net::Connection& c,
           fields.push_back({"window", r->window_id});
           fields.push_back(
               {"state", protocol::windowActionResultStateName(r->state)});
+          if (!r->error_code.empty())
+            fields.push_back({"error", r->error_code});
+        }
+    } else if (e.kind == "resize_request" &&
+               session->state() == SessionState::Paired) {
+      // RW-H-020 (FR-04 host): paired resize request. Stable fields
+      // only: the window UUID (already sent to the client in
+      // window_announce — not PII) + the requested/applied size + the
+      // outcome. Never log window titles or handle values.
+      event = "session.resize";
+      if (const auto* rr = std::get_if<protocol::ResizeRequest>(&e.payload)) {
+        fields.push_back({"window", rr->window_id});
+        fields.push_back({"requested",
+                          std::to_string(rr->client_width_px) + "x" +
+                              std::to_string(rr->client_height_px)});
+      }
+      if (!replies.empty() && replies[0].kind == "resize_ack")
+        if (const auto* r =
+                std::get_if<protocol::ResizeAck>(&replies[0].payload)) {
+          fields.push_back(
+              {"applied", std::to_string(r->actual_width_px) + "x" +
+                              std::to_string(r->actual_height_px)});
+          fields.push_back({"ok", r->ok ? "true" : "false"});
           if (!r->error_code.empty())
             fields.push_back({"error", r->error_code});
         }

@@ -33,6 +33,7 @@ add_library(rwh_core STATIC
   core/power_policy.cpp
   core/power_service.cpp
   core/window_control.cpp
+  core/resize_service.cpp
   core/authorization.cpp
   core/capture_gate.cpp
   core/capture_session_manager.cpp)
@@ -94,10 +95,16 @@ endif()
 # (core/window_control.hpp) — the safe-close contract is in the header
 # (PostMessage WM_CLOSE + bounded decision wait; NEVER DestroyWindow /
 # terminate).
+# Win32WindowResize (RW-H-020, H-WINDOWS, plan FR-04 host half): the
+# real GetWindowInfo / MonitorFromWindow bound queries + the real
+# SetWindowPos SIZE-ONLY resize (SWP_NOMOVE — the position is NOT
+# changed) surface of the portable core::IWindowResizeControl seam
+# (core/resize_service.hpp).
 if(WIN32)
   add_library(rwh_win32_windows STATIC
     win32/windows/Win32WindowSource.cpp
-    win32/windows/Win32WindowControl.cpp)
+    win32/windows/Win32WindowControl.cpp
+    win32/windows/Win32WindowResize.cpp)
   target_link_libraries(rwh_win32_windows PUBLIC rwh_core user32)
 endif()
 

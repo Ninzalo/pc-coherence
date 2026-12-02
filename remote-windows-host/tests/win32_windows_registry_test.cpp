@@ -580,6 +580,74 @@ TEST_F(Win32WindowsRegistryTest, TitleChangeAndMinimizeRestoreUpdateRecord) {
   }));
 }
 
+// RW-H-020 (FR-04 host): a PROGRAMMATIC resize — SetWindowPos on the
+// test process's OWN window (hermetic; no user windows are ever
+// touched) — is picked up by the adapter's EXISTING geometry-change
+// detection and the registry record carries the new size. This is the
+// detection path the production resize_request handler (core/
+// resize_service.hpp) relies on: the SetWindowPos the host issues
+// fires EVENT_OBJECT_LOCATIONCHANGE (the low-latency hook path), with
+// the reconciliation scan as backstop (500 ms here, 2 s in
+// production); the registry then re-announces the new geometry to the
+// paired clients (the portable emission path is covered by
+// resize_service_test). SIZE ONLY: the resize uses the same SWP_NOMOVE
+// contract the production adapter uses, so the window's position is
+// unchanged.
+TEST_F(Win32WindowsRegistryTest, ProgrammaticResizeUpdatesRegistryGeometry) {
+  StartSource();
+  HWND w = CreateTopLevel(L"RWH-Test-Resize", WS_VISIBLE, nullptr,
+                          100, 100, 300, 200);
+  const core::WindowRecord base = AwaitTracked(w);
+  const std::string key = win32::HwndKey(w);
+
+  // A clearly different size, SIZE ONLY (SWP_NOMOVE | SWP_NOZORDER |
+  // SWP_NOACTIVATE — the production adapter's exact contract).
+  const int new_w = 520;
+  const int new_h = 340;
+  const size_t ev_mark = sink_.rawEvents().size();
+  ASSERT_TRUE(SetWindowPos(w, nullptr, 0, 0, new_w, new_h,
+                           SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+
+  // The registry must pick up the new geometry (bounded; the hook is
+  // the low-latency path, the 500 ms scan is the backstop). The
+  // registry stores CLIENT-area geometry — compute the expected value
+  // the same way the adapter does (GetClientRect).
+  RECT rc{};
+  ASSERT_TRUE(GetClientRect(w, &rc));
+  const uint32_t exp_w = static_cast<uint32_t>(rc.right - rc.left);
+  const uint32_t exp_h = static_cast<uint32_t>(rc.bottom - rc.top);
+  ASSERT_TRUE(WaitUntil([&] {
+    auto r = registry_.findByHwnd(key);
+    return r && r->width_px == exp_w && r->height_px == exp_h;
+  }, 3000))
+      << "the registry never picked up the programmatic resize";
+
+  const auto r = registry_.findByHwnd(key).value();
+  EXPECT_EQ(r.width_px, exp_w);
+  EXPECT_EQ(r.height_px, exp_h);
+  // SWP_NOMOVE: the (client-area) position is unchanged.
+  EXPECT_EQ(r.x, base.x);
+  EXPECT_EQ(r.y, base.y);
+
+  // Diagnostic only (no assertion — both detectors are legitimate):
+  // which detector delivered the new geometry in THIS session
+  // context. The LOCATIONCHANGE hook (kind=5) is the low-latency
+  // path; the reconciliation scan is the backstop.
+  bool via_hook = false;
+  const auto raw = sink_.rawEvents();
+  for (size_t i = ev_mark; i < raw.size(); ++i) {
+    if (raw[i].find("kind=5") != std::string::npos &&
+        raw[i].find("hwnd=" + key) != std::string::npos) {
+      via_hook = true;
+      break;
+    }
+  }
+  GTEST_LOG_(INFO) << "programmatic resize detected via LOCATIONCHANGE "
+                      "hook: "
+                   << (via_hook ? "yes (low-latency path)"
+                                : "no (reconciliation scan backstop)");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

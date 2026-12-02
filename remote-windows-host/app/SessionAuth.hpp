@@ -35,6 +35,7 @@ class CatalogService;
 class LaunchService;
 class PowerService;      // RW-H-015 (FR-08): typed SYSTEM_POWER_REQUEST adapter
 class WindowActionService;  // RW-H-019 (Stage 3A): allow-listed WINDOW_ACTION
+class WindowResizeService;  // RW-H-020 (FR-04 host): RESIZE_REQUEST handling
 }
 
 namespace remotewindows::app {
@@ -75,6 +76,15 @@ struct ControlServices {
   // for a paired client) so all pre-injection behavior stays
   // byte-identical.
   core::WindowActionService* window = nullptr;
+  // RW-H-020 (FR-04 host): the window-resize service (window_id ->
+  // live registry record, clamped to the documented sane bounds,
+  // SIZE-ONLY SetWindowPos resize via the injected
+  // IWindowResizeControl seam; typed ResizeAck with the applied size;
+  // the registry's existing geometry-change detection then re-announces
+  // the new geometry, RW-H-017). nullptr = legacy placeholder
+  // (not_implemented for a paired client) so all pre-injection
+  // behavior stays byte-identical.
+  core::WindowResizeService* resize = nullptr;
 };
 
 
