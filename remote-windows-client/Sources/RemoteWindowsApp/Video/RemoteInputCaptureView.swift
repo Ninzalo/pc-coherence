@@ -25,6 +25,17 @@ import RemoteWindowsCore
 ///   at-event-time modifier bits (FR-08 8.1: physical code, never a
 ///   localized character). Modifier keys are their own VK down/up
 ///   events (the host builds the Windows virtual-key state from them).
+/// - Keyboard shortcut adaptation (FR-08 8.1, task RW-C-009): BEFORE
+///   the baseline mapping, the key event goes through
+///   `ShortcutAdaptationPipeline.inputEvents` — while a remote window
+///   is the ACTIVE input target (the plan's `inputDecision(for:)`
+///   is `.route`, supplied by the AppController only while paired),
+///   a matched Mac shortcut (⌘C → Ctrl+C, ...) is translated to its
+///   Windows chord and the chord's ordered key frames are emitted;
+///   plain keys + untranslatable combos pass through the baseline
+///   unchanged (no dropped input), and no adaptation happens when
+///   this window is not the active input target. Mouse events are
+///   unaffected.
 /// - Keys without a Windows counterpart (Fn, dead keys, untranslatable)
 ///   emit nothing.
 ///
@@ -40,6 +51,16 @@ final class RemoteInputCaptureView: NSView {
     /// AppController's input router. `nil` = capture disabled (events
     /// are dropped — set when the surface is closed).
     var onInput: ((InputEvent) -> Void)?
+    /// FR-08 8.1 (task RW-C-009): the shortcut-adaptation service
+    /// (RW-C-004) and the active-input-target decision supplier. Both
+    /// are set by the AppController at surface creation; `nil` = no
+    /// adaptation (the baseline path is unchanged). The supplier
+    /// returns the plan's `inputDecision(for:)` for THIS window only
+    /// while the session is paired — the SAME gate as the routing —
+    /// so adaptation applies only while a remote window is the active
+    /// input target (local Mac shortcuts behave normally otherwise).
+    var shortcutService: ShortcutAdaptationService?
+    var shortcutInputDecision: (() -> RemoteInputDecision?)?
     /// A left double-click is emitted as ONE `double_click` whose host
     /// expansion ends in an up — the matching mouseUp is not sent.
     private var suppressNextLeftMouseUp = false
@@ -142,17 +163,23 @@ final class RemoteInputCaptureView: NSView {
 
     // MARK: Keyboard → InputEvent (physical key codes only, FR-08 8.1)
 
+    /// Assemble the wire `InputEvent`(s) for one captured key event
+    /// through the FR-08 8.1 pipeline seam (task RW-C-009): shortcut
+    /// adaptation (gated on the plan's decision for THIS window) at
+    /// the assembly point, falling back to the unchanged baseline
+    /// kVK→WinVK mapping. The view only READS the `NSEvent` fields;
+    /// all translation rules live in Core (unit-tested).
     private func emitKey(_ event: NSEvent, down: Bool) {
-        guard let vk = RemoteInputMapper.windowsVk(forKeyCode: event.keyCode) else {
-            return // Fn / dead keys / untranslatable: no wire event
-        }
-        onInput?(RemoteInputMapper.inputEvent(
-            windowID: windowID,
-            key: vk,
-            modifierBits: RemoteInputMapper.modifierBits(
-                UInt32(truncatingIfNeeded: event.modifierFlags.rawValue)),
+        for ev in ShortcutAdaptationPipeline.inputEvents(
+            forKey: event.keyCode,
+            macFlagsRaw: UInt32(truncatingIfNeeded: event.modifierFlags.rawValue),
             keyDown: down,
-            isRepeat: event.isARepeat))
+            isRepeat: event.isARepeat,
+            windowID: windowID,
+            inputDecision: shortcutInputDecision?(),
+            shortcutService: shortcutService) {
+            onInput?(ev)
+        }
     }
 
     override func keyDown(with event: NSEvent) {

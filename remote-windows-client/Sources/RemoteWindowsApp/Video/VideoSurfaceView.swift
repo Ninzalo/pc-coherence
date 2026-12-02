@@ -35,6 +35,18 @@ final class VideoSurfaceView: VideoFrameSink {
         get { captureView.onInput }
         set { captureView.onInput = newValue }
     }
+    /// FR-08 8.1 (task RW-C-009): the shortcut-adaptation seam
+    /// (forwards to the capture view, like `onInput`): the service
+    /// (RW-C-004) + the active-input-target decision supplier, set by
+    /// the AppController at surface creation. `nil` = no adaptation.
+    var shortcutService: ShortcutAdaptationService? {
+        get { captureView.shortcutService }
+        set { captureView.shortcutService = newValue }
+    }
+    var shortcutInputDecision: (() -> RemoteInputDecision?)? {
+        get { captureView.shortcutInputDecision }
+        set { captureView.shortcutInputDecision = newValue }
+    }
     /// Interaction blocker over the content view while a Host-side
     /// modal dialog is open (RW-C-007); `nil` when unblocked.
     private var interactionBlocker: ModalInteractionBlockerView?

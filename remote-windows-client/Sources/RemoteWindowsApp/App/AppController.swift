@@ -72,11 +72,16 @@ final class AppController: NSObject, NSWindowDelegate,
 
     // Keyboard shortcut adaptation (RW-C-004, role C-INPUT): the
     // settings model (master/built-in/custom toggles + CRUD, persisted)
-    // and the `ShortcutAdaptationService` seam. The service is NOT
-    // wired to any key forwarding yet — that needs the C-WINDOWS/H-INPUT
-    // pipeline (plan dependency gate). What IS wired: input-state
-    // hygiene — `service.reset()` on disconnect and on window focus
-    // loss (FR-07/8.1: no key may remain logically pressed). Production
+    // and the `ShortcutAdaptationService`. WIRED to the input
+    // pipeline (task RW-C-009, FR-08 8.1): the capture view calls
+    // `ShortcutAdaptationPipeline.inputEvents` at the
+    // `InputEvent`-assembly point, gated by the per-window decision
+    // supplier (paired + the plan's `inputDecision(for:) == .route` —
+    // a remote window is the ACTIVE input target), so ⌘C → Ctrl+C
+    // while the remote window is targeted and Mac shortcuts behave
+    // normally locally otherwise. Also wired: input-state hygiene —
+    // `service.reset()` on disconnect and on window focus loss
+    // (FR-07/8.1: no key may remain logically pressed). Production
     // stores in `.standard` UserDefaults (the injected `preferences`
     // default; a non-standard test preferences would need a matching
     // store injected via the model initializer).
@@ -705,7 +710,24 @@ final class AppController: NSObject, NSWindowDelegate,
             // decision) as input_event to THIS window_id. The window's
             // close button is intercepted via the delegate below.
             // Code-reviewed AppKit (headless CLT, no display).
+            // FR-08 8.1 (task RW-C-009): shortcut adaptation is wired
+            // at the assembly point (the capture view calls
+            // `ShortcutAdaptationPipeline.inputEvents` before
+            // `onInput`). The decision supplier applies the SAME gate
+            // as the routing below: adaptation only while the session
+            // is paired AND this window's plan decision is `.route`
+            // (a remote window is the active input target) — the
+            // service sees exactly the events that reach the remote
+            // app; Mac shortcuts behave normally locally otherwise.
             let id = surface.windowID
+            surface.shortcutService = shortcutsModel.service
+            let decision: () -> RemoteInputDecision? = { [weak self, id] in
+                guard let self, self.client.state == .paired else {
+                    return nil
+                }
+                return self.currentPlan?.inputDecision(for: id)
+            }
+            surface.shortcutInputDecision = decision
             surface.onInput = { [weak self] input in
                 self?.routeInput(from: id, input: input)
             }
