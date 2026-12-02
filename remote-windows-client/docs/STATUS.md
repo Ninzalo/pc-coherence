@@ -50,13 +50,36 @@ the L10n hint text says exactly that). (5) APPKIT LAYER — a
 Connect + Forget; hidden when there are no hosts; every control
 performs a real action — rule 6) — CODE-REVIEWED HEADLESS (CLT, no
 display; the GUI app was NOT launched). 83 new checks
-(`KeychainPersistenceSuite`, 8 cases) run against the FAKE store.
-PENDING integration (branch `agent/C-SEC/RW-C-014`, base main @
-`4e7f888`) — NOT merged; a separate INTEGRATION child reviews +
-FF-merges. Client verify on this revision: `swift build` exit 0 +
-2274/2274 Swift checks (24 suites; +83) + probe loopback 60/60 decoded
-/ 0 errors. The host side is UNCHANGED (client-only — the host suite
-was not re-run). Previous: 2026-12-02 (RW-C-013 C-APPS named-app launch, FR-09
+(`KeychainPersistenceSuite`, 11 cases) run against the FAKE store.
+MERGED to main @ `ecbee13` (fast-forward; base main @ `4e7f888`) by a
+separate INTEGRATION child — independent re-verify on the MERGED
+revision: `RememberedHostsModel.swift` confirmed COMPLETE + valid
+(269 lines, every member present — the implementer's failed
+doubled-path patch left no trace, the file compiles clean);
+`swift build` exit 0 + 2274/2274 Swift checks (24 suites; +83 across
+11 cases) + probe loopback 60 decoded / 0 errors (deterministic). The
+host side is UNCHANGED (client-only — the host suite was not re-run);
+protocol sha256 e1875235… unchanged. Integration review: CLIENT-TREE
+ONLY (7 files, all under `remote-windows-client/`; 0 under
+`remote-windows-host/` or `protocol/`); HONEST NO-PASSWORDLESS
+reconnect (the fresh 6-digit code is STILL required on every new TCP
+connection — the v0.1.0 protocol has no host-issued long-lived
+credential; the L10n `hosts.hint` says so; a passwordless flow would
+need a protocol change → CONTRACT task, out of scope, NOT done); the
+Keychain seam is correct (KeychainStore protocol + real
+MacOSKeychainStore [kSecClassGenericPassword, per-host kSecAttrAccount,
+SecItemAdd/Update/CopyMatching/Delete, idempotent delete, corrupt-item
+treated as absent] + FakeKeychainStore for tests); the real item is
+`.whenUnlockedThisDeviceOnly` (never synced / never on another device
+/ never readable while locked — pinned via CFEqual + asserted DISTINCT
+from `.afterFirstUnlock`, `.afterFirstUnlockThisDeviceOnly` and the
+roaming `.whenUnlocked`); the secret is ONLY in the Keychain (no
+plaintext file, no UserDefaults, never logged); forget(account:)
+deletes the item (idempotent); the REAL Keychain is NOT executed in the
+unit tests (the fake is used; the real impl is code-reviewed, not
+test-executed); all 5 L10n `hosts.*` keys resolve; no real key
+material committed (only the JSON v1 schema + the fake's synthetic
+derived values). Previous: 2026-12-02 (RW-C-013 C-APPS named-app launch, FR-09
 CLIENT — the client half; the host half is RW-H-019, already on
 main): (1) HOST CONTRACT (assessed read-only; NO protocol change —
 the canonical `remote_windows.proto` is byte-identical and the
