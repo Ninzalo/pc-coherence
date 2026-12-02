@@ -166,6 +166,16 @@ public final class SignalingClient {
     /// host-side user-facing text, shown verbatim.
     /// Same delivery contract as `onCatalog`.
     public var onSystemPowerResult: ((SystemPowerResult) -> Void)?
+    /// Host `stream_status` (control kind, paired-only): the host's
+    /// stream state + the MEASURED actual FPS for a window (task
+    /// RW-C-012, FR-06 client; host RW-H-021) — the result kind for
+    /// the fire-and-forget `frame_rate_request` (state +
+    /// `actual_fps` + `error_code`; the host reports the ACTUAL
+    /// emitted AU rate, not the requested target). Previously dropped
+    /// by the `default:` branch. The caller (AppController /
+    /// `FrameRateControlModel`) feeds it to the readout + the
+    /// automatic policy. Same delivery contract as `onCatalog`.
+    public var onStreamStatus: ((StreamStatus) -> Void)?
 
     // MARK: Internals
 
@@ -398,6 +408,52 @@ public final class SignalingClient {
         }
     }
 
+    // MARK: Frame rate (task RW-C-012, FR-06 client; host RW-H-021)
+
+    /// Send a per-window target-FPS request (FR-06: the host paces
+    /// THAT window's push to `targetFps` via push-path frame drop).
+    /// PAIRED-ONLY — unpaired (or any other state) sends nothing and
+    /// returns `false` (PROTOCOL §6: `frame_rate_request` is a gated
+    /// control kind; the host denies unpaired requests with a typed
+    /// `stream_status` `not_paired` — the client gate keeps the UI
+    /// honest so nothing is ever sent unpaired).
+    ///
+    /// FIRE-AND-FORGET (host RW-H-021 + the host's kind table:
+    /// `frame_rate_request` carries NO request_id flag): the v0.1.0
+    /// result kind is `stream_status` (routed to `onStreamStatus`),
+    /// which reports the state + the MEASURED actual FPS — it carries
+    /// no request_id to echo, so none is sent. The shared
+    /// per-connection `sequence` IS carried (the same counter as
+    /// input_event / window_action / resize_request /
+    /// system_power_request — per-connection ordering for the
+    /// fire-and-forget control commands).
+    ///
+    /// CLIENT-BOUND ENFORCEMENT (matches the host's
+    /// [0, 240] kFrameRateMinFps...kFrameRateMaxFps + the protocol's
+    /// `fps_out_of_range`): `targetFps` outside 0...240 is REJECTED
+    /// (nothing sent, `false`) — the model (`FrameRateControlModel`)
+    /// clamps user input before this call; this check is the
+    /// transport-level backstop. The `reason` must not be
+    /// `.unspecified` (the protocol requires a legal reason — the
+    /// client sends `.userCap` for user/policy-driven caps).
+    @discardableResult
+    public func sendFrameRateRequest(windowID: String,
+                                     targetFps: UInt32,
+                                     reason: RWFrameRateReason) -> Bool {
+        return withSyncResult {
+            guard _state == .paired else { return false }
+            guard targetFps <= 240 else { return false } // 0...240
+            guard reason != .unspecified else { return false }
+            sendEnvelope(Envelope(kind: .frameRateRequest,
+                                  sequence: nextSequence(),
+                                  payload: .frameRateRequest(FrameRateRequest(
+                                      windowID: windowID,
+                                      targetFps: targetFps,
+                                      reason: reason))))
+            return true
+        }
+    }
+
     // MARK: Transport events
 
     private func handleReady() {
@@ -561,8 +617,20 @@ public final class SignalingClient {
                     self?.onSystemPowerResult?(result)
                 }
             }
+        case .streamStatus(let status):
+            // Host stream state + MEASURED actual FPS (task RW-C-012,
+            // FR-06; host RW-H-021) — the result kind for the
+            // fire-and-forget frame_rate_request (state + actual_fps +
+            // error_code; the ACTUAL emitted rate, not the target).
+            // Paired-only, like the other control kinds — previously
+            // dropped by the `default:` branch.
+            if _state == .paired {
+                pendingCallbacks.append { [weak self] in
+                    self?.onStreamStatus?(status)
+                }
+            }
         default:
-            break // other kinds (stream_status, ...) are later tasks
+            break // other kinds (performance_stats, ...) are later tasks
         }
     }
 

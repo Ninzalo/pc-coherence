@@ -1,7 +1,142 @@
 import Foundation
 import CoreMedia
 import CoreVideo
+import QuartzCore
 import VideoToolbox
+
+/// Per-stream decode-path frame metrics (FR-06 client readout; task
+/// RW-C-012): the DECODE FPS (frames decoded per second over a rolling
+/// window), the QUEUE DEPTH (decoded frames buffered before display —
+/// produced by the decoder, not yet presented), and the ARRIVAL→DISPLAY
+/// LATENCY (the access unit's feed to the pipeline → its presentation,
+/// ms).
+///
+/// Thread safety: `noteArrival` is called on the main thread (feed),
+/// `noteDecoded` on the VideoToolbox output-handler thread, and
+/// `notePresented`/`noteDropped`/`noteFailed`/`snapshot` on the main
+/// thread — every mutation takes the lock (content-free: timestamps
+/// and counters only, never pixels or payloads).
+///
+/// Accounting (in feed order — the VT session resolves fed frames in
+/// order): each fed access unit `noteArrival`-pushes its arrival
+/// timestamp; the frame's resolution pops the OLDEST arrival:
+/// `notePresented` (presented — the latency = present − arrival),
+/// `noteDropped` (decoder backpressure drop), or `noteFailed` (decode
+/// error / rejected before decode). The latency is measured only for
+/// PRESENTED frames (a dropped frame has no display instant). The
+/// arrivals FIFO is defensively capped (a desync — e.g. a feed whose
+/// resolution is never delivered — cannot grow it unboundedly).
+public final class FrameMetricsTracker {
+    /// One snapshot of the stream's frame metrics.
+    public struct Snapshot: Equatable {
+        /// The client's DECODE FPS: successful decodes (pixel buffers
+        /// produced) within the rolling `windowMs`, as a rate per
+        /// second (0.0 = nothing decoded in the window).
+        public var decodedFps: Double
+        /// The QUEUE DEPTH: decoded frames buffered before display
+        /// (produced by the decoder, not yet presented).
+        public var queueDepth: Int
+        /// The latest ARRIVAL→DISPLAY latency in ms (a presented
+        /// frame); `nil` = nothing presented yet.
+        public var lastArrivalToDisplayMs: Int64?
+
+        public init(decodedFps: Double, queueDepth: Int,
+                    lastArrivalToDisplayMs: Int64?) {
+            self.decodedFps = decodedFps
+            self.queueDepth = queueDepth
+            self.lastArrivalToDisplayMs = lastArrivalToDisplayMs
+        }
+    }
+
+    /// Defensive cap on the arrivals FIFO (a desync cannot grow it
+    /// unboundedly; the oldest arrivals are discarded).
+    private let maxPendingArrivals = 4096
+
+    private let windowMs: Int64
+    private let lock = NSLock()
+    /// Arrivals of fed-but-unresolved frames (feed order) — the basis
+    /// of the latency + the desync defense.
+    private var arrivals: [Int64] = []
+    /// Decode-completion (present) timestamps, pruned to the rolling
+    /// window — the basis of the decode FPS.
+    private var presentTimes: [Int64] = []
+    /// Decoded but not yet presented (the queue depth).
+    private var decodedNotPresented = 0
+    private var lastLatencyMs: Int64?
+
+    /// `windowMs` = the rolling decode-FPS window (the host's measured
+    /// rate uses a 2 s window — mirrored client-side).
+    public init(windowMs: Int64 = 2_000) {
+        self.windowMs = windowMs
+    }
+
+    /// One access unit was FED to the decoder (arrival; main thread).
+    public func noteArrival(atMs: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        arrivals.append(atMs)
+        if arrivals.count > maxPendingArrivals {
+            arrivals.removeFirst(arrivals.count - maxPendingArrivals)
+        }
+    }
+
+    /// The decoder PRODUCED a pixel buffer (decode complete; the
+    /// VideoToolbox output-handler thread). The frame enters the
+    /// decoded-not-presented queue + the rolling decode-FPS window.
+    public func noteDecoded(atMs: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        decodedNotPresented += 1
+        presentTimes.append(atMs)
+        prunePresentLocked(nowMs: atMs)
+    }
+
+    /// A produced frame was PRESENTED (main thread): it leaves the
+    /// queue; its arrival (the OLDEST unresolved) yields the latency.
+    public func notePresented(atMs: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        if decodedNotPresented > 0 { decodedNotPresented -= 1 }
+        if let arrival = arrivals.first {
+            arrivals.removeFirst()
+            lastLatencyMs = atMs - arrival
+        }
+    }
+
+    /// A fed frame was DROPPED by the decoder (backpressure; main
+    /// thread): it resolves without display (no latency, no queue).
+    public func noteDropped(atMs: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        _ = atMs
+        if !arrivals.isEmpty { arrivals.removeFirst() }
+    }
+
+    /// A fed frame FAILED (decode error / rejected before decode; main
+    /// thread): it resolves without display (no latency, no queue).
+    public func noteFailed(atMs: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        _ = atMs
+        if !arrivals.isEmpty { arrivals.removeFirst() }
+    }
+
+    /// The current snapshot (any thread; `nowMs` = the caller's clock
+    /// — the decode-FPS window is pruned against it).
+    public func snapshot(atMs nowMs: Int64) -> Snapshot {
+        lock.lock(); defer { lock.unlock() }
+        prunePresentLocked(nowMs: nowMs)
+        let windowSeconds = Double(windowMs) / 1000.0
+        let fps = windowSeconds > 0
+            ? Double(presentTimes.count) / windowSeconds
+            : 0.0
+        return Snapshot(decodedFps: fps,
+                        queueDepth: decodedNotPresented,
+                        lastArrivalToDisplayMs: lastLatencyMs)
+    }
+
+    private func prunePresentLocked(nowMs: Int64) {
+        let cutoff = nowMs - windowMs
+        while let first = presentTimes.first, first <= cutoff {
+            presentTimes.removeFirst()
+        }
+    }
+}
 
 /// Decode-side sink for decoded pixels (task RW-C-006). The GUI app's
 /// `VideoSurfaceView` (App target, NSWindow + CAMetalLayer) conforms to
@@ -66,8 +201,14 @@ public final class VideoPipeline {
         private(set) var decodeErrorCount: UInt64 = 0
         /// `frame_seq` of the last frame FED to the decoder (nil = none).
         var lastFedFrameSeq: UInt32?
+        /// FR-06 readout metrics (task RW-C-012): decode FPS + queue
+        /// depth + arrival→display latency (the pipeline's clock).
+        let metrics: FrameMetricsTracker
 
-        init(windowID: String) { self.windowID = windowID }
+        init(windowID: String) {
+            self.windowID = windowID
+            self.metrics = FrameMetricsTracker()
+        }
 
         func noteDecoded() { decodedFrameCount += 1 }
         func noteDropped() { droppedFrameCount += 1 }
@@ -97,11 +238,40 @@ public final class VideoPipeline {
         }
     }
 
+    /// One stream's FR-06 frame metrics snapshot (task RW-C-012) —
+    /// the decode pipeline's measured decode rate, queue depth, and
+    /// arrival→display latency for the readout / automatic policy.
+    public struct FrameMetricsSnapshot: Equatable {
+        public let windowID: String
+        /// The client's decode FPS (rolling 2 s window).
+        public var decodedFps: Double
+        /// The queue depth (decoded frames buffered before display).
+        public var queueDepth: Int
+        /// The latest arrival→display latency in ms (nil = none yet).
+        public var lastArrivalToDisplayMs: Int64?
+
+        public init(windowID: String, decodedFps: Double, queueDepth: Int,
+                    lastArrivalToDisplayMs: Int64?) {
+            self.windowID = windowID
+            self.decodedFps = decodedFps
+            self.queueDepth = queueDepth
+            self.lastArrivalToDisplayMs = lastArrivalToDisplayMs
+        }
+    }
+
     private let lock = NSLock()
     private var sessions: [String: StreamSession] = [:]
     private var sinks: [String: VideoFrameSink] = [:]
+    /// Monotonic ms clock for the FR-06 frame metrics (task RW-C-012;
+    /// `CACurrentMediaTime` — immune to wall-clock steps). Injectable
+    /// for tests; the default is the production clock.
+    private let clock: () -> Int64
 
-    public init() {}
+    public init(clock: @escaping () -> Int64 = {
+        Int64(CACurrentMediaTime() * 1000)
+    }) {
+        self.clock = clock
+    }
 
     // MARK: Public counters (RW-C-006)
 
@@ -121,6 +291,27 @@ public final class VideoPipeline {
                                  decodedFrameCount: $0.decodedFrameCount,
                                  droppedFrameCount: $0.droppedFrameCount,
                                  decodeErrorCount: $0.decodeErrorCount) }
+    }
+
+    /// FR-06 readout (task RW-C-012): one frame-metrics snapshot per
+    /// registered window (decode FPS + queue depth + latest
+    /// arrival→display latency), sorted by windowID. The AppController
+    /// feeds these to the `FrameRateControlModel` (automatic policy +
+    /// the stats line) at 1 Hz; the headless probe reports them.
+    /// Safe to call from any thread (snapshot under the pipeline lock).
+    public func frameMetrics() -> [FrameMetricsSnapshot] {
+        lock.lock(); defer { lock.unlock() }
+        let now = clock()
+        return sessions.values
+            .sorted { $0.windowID < $1.windowID }
+            .map { session in
+                let snap = session.metrics.snapshot(atMs: now)
+                return FrameMetricsSnapshot(
+                    windowID: session.windowID,
+                    decodedFps: snap.decodedFps,
+                    queueDepth: snap.queueDepth,
+                    lastArrivalToDisplayMs: snap.lastArrivalToDisplayMs)
+            }
     }
 
     // MARK: Stream lifecycle
@@ -187,6 +378,11 @@ public final class VideoPipeline {
             lock.unlock()
             return
         }
+        // FR-06 (task RW-C-012): the arrival instant of this access
+        // unit — the latency/queue accounting starts here (every fed
+        // frame is resolved exactly once downstream: presented,
+        // dropped, or failed).
+        session.metrics.noteArrival(atMs: clock())
         if session.session == nil {
             // Waiting for the first keyframe (MUST be the first packet,
             // §9.5): extract the in-band SPS/PPS and start the session.
@@ -212,6 +408,7 @@ public final class VideoPipeline {
             // §9.5): count it, keep waiting — never a crash (FR-13).
             lock.lock()
             session.noteDecodeError()
+            session.metrics.noteFailed(atMs: clock()) // FR-06 FIFO
             lock.unlock()
             return
         }
@@ -220,6 +417,7 @@ public final class VideoPipeline {
         guard let sps = nal.sps, let pps = nal.pps else {
             lock.lock()
             session.noteDecodeError()
+            session.metrics.noteFailed(atMs: clock()) // FR-06 FIFO
             lock.unlock()
             return
         }
@@ -227,6 +425,7 @@ public final class VideoPipeline {
         else {
             lock.lock()
             session.noteDecodeError()
+            session.metrics.noteFailed(atMs: clock()) // FR-06 FIFO
             lock.unlock()
             return
         }
@@ -242,6 +441,7 @@ public final class VideoPipeline {
         guard status == noErr, let vtSession else {
             lock.lock()
             session.noteDecodeError()
+            session.metrics.noteFailed(atMs: clock()) // FR-06 FIFO
             lock.unlock()
             return
         }
@@ -278,6 +478,10 @@ public final class VideoPipeline {
         guard let vtSession = session.session,
               let formatDescription = session.formatDescription else {
             lock.unlock()
+            // Defensive: the session was released concurrently (the
+            // stream is being torn down) — the fed frame will never
+            // be resolved; settle the FR-06 FIFO hygiene.
+            session.metrics.noteFailed(atMs: clock())
             return
         }
         lock.unlock()
@@ -286,6 +490,7 @@ public final class VideoPipeline {
         guard !avcc.isEmpty else {
             lock.lock()
             session.noteDecodeError()
+            session.metrics.noteFailed(atMs: clock()) // FR-06 FIFO
             lock.unlock()
             return
         }
@@ -308,6 +513,7 @@ public final class VideoPipeline {
             memory.deallocate()
             lock.lock()
             session.noteDecodeError()
+            session.metrics.noteFailed(atMs: clock()) // FR-06 FIFO
             lock.unlock()
             return
         }
@@ -330,6 +536,7 @@ public final class VideoPipeline {
         guard sampleStatus == noErr, let sampleBuffer else {
             lock.lock()
             session.noteDecodeError()
+            session.metrics.noteFailed(atMs: clock()) // FR-06 FIFO
             lock.unlock()
             return
         }
@@ -349,9 +556,19 @@ public final class VideoPipeline {
         let status = VTDecompressionSessionDecodeFrame(
             vtSession, sampleBuffer: sampleBuffer, flags: VTDecodeFrameFlags(),
             infoFlagsOut: &infoFlags,
-            outputHandler: { [weak self] status, flags, imageBuffer, _, _ in
+            outputHandler: { [weak self, session] status, flags, imageBuffer, _, _ in
                 let dropped = flags.contains(.frameDropped)
                 let isError = status != noErr
+                if imageBuffer != nil, !dropped, !isError {
+                    // FR-06 (task RW-C-012): DECODE COMPLETION (the
+                    // VideoToolbox output-handler thread) — the frame
+                    // enters the decoded-not-presented queue + the
+                    // decode-FPS window. The queue grows while the
+                    // main thread is behind (the backlog of the
+                    // main-thread hop below) — the backpressure
+                    // signal the automatic policy consumes.
+                    session.metrics.noteDecoded(atMs: self?.nowMs ?? 0)
+                }
                 guard let self else { return }
                 if imageBuffer != nil || dropped || isError {
                     DispatchQueue.main.async {
@@ -364,22 +581,43 @@ public final class VideoPipeline {
         if status != noErr {
             lock.lock()
             session.noteDecodeError()
+            // A synchronous DecodeFrame failure is resolved here — the
+            // outputHandler is NOT called (FR-06 FIFO hygiene).
+            session.metrics.noteFailed(atMs: clock())
             lock.unlock()
         }
     }
 
     // MARK: Result routing (main thread)
 
+    /// One access unit's DECODE RESOLUTION (main thread): update the
+    /// counters + the FR-06 metrics (the fed frame is settled —
+    /// presented, dropped, or failed) and present the pixels.
     private func noteDecode(windowID: String, pixelBuffer: CVPixelBuffer?,
                             dropped: Bool, isError: Bool) {
         lock.lock()
         let sink = sinks[windowID]
         let session = sessions[windowID]
         session?.noteDecodedOrNothing(dropped: dropped, isError: isError)
+        // FR-06 (task RW-C-012): settle the frame's arrival (the
+        // OLDEST unresolved, feed order). The present timestamp is
+        // taken just before the actual present call — same main-thread
+        // tick (the latency is measured arrival → display).
+        let now = clock()
+        if dropped {
+            session?.metrics.noteDropped(atMs: now)
+        } else if isError {
+            session?.metrics.noteFailed(atMs: now)
+        } else {
+            session?.metrics.notePresented(atMs: now)
+        }
         lock.unlock()
         guard !dropped, !isError, let pixelBuffer else { return }
         sink?.present(pixelBuffer: pixelBuffer)
     }
+
+    /// The FR-06 metrics clock (monotonic ms).
+    private var nowMs: Int64 { clock() }
 
     // MARK: NAL parsing (test surface)
 

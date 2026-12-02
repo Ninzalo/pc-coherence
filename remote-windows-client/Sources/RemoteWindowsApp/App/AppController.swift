@@ -125,6 +125,36 @@ final class AppController: NSObject, NSWindowDelegate,
     private var fullscreenButton: NSButton!
     private var videoSizeStatusLabel: NSTextField!
 
+    // Dynamic frame rate (task RW-C-012, role C-MEDIA, FR-06 client;
+    // host half RW-H-021): the model is `FrameRateControlModel`
+    // (per-window + global-default target FPS, the fire-and-forget
+    // `frame_rate_request` sends, the SIMPLE + BOUNDED automatic
+    // policy with hysteresis — see `FrameRateConstants` for the
+    // documented heuristic; the per-window readout of the MEASURED
+    // host rate + stream state/error + auto mode); this controller
+    // renders the "Frame Rate" section (the per-window + global
+    // default steppers, the auto-adjust toggle, the stats line),
+    // feeds the model one metrics sample per window per second (the
+    // 1 Hz tick from `pipeline.frameMetrics()` — the policy's
+    // hysteresis unit), and routes `stream_status` to the readout.
+    // The pipeline measures the client-side decode FPS + queue depth
+    // + arrival→display latency (`FrameMetricsTracker`).
+    // Code-reviewed AppKit (headless CLT, no display).
+    private var frameRate: FrameRateControlModel!
+    private var fpsSection: NSStackView!
+    private var fpsGlobalStepper: NSStepper!
+    private var fpsGlobalValueLabel: NSTextField!
+    private var fpsWindowPopUp: NSPopUpButton!
+    private var fpsWindowStepper: NSStepper!
+    private var fpsWindowValueLabel: NSTextField!
+    private var fpsAutoButton: NSButton!
+    private var fpsStatusLabel: NSTextField!
+    /// The popup's current window ids (rebuild only on change — the
+    /// 1 Hz tick must not churn the popup).
+    private var fpsPopupIDs: [String] = []
+    /// The 1 Hz readout / automatic-policy tick (FR-06).
+    private var fpsTimer: Timer?
+
     private static let catalogNameColumnID = NSUserInterfaceItemIdentifier("catalog.name")
     private static let catalogStatusColumnID = NSUserInterfaceItemIdentifier("catalog.status")
 
@@ -139,6 +169,10 @@ final class AppController: NSObject, NSWindowDelegate,
         self.client = wiredClient
         self.powerModel = PowerControlModel(client: wiredClient)
         self.resizeModel = RemoteWindowResizeController(client: wiredClient)
+        // FR-06 (task RW-C-012): the frame-rate control model (the
+        // model owns the paired-only gate; the UI enables/disables
+        // with it — unpaired, NO frame_rate_request is ever sent).
+        self.frameRate = FrameRateControlModel(client: wiredClient)
         self.shortcutsModel = KeyboardShortcutsSettingsModel(
             preferences: preferences, store: CustomShortcutStore())
         super.init()
@@ -191,6 +225,16 @@ final class AppController: NSObject, NSWindowDelegate,
         wiredClient.onResizeAck = { [weak self] ack in
             DispatchQueue.main.async {
                 self?.handleResizeAck(ack)
+            }
+        }
+        // FR-06 (task RW-C-012): the host's stream_status (the
+        // MEASURED actual fps + state + error) routes to the frame-
+        // rate readout — paired-only (the same pattern as the other
+        // result types; previously dropped by the default branch).
+        wiredClient.onStreamStatus = { [weak self] status in
+            DispatchQueue.main.async {
+                self?.frameRate.applyStreamStatus(status)
+                self?.refreshFpsUI()
             }
         }
     }
@@ -279,6 +323,15 @@ final class AppController: NSObject, NSWindowDelegate,
         // CLT, no display).
         let videoSizeSection = makeVideoSizeSection()
 
+        // Frame Rate section (task RW-C-012, FR-06 client): the
+        // per-window + global-default target steppers (bounds
+        // [0..240] enforced client-side in the model), the auto-
+        // adjust toggle, and the 1 Hz stats line (target + the
+        // MEASURED host rate + decode rate + queue + latency +
+        // auto mode). Hidden while unpaired. Code-reviewed AppKit
+        // (headless CLT, no display).
+        let fpsSection = makeFrameRateSection()
+
         // Keyboard Shortcuts section (RW-C-004): hidden until the user
         // opens it from the toggle button (plan §6.1: Settings →
         // Keyboard Shortcuts).
@@ -294,6 +347,7 @@ final class AppController: NSObject, NSWindowDelegate,
 
         [title, version, hostRow, codeRow, stateLabel, hostNameLabel,
          mediaStatusLabel, windowStatusLabel, powerSection, videoSizeSection,
+         fpsSection,
          shortcutsToggleButton,
          shortcutsSection, catalogSection]
             .forEach { stack.addArrangedSubview($0) }
@@ -309,6 +363,21 @@ final class AppController: NSObject, NSWindowDelegate,
         win.makeKeyAndOrderFront(nil)
         window = win
         refreshUI()
+        startFpsTimer()
+    }
+
+    /// The 1 Hz FR-06 tick: feed the automatic policy one metrics
+    /// sample per presented window (from the decode pipeline's
+    /// measured metrics) + refresh the stats line. Runs for the life
+    /// of the main window (cheap: snapshot + dict copies).
+    private func startFpsTimer() {
+        guard fpsTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.fpsTick()
+        }
+        // .common: keeps ticking during live resize / tracking.
+        RunLoop.main.add(timer, forMode: .common)
+        fpsTimer = timer
     }
 
     // MARK: Catalog section (RW-C-002)
@@ -431,6 +500,237 @@ final class AppController: NSObject, NSWindowDelegate,
         section.isHidden = true
         videoSizeSection = section
         return section
+    }
+
+    // MARK: Frame Rate section (task RW-C-012, FR-06 client)
+
+    /// "Frame Rate" header + hint + the GLOBAL DEFAULT stepper row +
+    /// the PER-WINDOW row (window popup + stepper) + the auto-adjust
+    /// toggle + the 1 Hz stats line (the MEASURED host rate, the
+    /// decode rate, the queue depth, the latency, the auto mode).
+    /// Hidden while unpaired (PROTOCOL §6: frame_rate_request is
+    /// paired-only; the model's `controlsEnabled` gate is the
+    /// backstop — unpaired, nothing is ever sent). The steppers span
+    /// 0...240 (paused...the protocol ceiling); the model clamps
+    /// anyway. Code-reviewed AppKit (headless CLT, no display).
+    private func makeFrameRateSection() -> NSStackView {
+        let headerLabel = makeLabel(L10n.t("video.fps.title"), bold: true)
+        let hintLabel = makeLabel(L10n.t("video.fps.hint"))
+        hintLabel.textColor = .secondaryLabelColor
+
+        // Global default row (applies to every presented window + to
+        // windows presented afterwards — the model fans out).
+        fpsGlobalStepper = NSStepper()
+        fpsGlobalStepper.minValue = 0
+        fpsGlobalStepper.maxValue = Double(FrameRateConstants.maxFps)
+        fpsGlobalStepper.increment = 1
+        fpsGlobalStepper.valueWraps = false
+        fpsGlobalStepper.integerValue = Int(FrameRateConstants.defaultGlobalTarget)
+        fpsGlobalStepper.target = self
+        fpsGlobalStepper.action = #selector(fpsGlobalStepperChanged)
+        fpsGlobalValueLabel = makeLabel("")
+        let globalRow = NSStackView(views: [
+            makeLabel(L10n.t("video.fps.global")),
+            fpsGlobalStepper,
+            fpsGlobalValueLabel,
+        ])
+        globalRow.orientation = .horizontal
+        globalRow.spacing = 8
+
+        // Per-window row: pick the window + its own target stepper.
+        fpsWindowPopUp = NSPopUpButton()
+        fpsWindowPopUp.target = self
+        fpsWindowPopUp.action = #selector(fpsWindowPopUpChanged)
+        fpsWindowStepper = NSStepper()
+        fpsWindowStepper.minValue = 0
+        fpsWindowStepper.maxValue = Double(FrameRateConstants.maxFps)
+        fpsWindowStepper.increment = 1
+        fpsWindowStepper.valueWraps = false
+        fpsWindowStepper.integerValue = Int(FrameRateConstants.defaultGlobalTarget)
+        fpsWindowStepper.target = self
+        fpsWindowStepper.action = #selector(fpsWindowStepperChanged)
+        fpsWindowValueLabel = makeLabel("")
+        let windowRow = NSStackView(views: [
+            makeLabel(L10n.t("video.fps.window")),
+            fpsWindowPopUp,
+            fpsWindowStepper,
+            fpsWindowValueLabel,
+        ])
+        windowRow.orientation = .horizontal
+        windowRow.spacing = 8
+
+        // The auto-adjust toggle (per the SELECTED window — enabling
+        // also clears a manual override; disabling = manual mode).
+        fpsAutoButton = NSButton(checkboxWithTitle: L10n.t("video.fps.auto"),
+                                 target: self,
+                                 action: #selector(fpsAutoToggled))
+        fpsAutoButton.state = .on
+
+        fpsStatusLabel = makeLabel("")
+        fpsStatusLabel.textColor = .secondaryLabelColor
+
+        let section = NSStackView(views: [headerLabel, hintLabel, globalRow,
+                                          windowRow, fpsAutoButton,
+                                          fpsStatusLabel])
+        section.orientation = .vertical
+        section.alignment = .leading
+        section.spacing = 4
+        section.isHidden = true
+        fpsSection = section
+        return section
+    }
+
+    // MARK: Frame Rate actions (task RW-C-012)
+
+    /// The GLOBAL DEFAULT stepper: one clamped model set (which fans
+    /// out one fire-and-forget request per presented window, non-user
+    /// — the auto-adjust is NOT paused). Disabled unpaired.
+    @objc private func fpsGlobalStepperChanged() {
+        guard frameRate.controlsEnabled else { return }
+        let applied = frameRate.setGlobalDefault(fpsGlobalStepper.integerValue)
+        if let applied {
+            fpsGlobalStepper.integerValue = Int(applied)
+            fpsGlobalValueLabel.stringValue = fpsValueText(applied)
+            refreshFpsUI()
+        }
+    }
+
+    /// The PER-WINDOW stepper: one EXPLICIT user set (pauses the
+    /// auto-adjust for that window — the manual override). Disabled
+    /// unpaired or with no window selected.
+    @objc private func fpsWindowStepperChanged() {
+        guard frameRate.controlsEnabled,
+              let windowID = fpsSelectedWindowID() else { return }
+        let applied = frameRate.setTarget(windowID: windowID,
+                                          fps: fpsWindowStepper.integerValue,
+                                          byUser: true)
+        if let applied {
+            fpsWindowStepper.integerValue = Int(applied)
+            fpsWindowValueLabel.stringValue = fpsValueText(applied)
+            refreshFpsUI()
+        }
+    }
+
+    /// The window popup: re-point the per-window row at the picked
+    /// window (its target / auto state / stats line).
+    @objc private func fpsWindowPopUpChanged() {
+        refreshFpsUI()
+    }
+
+    /// The auto-adjust toggle (per the selected window).
+    @objc private func fpsAutoToggled() {
+        guard let windowID = fpsSelectedWindowID() else { return }
+        frameRate.setAutoEnabled(windowID: windowID,
+                                 enabled: fpsAutoButton.state == .on)
+        refreshFpsUI()
+    }
+
+    /// The fps value label text (0 = the localized "paused").
+    private func fpsValueText(_ fps: UInt32) -> String {
+        fps == 0 ? L10n.t("video.fps.paused")
+                 : String(format: L10n.t("video.fps.fpsInt"), fps)
+    }
+
+    /// The window the per-window row points at: the popup's current
+    /// selection (kept across ticks); falls back to the first
+    /// presented window (deterministic — the model's presentation
+    /// order).
+    private func fpsSelectedWindowID() -> String? {
+        let presented = frameRate.presentedWindows
+        guard !presented.isEmpty else { return nil }
+        if let selected = fpsWindowPopUp.selectedItem?.representedObject as? String,
+           presented.contains(selected) {
+            return selected
+        }
+        return presented.first
+    }
+
+    /// The 1 Hz tick (FR-06): feed the automatic policy one metrics
+    /// sample per presented window (per-window independence — each
+    /// window's policy consumes only ITS metrics; windows without a
+    /// decode session yet get no sample) + refresh the section.
+    private func fpsTick() {
+        guard client.state == .paired else {
+            refreshFpsUI()
+            return
+        }
+        let metrics = pipeline.frameMetrics()
+        var byWindow: [String: VideoPipeline.FrameMetricsSnapshot] = [:]
+        for m in metrics { byWindow[m.windowID] = m }
+        for windowID in frameRate.presentedWindows {
+            guard let m = byWindow[windowID] else { continue }
+            _ = frameRate.applyMetrics(
+                windowID: windowID,
+                sample: FrameRateMetricsSample(decodeFps: m.decodedFps,
+                                               queueDepth: m.queueDepth,
+                                               latencyMs: m.lastArrivalToDisplayMs))
+        }
+        refreshFpsUI()
+    }
+
+    /// Refresh the "Frame Rate" section (task RW-C-012): visible iff
+    /// PAIRED; the popup is rebuilt only when the presented-window
+    /// set changes; the steppers/labels/checkbox follow the model
+    /// (the model is authoritative — the tick may have moved the
+    /// target via the automatic policy).
+    private func refreshFpsUI() {
+        let paired = client.state == .paired
+        fpsSection.isHidden = !paired
+        guard paired else { return }
+
+        // Global default row (the model's current value is
+        // authoritative — a policy send never changes the default).
+        fpsGlobalStepper.integerValue = Int(frameRate.globalDefaultFps)
+        fpsGlobalValueLabel.stringValue =
+            fpsValueText(frameRate.globalDefaultFps)
+
+        // Per-window row: rebuild the popup only on a membership
+        // change (the 1 Hz tick must not churn the selection).
+        let presented = frameRate.presentedWindows
+        if presented != fpsPopupIDs {
+            fpsPopupIDs = presented
+            let previous = fpsSelectedWindowID()
+            fpsWindowPopUp.removeAllItems()
+            for windowID in presented {
+                let title = fpsWindowTitle(windowID)
+                fpsWindowPopUp.addItem(withTitle: title)
+                fpsWindowPopUp.lastItem?.representedObject = windowID
+            }
+            if let previous, let idx = presented.firstIndex(of: previous) {
+                fpsWindowPopUp.selectItem(at: idx)
+            } else {
+                fpsWindowPopUp.selectItem(at: 0)
+            }
+        }
+
+        if let windowID = fpsSelectedWindowID(),
+           let readout = frameRate.readout(for: windowID) {
+            fpsWindowStepper.integerValue = Int(readout.targetFps)
+            fpsWindowValueLabel.stringValue = fpsValueText(readout.targetFps)
+            fpsAutoButton.state = readout.autoEnabled ? .on : .off
+            let m = pipeline.frameMetrics()
+                .first { $0.windowID == windowID }
+            fpsStatusLabel.stringValue = frameRate.statsText(
+                windowID: windowID,
+                decodeFps: m?.decodedFps,
+                queueDepth: m.map { $0.queueDepth },
+                latencyMs: m?.lastArrivalToDisplayMs)
+        } else {
+            fpsWindowStepper.integerValue = Int(frameRate.globalDefaultFps)
+            fpsWindowValueLabel.stringValue =
+                fpsValueText(frameRate.globalDefaultFps)
+            fpsAutoButton.state = .off
+            fpsStatusLabel.stringValue = L10n.t("video.fps.noWindow")
+        }
+    }
+
+    /// The popup title for a presented window: the Host's title (host
+    /// data, rendered as-is — the same convention as the video window
+    /// titles) or the short window id as the honest fallback.
+    private func fpsWindowTitle(_ windowID: String) -> String {
+        let title = windowGraph.record(for: windowID)?.title ?? ""
+        if !title.isEmpty { return title }
+        return String(windowID.prefix(8))
     }
 
     // MARK: Actions (each performs a real effect)
@@ -754,6 +1054,13 @@ final class AppController: NSObject, NSWindowDelegate,
             resizeModel.reset()
             fullScreenState.removeAll()
             videoSizeStatusLabel.stringValue = ""
+            // FR-06 (task RW-C-012): the frame-rate state goes with
+            // the session too (the same hygiene as power / resize /
+            // dismissal) — no target/policy/readout survives a
+            // re-pairing.
+            frameRate.reset()
+            fpsPopupIDs = []
+            fpsStatusLabel.stringValue = ""
         }
         stateLabel.stringValue = statusText(for: state)
         hostNameLabel.stringValue = client.hostName.map {
@@ -775,6 +1082,10 @@ final class AppController: NSObject, NSWindowDelegate,
         syncMediaChannel()
         refreshCatalogUI()
         refreshVideoSizeUI()
+        // FR-06 (task RW-C-012): the section visibility follows the
+        // paired state (unpaired → hidden; the reset above cleared
+        // its state).
+        refreshFpsUI()
     }
 
     private func statusText(for state: SignalingState) -> String {
@@ -993,6 +1304,12 @@ final class AppController: NSObject, NSWindowDelegate,
         // for EVERY exit from paired — disconnect, reject, lock).
         resizeModel.reset()
         fullScreenState.removeAll()
+        // FR-06 (task RW-C-012): the frame-rate state goes with the
+        // session (the host's per-window targets die with the
+        // connection) — no target/policy/readout survives a re-pairing.
+        frameRate.reset()
+        fpsPopupIDs = []
+        fpsStatusLabel.stringValue = ""
         surfaces.removeAll()
     }
 
@@ -1103,11 +1420,16 @@ final class AppController: NSObject, NSWindowDelegate,
             // machine (the toggle decision; the AppController feeds it
             // the NSWindow full-screen delegate notifications).
             fullScreenState[id] = WindowFullScreenState()
+            // FR-06 (task RW-C-012): the window's frame-rate state
+            // (its own target — the current global default — its own
+            // auto policy; while paired the default is sent for it).
+            frameRate.registerWindow(id)
             surfaces[announce.windowID] = surface
             pipeline.register(windowID: announce.windowID, surface: surface)
         }
         applyPresentationPlan()
         refreshVideoSizeUI()
+        refreshFpsUI()
     }
 
     /// `window_update` (control kind, RW-C-007): a live PARTIAL field
@@ -1168,9 +1490,13 @@ final class AppController: NSObject, NSWindowDelegate,
         // FR-04 (task RW-C-011): the window's full-screen state goes
         // with the window it describes.
         fullScreenState.removeValue(forKey: remove.windowID)
+        // FR-06 (task RW-C-012): the window's frame-rate state (target
+        // + policy + readout) goes with the window it describes.
+        frameRate.removeWindow(remove.windowID)
         pipeline.remove(windowID: remove.windowID) // closes the NSWindow
         applyPresentationPlan()
         refreshVideoSizeUI()
+        refreshFpsUI()
     }
 
     /// Apply the relationship graph's presentation plan to the video
