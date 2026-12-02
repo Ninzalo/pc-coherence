@@ -55,12 +55,15 @@ retry is one explicit user re-launch). The named-app acceptance
 + launch on the target machine) is USER-GATED (HUMAN:APPS) and was
 NOT run here. NO protocol change (the existing `AppCatalog` /
 `AppEntry` / `LaunchApp` / `LaunchResult` types are consumed as-is).
-Task branch `agent/C-APPS/RW-C-013` (NOT merged — a separate
-integration task merges it; base main @ `ee234b8`): `swift build`
-exit 0 + 2191/2191 Swift checks (23 suites; +63 FR-09 model checks in
+Merged to main @ `434fc9d` (fast-forward; branch
+`agent/C-APPS/RW-C-013`, base main @ `ee234b8`) — independent
+integration re-verify on the merged revision: `swift build` exit 0 +
+2191/2191 Swift checks (23 suites; +63 FR-09 model checks in
 CatalogLaunchSuite + L10nSuite) + probe loopback 60/60 decoded / 0
-errors. The host side is UNCHANGED (client-only — the host suite was
-not re-run). Previous: 2026-12-02 (RW-C-012 C-MEDIA dynamic frame
+errors. The FR-09 "named-app launch" story is now COMPLETE at the code
+level (host RW-H-019 + client RW-C-013); the named-app ACCEPTANCE
+stays USER-GATED (HUMAN:APPS). The host side is UNCHANGED (client-only
+— the host suite was not re-run). Previous: 2026-12-02 (RW-C-012 C-MEDIA dynamic frame
 rate, FR-06 CLIENT — the client half; the host half is RW-H-021,
 already on main; merged to main @ `8d7c1a3` — the FR-06 "Dynamic
 Frame Rate" story is now COMPLETE end-to-end): (1) FPS CONTROLS — a
