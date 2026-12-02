@@ -2,8 +2,10 @@
 
 Last updated: 2026-12-02 (RW-H-020, H-WINDOWS — branch
 `agent/H-WINDOWS/RW-H-020`, base main @ `16ae42e`, code @
-`ef82043`; pushed to origin, NOT merged — integration is a
-separate task): **paired-client resize_request handling (FR-04,
+`ef82043`; **MERGED (FF) to main @ `7961e7f`** (fast-forward, 4
+commits; the INTEGRATION task re-verified the MERGED SHA
+independently — evidence appended after the runner block
+below)): **paired-client resize_request handling (FR-04,
 host half) — IMPLEMENTED.** resize_request was previously answered
 with a typed `not_implemented` even for PAIRED clients (placeholder
 in app/SessionAuth.cpp; frame_rate_request remains
@@ -147,6 +149,21 @@ user's interactive session is UNDISTURBED — the test suite never
 resizes a user window (the smoke tests feed only malformed tokens;
 the registry-detection test resizes only the test process's OWN
 window; the selftest is loopback-only).
+
+MERGED-MAIN RE-VERIFICATION (INTEGRATION task, 2026-12-02,
+independent of the implementing child's run): macOS merged main
+re-run (`cmake --build ... && ctest ... --output-on-failure`) =
+272/272 (exit 0, ~9 s; the resize-related tests re-run in
+isolation 3x = 20/20 each — deterministic). Windows runner at
+the MERGED SHA via `prepare 7961e7f` (fetched origin/main
+post-merge — no pre-merge exception needed): `RWH
+status=build_ok`; unit-tests `RWH status=tests_ok` — 317/317
+(5 honest session-0 / live-capture skips, unchanged set; the
+known SignalingE2E.MalformedFramesCountedNotCrash flake did NOT
+hit — deterministic); selftest `RWH status=selftest_ok` (exit 0;
+`event="selftest.pass"` in the app log). Runner healthy at the
+end (`RWH status=ok`); the user's interactive session remains
+UNDISTURBED.
 
 Earlier header state (2026-12-02, RW-H-019, H-WINDOWS — branch
 `agent/H-WINDOWS/RW-H-019`, base main @ `b70f97b`, code @
