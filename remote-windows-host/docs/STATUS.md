@@ -1761,8 +1761,11 @@ Windows runner (DESKTOP-PC), 2026-11-24:
 - Win32 adapters (`win32/`): capture (WGC) is IMPLEMENTED, build-verified,
   and live-frame-verified (RW-H-011 Stage 2 + RW-H-011b fix — the live
   capture path is PASSING interactively, see the Windows runner table);
-  input (SendInput) — **NOT RUN** — not implemented yet (next feature
-  track: H-INPUT). Power (RW-H-015, FR-08) is IMPLEMENTED and the real
+  input (SendInput) — **IMPLEMENTED** (RW-H-018, H-INPUT, merged @
+  `0f762cf`): the portable input routing + the Win32 `SendInput` adapter are
+  built + runner-verified (construct-only smoke — it never injects real
+  input); the real live injection (bringToFront + SendInput on a live window)
+  is **NOT RUN** (production / HUMAN-gated). Power (RW-H-015, FR-08) is IMPLEMENTED and the real
   `win32/power/` adapters (`SetSuspendState` / `InitiateSystemShutdownExW`
   behind the SE_SHUTDOWN_NAME gate) are RUNNER-VERIFIED: `build_ok` + both
   `Win32PowerSmoke` cases pass in session 0 (the smoke test runs the real
@@ -1783,33 +1786,35 @@ Windows runner (DESKTOP-PC), 2026-11-24:
 
 ## Next tasks
 
-1. C-INPUT (Client): FR-08 shortcut adaptation stack — task packet
-   `remote-windows-client/docs/agent-tasks/RW-C-004.md` (written,
-   committed `7bb5687`; input-pipeline integration is scoped out of the
-   packet — it needs C-WINDOWS/H-INPUT).
-2. H-MEDIA (Host): RW-H-011 Win32 WGC capture — Stage 2 DELIVERED on branch
-   `agent/H-MEDIA/RW-H-011` + the open live-frame defect **FIXED and
-   verified** by RW-H-011b on branch `agent/H-MEDIA/RW-H-011b` @ `191caa2`
-   (interactive hermetic test PASSING: ≥5 live frames @ 320×200, correct
-   window_id routing, clean release; root cause = the test's FakeEncoder
-   never pushed to the sink; full stage tables in the Windows runner table
-   above; branch INTEGRATED into main @ `afcfd1c` — continue with the
-   remaining items).
-   Remaining: (a) the H.264 encoder backend (RW-H-012) — IMPLEMENTED as a
-   caller-driven MFT backend on branch `agent/H-MEDIA/RW-H-012` @ `61ceaa0`
-   (full detail in the RW-H-012 section above): MSVC `build_ok`, session-0
-   runner green (213 passed + 6 honest session-0 skips), throwaway candidate
-   smoke verified (selects "Microsoft AVC DX12 Encoder"), BUT the interactive
-   PRODUCTION encode path crashes `0xc0000005` on this PC — NOT
-   verified-working; the measured healthy envelope is a ≤8-frame batch
-   (feed 8 → pull 8 → EOS); a dedicated MSVC-debugger root-cause task is
-   needed before the production stream path can be trusted. (b) H-FOUND
-   app-layer wiring — MUST design frame pacing / backpressure / stream
-   re-establish (EOS → fresh MFT → IDR) around the ≤8-frame batch envelope
-   (sustained real-time interleaved encode is unavailable on this PC). (The RW-H-010 window registry merged into main @
-   `c97bbbf48f3d2aa5bb7de9abc5d41922c8a4174c` on 2026-11-27: merged-revision
-   178/178 macOS CTest + Windows runner build_ok + 196/196 @ `c97bbbf`;
-   pre-merge branch evidence @ `6ea4591` in the Windows runner table above.)
+**Current state (main @ `0dcf28d`, 2026-12-02):** all feature FRs
+(FR-01–FR-09) and the reliability work (T13: host RW-H-023 + client RW-C-015
+media-channel auto-reconnect) are COMPLETE at the code level and merged to
+main (see the per-task entries at the top of this file). Both loopback flake
+classes are RESOLVED (RW-H-016 — the H-MEDIA async handshake/challenge
+counter races; FLAKE-HNET — the H-NET signaling malformed-frame timing).
+Deterministic baselines: macOS Host **317/317** CTest (standard + release
+RelWithDebInfo), Windows runner **363/363** + `selftest_ok`, macOS Client
+**2317/2317** (25 suites), probe loopback **60/0**. The canonical protocol is
+unchanged (sha256 e1875235…).
+
+Remaining work is HUMAN-gated (no automated evidence can substitute for it)
++ the Stage-11 release (T15):
+
+1. HUMAN:E2E — real WGC capture → paced H.264 encode → §9 media channel →
+   VideoToolbox decode → display over the real LAN. WGC consent is a one-time
+   USER action at the PC; the live-capture + pixel-display assertions are NOT
+   RUN headless (this is the source of any real-world FPS/latency figures).
+2. HUMAN:DISPLAY — human visual verification of the multi-window presentation
+   (z-order, dialogs above parents, modality, DPI-aware geometry) on a real
+   macOS display.
+3. HUMAN:POWER — a real Sleep / Shut Down against DESKTOP-PC (plan §18.7 /
+   T9). No test may trigger a real power action; the typed result +
+   no-auto-retry are unit-verified, the real OS action is not.
+4. HUMAN:APPS — named-app launch acceptance: launch a real Start Menu app,
+   verify it runs, its windows are captured/shared, and dismissal works.
+5. HUMAN:MACBOOK — MacBook Client compatibility smoke (the Client's
+   secondary supported target; the Mac mini is the primary build/test box).
+6. T15 — the Stage-11 release (packaging + final acceptance).
 
 Done:
 

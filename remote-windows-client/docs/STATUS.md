@@ -679,9 +679,12 @@ Historical pre-merge record: main @ `c5320e3` (2026-11-25) passed
   relationships (z-order, dialogs above their parent, modality
   blocking, role/state, DPI-aware geometry) and upserts on re-announce
   — but decoded PIXEL output is still NOT RUN headless (no display
-  verification) and there is no media-channel auto-reconnect after a
-  §9.6 failure (the channel tears down until re-pairing). The v0.1.0
-  control protocol carries no video (by design).
+  verification — HUMAN:DISPLAY). Media-channel auto-reconnect after a §9.6
+  failure is now IMPLEMENTED (RW-C-015 @ `99d8f89`: bounded 5-attempt
+  re-handshake with the existing session key, keyframe-first resume, honest
+  `.mediaLost` after the budget) — only the real-world E2E display path
+  remains human-gated. The v0.1.0 control protocol carries no video (by
+  design).
 - Keyboard shortcut adaptation (FR-08) — **implemented, unit-tested,
   and MERGED to main @ `8e812ae9` (RW-C-004; 518/518 new checks
   passing on the merged main revision); the input-pipeline
@@ -705,8 +708,6 @@ Historical pre-merge record: main @ `c5320e3` (2026-11-25) passed
   NOT RUN: the NSAlert confirmation dialog rendering (headless CLT,
   no display — code-reviewed) and real-host power E2E (HUMAN-gated
   — no test may trigger a real sleep/shutdown).
-- Pairing-secret persistence in the Keychain (later security task;
-  RW-C-001 deliberately persists nothing).
 - `.app` bundle packaging (MVP runs as a SwiftPM executable).
 
 ## LAN end-to-end pairing — verified (2026-11-24)
@@ -768,10 +769,10 @@ changed to `192.168.100.139` in the host-address field for the test
    `sendInput` path; plain keys + untranslatable combos pass through
    unchanged (no dropped input). 1609/1609 on merged main (349 new
    checks). Live NSWindow capture + real-host E2E remain open.
-4. C-MEDIA follow-ups (post-integration): pixel-output verification of
-   the decode/render path when a display is available (NOT RUN
-   headless), and a media-channel reconnect policy after a §9.6 failure
-   (currently: teardown until re-pairing).
+4. C-MEDIA follow-up (post-integration): pixel-output verification of the
+   decode/render path when a display is available (NOT RUN headless —
+   HUMAN:DISPLAY). The media-channel auto-reconnect policy after a §9.6
+   failure is now IMPLEMENTED (RW-C-015 @ `99d8f89`).
 
 ## Notes
 

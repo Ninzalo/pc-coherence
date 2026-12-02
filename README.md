@@ -5,7 +5,7 @@ windows on a Mac mini (or a MacBook), directly over the LAN, with no required
 Internet access.
 
 Two products, two self-contained source trees in one Git repository
-(see `docs/decisions/ADR-0007-single-repo-layout.md` for the deviation from
+(see `docs/decisions/ADR-0008-single-repo-layout.md` for the deviation from
 the two-repository rule of the plan):
 
 - `remote-windows-host/` — the **Windows Host** (C++20, MSVC/Windows SDK).

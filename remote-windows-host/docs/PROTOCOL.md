@@ -239,7 +239,15 @@ Byte layout of one packet; all integers little-endian:
 - `payload_len` is in bytes and equals plaintext length + 16.
 - The AES-256-GCM **key** is `media_key(window_id)` (§9.3).
 - The AES-256-GCM **nonce** (12 bytes) = `nonce_prefix(window_id)` (8 bytes)
-  `||` `packet_counter` (u32 little-endian, per stream, starts at 0).
+  `||` `packet_counter` (u32 little-endian). The `packet_counter` is
+  **per stream, per media-connection**: it starts at 0 on the connection that
+  registered the stream and is **reset to 0 on every (re)connection** — so a
+  re-connecting consumer and the Host re-agree on the nonce from 0 (Host:
+  per-connection counter, RW-H-023; Client: a fresh `MediaStreamState` per
+  connection, RW-C-015). It is the GCM nonce counter, NOT the header
+  `frame_seq` (which restarts at 0 every 8-frame encoder batch — using
+  `frame_seq` as the nonce closes the channel with `authenticationFailed` at
+  the first batch boundary).
 - AAD is empty.
 - `payload_len` MUST be ≤ 16 MiB. A `payload_len` greater than 16 MiB, a
   malformed `magic`, or a wrong `version` is malformed (§9.6).
@@ -255,7 +263,8 @@ Byte layout of one packet; all integers little-endian:
   that stream MUST be a keyframe (`flags` bit0 set).
 - On `window_remove`: the Host stops the stream; the Client discards it.
 - After **any** media-channel reconnect, the Host re-sends a keyframe for each
-  active stream.
+  active stream and the per-stream `packet_counter` restarts at 0 (§9.4) — the
+  re-connected consumer's first packet is that keyframe.
 - FPS gating is done Host-side **before** encoding (FR-09); the
   `stream_status` kind stays on 47987, not on the media channel.
 
