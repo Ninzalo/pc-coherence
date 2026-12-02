@@ -43,8 +43,9 @@ is code-reviewed headless (CLT, no display — NOT RUN for pixels);
 model + wire level unit-tested. NO protocol change (the canonical
 `remote_windows.proto` is byte-identical, sha256 `e1875235…` in both
 trees; consumes the existing `resize_request` / `resize_ack` types).
-Committed to `agent/C-WINDOWS/RW-C-011` (base `75c6e56`), PENDING
-fast-forward merge by the INTEGRATION role child (no self-merge):
+Fast-forward-merged to main @ `aaafaef` (2026-12-02, base `75c6e56`),
+re-verified on the merged revision — the FR-04 synchronized-resize
+story is now COMPLETE (host RW-H-020 + client RW-C-011):
 `swift build` exit 0 + 1909/1909 Swift checks (22 suites) + probe
 loopback 60/60 decoded / 0 errors. Previous: RW-C-010 C-POWER power
 controls UI, FR-08 client — completes the power story with the host
