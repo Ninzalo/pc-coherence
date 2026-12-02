@@ -1,5 +1,92 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-02 (FLAKE-HNET, H-NET — branch
+`agent/H-NET/FLAKE-HNET`, base main @ `f00ec66`;
+**MERGED (FF) to main @ `3c9a0d5997f23126406849011546024ae2e2bd3b`**
+(branch head verified at the EXACT result_sha via `git rev-parse`;
+fast-forward, 1 commit; the INTEGRATION task independently re-verified
+at the branch head BEFORE merging):
+**FLAKE-HNET / loopback-E2E signaling flake class — RESOLVED. The
+determinism fix for the pre-existing flaky member
+`SignalingE2E.MalformedFramesCountedNotCrash` — TEST-ONLY, 1 file
+(`tests/signaling_e2e_test.cpp`, +19 lines); NO production change, NO
+assertion weakening, NO fixed sleep, NO protocol change.**
+
+Root cause (honest, file:line evidenced): a pure TEST-TIMING gap, NOT
+a production race. The test read `server.malformedFrames() == 3`
+immediately after the HELLO reply on the CLIENT connection (the
+old line 90), but the 3 malformed frames were sent on a DIFFERENT raw
+socket (test lines 73–77) handled by a DIFFERENT per-connection worker
+thread (`network/signaling_server.cpp` `connectionLoop`, `++malformed_`
+at 131/137). The HELLO reply is NOT a happens-before barrier for those
+increments, so the immediate read raced the raw worker and
+under-reported on a loaded/slow scheduler (the documented ~20–25% on
+the slower Windows scheduler; green in isolation). KEY FACT: the
+counter is ALREADY `std::atomic<uint64_t>`
+(`signaling_server.hpp:88`; atomic load `signaling_server.cpp:80`;
+atomic RMW increments 131/137) and NO production code reads
+`malformedFrames()` for control flow (pure telemetry) ⇒ NO
+memory-visibility bug, NO production race. Corroborated by the sibling
+test that ALREADY bounded-waits on this same counter
+(`tests/signaling_robustness_test.cpp:271–275`) + the `waitForConns`
+idiom (`tests/media_reconnect_test.cpp`, e2a57b6).
+
+Fix (test-only): replace the immediate read with a BOUNDED WAIT on the
+persistent fact `malformedFrames() == 3` (monotonic, capped at 3 since
+no further frames are sent on raw) BEFORE the UNCHANGED
+`EXPECT_EQ(server.malformedFrames(), 3u)`:
+`for (int i = 0; i < 500 && server.malformedFrames() < 3u; ++i)
+std::this_thread::sleep_for(std::chrono::milliseconds(10));` — max
+500×10 ms = 5 s, exits as soon as the fact holds — it is NOT a fixed
+sleep (the 5 s bound is only a hang/failure detector). Added
+`#include <chrono>`. The counter is NOT weakened (it still counts
+every malformed frame; the production `std::atomic` counter is
+untouched).
+
+Scope (INTEGRATION-verified, diff vs base `f00ec66`): TEST-ONLY +
+HOST-TREE — the diff is `tests/signaling_e2e_test.cpp` ONLY (0 diff
+lines under `network/`, `app/`, `core/`, `win32/`,
+`remote-windows-client/`, or `protocol/`). NO PROTOCOL CHANGE
+(canonical remote_windows.proto byte-identical, sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c).
+No secrets. The fix MIRRORS the existing bounded-wait idioms
+(`signaling_robustness_test.cpp:271–275` bounded wait on the SAME
+counter; `waitForConns` in `media_reconnect_test.cpp`).
+
+INTEGRATION re-verification (independent, at the EXACT branch head
+`3c9a0d5`, clean tree — NOT the implementer's build dir):
+- macOS: FRESH configure + build (exit 0) + **317/317 ctest**
+  (0 hits of this member in the full run). Targeted-loop
+  determinism: **49 runs, 0 failures** (25 no-load + 24
+  load-pegged with all 18 cores saturated, loadavg ~20–26 — the
+  condition that re-exposes the original race window; at BASE the
+  same peg failed 2/30 targeted runs).
+- Implementer (branch head, before integration): BEFORE (base) 2/30
+  targeted under 18-core peg, 0/40 no-load isolated, 0/10 full ctest
+  at base (masked on the fast macOS scheduler — consistent with the
+  documented ~20–25% on the slower Windows scheduler: T12 2/4, T13
+  1/1); AFTER 0/40 targeted under 18-core peg + 0/40 no-load + 0/5
+  full ctest.
+- Windows runner (DESKTOP-PC, `prepare 3c9a0d5` — the merged main):
+  `build` -> RWH status=build_ok; `unit-tests` -> **100% tests passed
+  out of 363** (RWH ctest_exit=0, RWH status=tests_ok; the 5
+  WGC/consent-gated members honest-skip by design in session 0 — no
+  real WGC); `selftest` -> RWH selftest_exit=0, RWH
+  status=selftest_ok (JSON passed:true, pairing:accepted,
+  media_handshake:accepted, media_handshake_reject:rejected,
+  media_keyframe:received, media_packets:3). Runner healthy
+  (RWH status=ok) at the end.
+- Client tree UNCHANGED (host-only diff) — the client build/tests are
+  unaffected (NOT re-run; no client file touched).
+
+Flake class status: the loopback-E2E signaling flake class
+(FLAKE-HNET; previously hit as 1/12 full runs on RW-H-011, 2/4 on
+RW-H-022/T12, 1/1 on RW-H-023/T13 — always green in isolation + on
+immediate re-run) is now RESOLVED at the root (test-timing
+classification; bounded wait on the persistent fact).
+
+---
+
 Last updated: 2026-12-02 (RW-H-023, H-NET/H-MEDIA — branch
 `agent/H-NET/RW-H-023`, base main @ `31f1f53`;
 **MERGED (FF) to main @ `6596539d5aa168ca44830a1315cec1add6530a71`**
