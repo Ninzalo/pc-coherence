@@ -2,8 +2,10 @@
 
 Last updated: 2026-12-02 (RW-H-021, H-MEDIA — branch
 `agent/H-MEDIA/RW-H-021`, base main @ `bd5a30e`, code @ `4e79acb`;
-**NOT MERGED** — separate integration task): **paired-client
-frame_rate_request handling (FR-06, host half) — IMPLEMENTED.**
+**MERGED (FF) to main @ `b7b68cf`** (fast-forward, 2 commits;
+independently re-verified by the integration task, 2026-12-02)):
+**paired-client frame_rate_request handling (FR-06, host half) —
+IMPLEMENTED.**
 frame_rate_request was previously answered with a typed
 `not_implemented` even for PAIRED clients (placeholder in
 app/SessionAuth.cpp; superseded — the RW-H-020 note "frame_rate_request
@@ -92,6 +94,58 @@ live-capture MediaE2E tests honest-skip in session 0 — no real WGC),
 selftest -> selftest_ok (media keyframe received). No pre-existing
 SignalingE2E.MalformedFramesCountedNotCrash flake hit. Runner healthy
 (status=ok) at the end.
+
+**MERGED-MAIN VERIFICATION (T11-host integrate, 2026-12-02):**
+integration review confirmed scope (host-tree only, 12 files; ZERO
+client/protocol diff lines; canonical remote_windows.proto sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+UNCHANGED; the v0.1.0 Capability enum UNCHANGED — no frame-rate
+capability added, no new protocol type; the existing
+FrameRateRequest/StreamStatus types are consumed as-is), the dispatch
+(paired -> injected FrameRateService -> typed stream_status with the
+measured actual_fps; unpaired -> not_paired; null service -> legacy
+not_implemented; audit event session.frame_rate logs stable fields
+only — window UUID + target + state + measured + error, no PII), the
+per-window policy (target keyed by window_id, independent per window;
+bounds [0 paused .. 240 kFrameRateMaxFps]; out-of-range REJECTED
+typed invalid_fps, not clamped; unknown window_id -> typed not_found;
+0 -> pause; nothing applied on any rejection), the PUSH-PATH pacing
+(LatestFrameStore::onEncodedFrame consults the pacer BEFORE storing;
+a dropped AU does NOT advance the drop-obsolete latest() slot so the
+H-NET push loop emits at the target rate; NO win32 capture file in
+the diff — the WGC capture cadence is UNCHANGED, event-driven at the
+display refresh), KEYFRAME PRESERVED (the critical decode invariant:
+an IDR is NEVER dropped when the target > 0; the first keyframe after
+a re-sync/encoder error is NEVER dropped — awaiting_resync_keyframe,
+cleared by the first EMITTED keyframe; the 9.5 latest_key_ anchor is
+retained INDEPENDENTLY and only advances for emitted keyframes, so a
+fresh media consumer still starts on a keyframe — all pinned by
+tests), measured fps = the ACTUAL emitted AU rate over a rolling 2 s
+window (not the target: a 30 fps source with a 60 target measures
+30), the 16 new tests are real (real pacer + real registry + real
+SessionAuth + a FAKE capture/encode AU feed with a simulated clock —
+no real WGC, no real encode), no secrets in the diff, and the branch
+shape (b7b68cf = 4e79acb code + a docs-only STATUS.md commit; 2 ahead
+/ 0 behind main). FF-merged to main @ `b7b68cf` + pushed. Merged main
+re-verified INDEPENDENTLY (not the child's artifacts): macOS —
+FRESH configure + build in a wiped build dir (exit 0) + full ctest
+-> **288/288**, two full runs green; frame_rate_service_test 16/16 in
+3 isolation runs — deterministic. Windows runner (DESKTOP-PC, MSVC
+14.51 / SDK 26100) @ `4e79acb` (the branch code head, pre-merge
+exception fetch/checkout): **CLEAN full rebuild** (clean + build,
+from scratch) -> `RWH status=build_ok` — the WIN32 AppController
+production wiring (now including the FrameRateService) compiles under
+MSVC for the FIRST TIME; unit-tests -> **333/333 (100% tests passed)
+in 2 full runs** (317 baseline + 16 new; ctest_exit=0, tests_ok,
+deterministic; MediaE2E honest session-0 consent skip — no real WGC;
+no pre-existing SignalingE2E flake hit); selftest -> `RWH
+status=selftest_ok` (passed:true, media_keyframe received). Runner @
+`b7b68cf` (the MERGED main, via `prepare`): build -> build_ok,
+unit-tests -> **333/333 (100%)**, ctest_exit=0, tests_ok; selftest ->
+selftest_ok; macOS merged main @ `b7b68cf` -> build exit 0 + 288/288.
+Runner alive and healthy at the end: `RWH status=ok` (DESKTOP-PC).
+Client tree UNCHANGED (host-only diff) — the client build/tests are
+unaffected (not re-run; no client file touched).
 
 Last updated: 2026-12-02 (RW-H-020, H-WINDOWS — branch
 `agent/H-WINDOWS/RW-H-020`, base main @ `16ae42e`, code @
