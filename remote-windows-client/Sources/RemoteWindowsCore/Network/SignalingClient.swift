@@ -145,6 +145,18 @@ public final class SignalingClient {
     /// keeps it visible until the authoritative `window_remove`.
     /// Same delivery contract as `onCatalog`.
     public var onWindowActionResult: ((WindowActionResult) -> Void)?
+    /// Host `system_power_result` (control kind, paired-only): the typed
+    /// reply to a `system_power_request` this client sent
+    /// (`sendSystemPowerRequest`, task RW-C-010; host RW-H-015) — state
+    /// accepted/denied/failed + error code + host safe message. Previously
+    /// dropped by the `default:` branch. One request → one result: neither
+    /// the host nor the client auto-retries — a failure is reported to the
+    /// user, who retries explicitly by re-invoking the control (which
+    /// re-shows the confirmation). The caller (AppController /
+    /// `PowerControlModel`) surfaces the result; the safe message is
+    /// host-side user-facing text, shown verbatim.
+    /// Same delivery contract as `onCatalog`.
+    public var onSystemPowerResult: ((SystemPowerResult) -> Void)?
 
     // MARK: Internals
 
@@ -322,6 +334,34 @@ public final class SignalingClient {
         }
     }
 
+    // MARK: Power (task RW-C-010, FR-08 client; host RW-H-015)
+
+    /// Send a system power request (SLEEP or SHUTDOWN — the only two
+    /// legal actions; the protocol has no arbitrary commands).
+    /// PAIRED-ONLY — unpaired (or any other state) sends nothing and
+    /// returns `false` (PROTOCOL §6: power requests are paired-only).
+    /// Carries a fresh `request_id` + `sequence` (both required per
+    /// PROTOCOL §3 for system_power_request; the same shared
+    /// per-connection sequence counter as input_event / window_action).
+    /// The host replies with ONE typed `system_power_result` (state
+    /// accepted/denied/failed + error code + safe message), routed to
+    /// `onSystemPowerResult`. NO auto-retry: one request → at most one
+    /// result — the host never retries (RW-H-015) and the client never
+    /// resends; a failure is reported and the user retries explicitly by
+    /// re-invoking the control (which re-shows the confirmation dialog).
+    @discardableResult
+    public func sendSystemPowerRequest(_ action: RWPowerAction) -> Bool {
+        return withSyncResult {
+            guard _state == .paired else { return false }
+            sendEnvelope(Envelope(kind: .systemPowerRequest,
+                                  requestID: nextRequestID(),
+                                  sequence: nextSequence(),
+                                  payload: .systemPowerRequest(
+                                      SystemPowerRequest(action: action))))
+            return true
+        }
+    }
+
     // MARK: Transport events
 
     private func handleReady() {
@@ -465,6 +505,16 @@ public final class SignalingClient {
             }
         case .heartbeat:
             break // liveness only; last activity already updated
+        case .systemPowerResult(let result):
+            // Typed reply to a `system_power_request` this client sent
+            // (task RW-C-010; host RW-H-015). Paired-only, like the
+            // other control-result kinds — previously dropped by the
+            // `default:` branch.
+            if _state == .paired {
+                pendingCallbacks.append { [weak self] in
+                    self?.onSystemPowerResult?(result)
+                }
+            }
         default:
             break // other kinds (resize_ack, stream_status, ...) are later tasks
         }

@@ -89,6 +89,19 @@ final class AppController: NSObject, NSWindowDelegate,
     private var shortcutsToggleButton: NSButton!
     private var shortcutsSection: NSStackView!
 
+    // Power controls (RW-C-010, role C-POWER, FR-08 client): Sleep +
+    // Shut Down, each with a confirmation dialog that NAMES the PC (the
+    // paired host name) + warns about the effect. The model is the
+    // state machine (confirmation before any packet; Cancel = NO
+    // packet; Confirm = one system_power_request; result reported, NO
+    // auto-retry; paired-only); this controller renders the dialog +
+    // status line (code-reviewed AppKit, headless).
+    private var powerModel: PowerControlModel!
+    private var powerSection: NSStackView!
+    private var sleepButton: NSButton!
+    private var shutDownButton: NSButton!
+    private var powerStatusLabel: NSTextField!
+
     private static let catalogNameColumnID = NSUserInterfaceItemIdentifier("catalog.name")
     private static let catalogStatusColumnID = NSUserInterfaceItemIdentifier("catalog.status")
 
@@ -101,6 +114,7 @@ final class AppController: NSObject, NSWindowDelegate,
             transport: NWSignalingTransport(),
             config: .init(appVersion: AppController.clientVersion))
         self.client = wiredClient
+        self.powerModel = PowerControlModel(client: wiredClient)
         self.shortcutsModel = KeyboardShortcutsSettingsModel(
             preferences: preferences, store: CustomShortcutStore())
         super.init()
@@ -143,6 +157,11 @@ final class AppController: NSObject, NSWindowDelegate,
         wiredClient.onWindowActionResult = { [weak self] result in
             DispatchQueue.main.async {
                 self?.handleWindowActionResult(result)
+            }
+        }
+        wiredClient.onSystemPowerResult = { [weak self] result in
+            DispatchQueue.main.async {
+                self?.handleSystemPowerResult(result)
             }
         }
     }
@@ -218,6 +237,11 @@ final class AppController: NSObject, NSWindowDelegate,
 
         let catalogSection = makeCatalogSection()
 
+        // Power section (task RW-C-010): Sleep + Shut Down, each
+        // confirming (naming the PC + the effect) before any packet.
+        // Code-reviewed AppKit (headless CLT, no display).
+        let powerSection = makePowerSection()
+
         // Keyboard Shortcuts section (RW-C-004): hidden until the user
         // opens it from the toggle button (plan §6.1: Settings →
         // Keyboard Shortcuts).
@@ -232,7 +256,8 @@ final class AppController: NSObject, NSWindowDelegate,
         shortcutsSection.isHidden = true
 
         [title, version, hostRow, codeRow, stateLabel, hostNameLabel,
-         mediaStatusLabel, windowStatusLabel, shortcutsToggleButton,
+         mediaStatusLabel, windowStatusLabel, powerSection,
+         shortcutsToggleButton,
          shortcutsSection, catalogSection]
             .forEach { stack.addArrangedSubview($0) }
 
@@ -311,6 +336,33 @@ final class AppController: NSObject, NSWindowDelegate,
         return section
     }
 
+    // MARK: Power section (task RW-C-010, FR-08 client)
+
+    /// "Power" header + Sleep / Shut Down buttons + result status line.
+    /// The controls are enabled only while PAIRED (PROTOCOL §6: power
+    /// requests are paired-only; the model's `controlsEnabled` gate is
+    /// the backstop — unpaired, nothing is ever sent).
+    private func makePowerSection() -> NSStackView {
+        let headerLabel = makeLabel(L10n.t("power.title"), bold: true)
+        sleepButton = makeButton(L10n.t("power.sleep.button"),
+                                 action: #selector(sleepAction))
+        shutDownButton = makeButton(L10n.t("power.shutdown.button"),
+                                    action: #selector(shutDownAction))
+        let buttonsRow = NSStackView(views: [sleepButton, shutDownButton])
+        buttonsRow.orientation = .horizontal
+        buttonsRow.spacing = 8
+        powerStatusLabel = makeLabel("")
+        powerStatusLabel.textColor = .secondaryLabelColor
+        let section = NSStackView(views: [headerLabel, buttonsRow,
+                                          powerStatusLabel])
+        section.orientation = .vertical
+        section.alignment = .leading
+        section.spacing = 4
+        section.isHidden = true
+        powerSection = section
+        return section
+    }
+
     // MARK: Actions (each performs a real effect)
 
     @objc private func connectAction() {
@@ -370,6 +422,77 @@ final class AppController: NSObject, NSWindowDelegate,
         refreshCatalogUI()
     }
 
+    // MARK: Power actions (task RW-C-010, FR-08 client)
+
+    /// Sleep control: CONFIRMATION DIALOG FIRST (names the PC + the
+    /// effect), the `system_power_request` (action SLEEP) goes out only
+    /// on CONFIRM. CANCEL sends NOTHING (the model never sends on
+    /// cancel — there is no code path that does).
+    @objc private func sleepAction() {
+        presentPowerConfirmation(.sleep)
+    }
+
+    /// Shut Down control: same flow, action SHUTDOWN — the
+    /// confirmation additionally warns that unsaved data will be lost
+    /// (the v0.1.0 host result carries no unsaved-data field, so this
+    /// is the honest generic warning for the shutdown effect).
+    @objc private func shutDownAction() {
+        presentPowerConfirmation(.shutdown)
+    }
+
+    /// The confirmation flow (both power controls). `powerModel.begin`
+    /// builds the dialog content (PC name + effect warning) BEFORE any
+    /// packet; unpaired (or a request already in flight) it returns
+    /// `nil` and nothing is sent — the state is surfaced, not a silent
+    /// no-op (plan rule 6). The dialog is AppKit (NSAlert) —
+    /// code-reviewed headless; the model half is unit-tested.
+    private func presentPowerConfirmation(_ action: RWPowerAction) {
+        powerStatusLabel.stringValue = ""
+        guard let confirmation = powerModel.begin(action: action) else {
+            powerStatusLabel.stringValue = L10n.t("power.unavailable")
+            NSSound.beep()
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = confirmation.title
+        alert.informativeText = confirmation.message
+        alert.addButton(withTitle: L10n.t("power.confirm"))
+        alert.addButton(withTitle: L10n.t("power.cancel"))
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            // CONFIRM: exactly one system_power_request (the right
+            // action). No auto-retry — the result is reported when it
+            // arrives (handleSystemPowerResult).
+            if powerModel.confirm() {
+                powerStatusLabel.stringValue = L10n.t("power.status.pending")
+            } else {
+                // The paired session dropped between begin and confirm:
+                // the send was a no-op; surface it.
+                powerStatusLabel.stringValue = L10n.t("power.unavailable")
+                NSSound.beep()
+            }
+        } else {
+            // CANCEL: NO packet is sent (the model only sends on
+            // confirm); the controls return to idle.
+            powerModel.cancel()
+        }
+    }
+
+    /// Host `system_power_result` (the typed reply to the request we
+    /// sent — one request → one result; previously dropped by the
+    /// `SignalingClient`'s `default:` branch): REPORT it in the status
+    /// line (the host's safe message verbatim). NO auto-retry — the
+    /// model never resends; the user retries explicitly by invoking the
+    /// control again (fresh confirmation + fresh request).
+    private func handleSystemPowerResult(_ result: SystemPowerResult) {
+        powerModel.applyResult(result)
+        powerStatusLabel.stringValue = powerModel.statusText(for: result)
+        if result.state != .accepted {
+            NSSound.beep()
+        }
+    }
+
     /// Accepts `host` or `host:port` (port 1...65535; default 47987).
     static func parseHostAddress(_ raw: String) -> (host: String, port: Int)? {
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
@@ -397,6 +520,10 @@ final class AppController: NSObject, NSWindowDelegate,
             model.searchText = ""
             searchField.stringValue = ""
             catalogStatusLabel.stringValue = ""
+            // Power state goes with the session (task RW-C-010): no
+            // pending power request survives a re-pairing.
+            powerModel.reset()
+            powerStatusLabel.stringValue = ""
             // FR-07/8.1: connection loss → reset tracked key state so
             // a key cannot remain logically pressed.
             shortcutsModel.service.reset()
@@ -411,6 +538,13 @@ final class AppController: NSObject, NSWindowDelegate,
         pairingCodeField.isEnabled = codeEnabled
         submitCodeButton.isEnabled = codeEnabled
         hostAddressField.isEnabled = state == .disconnected
+        // Power controls (task RW-C-010): PAIRED-ONLY (PROTOCOL §6) —
+        // unpaired the section is hidden and the buttons disabled; the
+        // model's gate is the backstop (nothing is ever sent unpaired).
+        let paired = state == .paired
+        powerSection.isHidden = !paired
+        sleepButton.isEnabled = paired
+        shutDownButton.isEnabled = paired
         syncMediaChannel()
         refreshCatalogUI()
     }

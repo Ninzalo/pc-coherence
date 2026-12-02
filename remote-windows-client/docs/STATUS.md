@@ -1,8 +1,27 @@
 # macOS Client — STATUS
 
-Last updated: 2026-12-02 (RW-C-009 C-INPUT input-pipeline shortcut
-adaptation, FR-08 8.1 — the input story is complete: while a remote
-window is the ACTIVE input target (plan `inputDecision(for:) ==
+Last updated: 2026-12-02 (RW-C-010 C-POWER power controls UI, FR-08
+client — completes the power story with the host power adapter
+RW-H-015: Sleep + Shut Down controls, each with a CONFIRMATION dialog
+that NAMES the PC (the paired host name, substituted — never
+hardcoded) + warns about the effect (Shut Down: "This will shut down
+the Windows computer. Any unsaved data will be lost." — the honest
+generic warning, since the v0.1.0 host power result carries no
+unsaved-data/warning field; Sleep: "The Windows computer will go to
+sleep."); CANCEL sends NO packet, CONFIRM sends exactly one
+`system_power_request` (the right action SLEEP/SHUTDOWN, fresh
+`request_id` + shared `sequence`); the typed `system_power_result`
+(previously dropped by the `SignalingClient` `default:` branch) is now
+routed paired-only and REPORTED (the host's safe message verbatim)
+with NO auto-retry (one request → one result end to end; the user
+retries explicitly by re-invoking — fresh confirmation + fresh
+request); PAIRED-ONLY (unpaired → controls disabled + no packet, the
+same gate as input/window_action, RW-C-008); verified on task branch
+`agent/C-POWER/RW-C-010` from base `56dc67d` — NOT yet merged):
+`swift build` exit 0 + 1707/1707 Swift checks (21 suites) + probe
+loopback 60/60 decoded. Previous: RW-C-009 C-INPUT input-pipeline
+shortcut adaptation, FR-08 8.1 — the input story is complete: while a
+remote window is the ACTIVE input target (plan `inputDecision(for:) ==
 .route`), Mac keyboard shortcuts are translated to their Windows
 equivalents (⌘C → Ctrl+C, ...) at the `InputEvent`-assembly point and
 emitted as `input_event` key frames via the EXISTING
@@ -36,6 +55,7 @@ RW-C-005 @ `70b28656`, 905/905, RW-C-004 @ `8e812ae9`, 887/887,
 | **Multi-window PRESENTATION + relationship graph + window_update handling (C-WINDOWS, task RW-C-007 — Stage 3A client half; merged to main @ `4276cfd`)**: the plan's two C-WINDOWS coordinators, in `RemoteWindowsCore/Windows/` (headless, pure, unit-tested): (a) `RemoteWindowRelationshipCoordinator` — per-window record {parent/owner REMOTE window_ids, role, modal, z-order, state, title, DPI geometry} + `active`; `window_announce` → idempotent UPSERT by `window_id` (create-if-new / replace-in-place — the Host sends updates as re-sent announces, the documented workaround), `window_update` → partial apply (unknown windows are an honest no-op), `window_remove` → erase; (b) `ModalWindowCoordinator` → `RemoteWindowPresentationPlan` per window: z-order (host rank 0 = frontmost → client index 0 = top), visibility (hidden/minimized/visible=false → NSWindow hidden), modality blocking (a modal window blocks its window group — the parent/owner connected component — except itself and its own descendants, so nested confirmations stay interactive; an unattached modal blocks every other window), and the single key window (frontmost modal → frontmost host-active → frontmost visible). `RemoteWindowGeometry`: host physical-px client-area geometry (top-left origin) → client screen points (DPI-scaled; anchored to the same distance from the top-left of the client's primary screen, AppKit y-flip — no cross-display mapping: the v0.1.0 wire carries no host display enumeration). `SignalingClient`: new `onWindowUpdate` callback — `.windowUpdate` was silently dropped by the `default:` branch before; now routed paired-only like the other window kinds. `AppController`: `handleWindowAnnounce` is the idempotent upsert (new window → register cipher + ONE `VideoSurfaceView` at the Host's geometry + register decode sink; known window → update the existing NSWindow in place — title + frame, NEVER a duplicate; the stream cipher is re-registered ONLY when the Host's capture surface changed — width/heigh... [truncated]
 | **Input routing + source-side dismissal on video windows (C-WINDOWS, task RW-C-008 — the Stage 3A interactivity client half, merged to main @ `f0ce37b`; host counterparts RW-H-018 input routing + RW-H-019 safe close)**: `RemoteWindowsCore/Windows/RemoteInputMapper` (pure, AppKit-free): physical kVK_* code → Windows VK (modifier keys → their own side-specific VK down/up events — host `input_router.hpp` builds the Windows virtual-key state from them; Fn has no Windows counterpart → no wire event), `NSEvent.ModifierFlags` → the 0...0xF WIN_MOD bits at event time, and AppKit bottom-left client points → top-left wire coordinates (y-flip only, NOT clamped — the host `input_router.cpp` maps them to a screen point and only the SendInput absolute space is clamped), assembling the `InputEvent` that carries the SOURCE window_id. `RemoteWindowPresentationPlan.inputDecision(for:)` (RW-C-007 plan extended): `.route` (visible + unblocked — the key window AND a visible non-key window: the Host brings the target to the foreground on every routed event and re-announces the result, the client re-plans) / `.blockedByModal` (a blocked window NEVER emits — the hit-swallowing overlay stays the first line, this is the model-level backstop) / `.notVisible` (hidden/minimized/unknown — honest drop). `RemoteWindowsCore/Windows/RemoteWindowDismissalCoordinator`: the per-window close state machine — main window → `stop_streaming` (UNSHARE ONLY — the app keeps running, the client never silently terminates it; a main window is NEVER request_close'd), auxiliary → `request_close` (the Host posts WM_CLOSE, the app decides — no force-kill, RW-H-019), a duplicate close while pending is blocked (no duplicate remote request), `ok` keeps the pending marker (KEEP VISIBLE UNTIL CONFIRMED — the authoritative teardown is the Host's `window_remove`, RW-H-017; the presentation is never hidden on `ok` alone), `denied`/`failed` (e.g. `close_refused`/`close_failed`) clear the pending request (the affordance works again) and return the host error code + safe message for reporting — the presentation STAYS visible (the remote window is still there), `resolve` on `window_remove` (idempotent), `reset` on disconnect. `SignalingClient`: new public PAIRED-ONLY send API `sendInput(_:)` (`input_event`: per-connection `sequence` starting at 0, reset on `connect`; no `request_id` — input_event has no typed result in schema v0.1.0) and `sendWindowAction(_:)` (`window_action`: fresh `request_id` + the shared per-connection sequence — both required per PROTOCOL §3; unpaired = nothing sent, returns false); new `onWindowActionResult` callback — `.windowActionResult` was silently dropped by the `default:break` before — now routed paired-only like the other window kinds. `RemoteWindowsApp/Video/RemoteInputCaptureView`: a thin NSView content-view forwarder installed on each video window (mouseDown/Up, mouseDragged/moved, rightMouseDown/Up, scrollWheel, keyDown/keyUp, flagsChanged → `RemoteInputMapper` → `onInput` callback carrying the event's window_id; `acceptsFirstMouse` = true) — the bounded AppKit approach (no NSEvent monitors, no global hooks). `AppController`: `routeInput(from:input:)` gates every captured event on paired state + the plan's `inputDecision` (a blocked window's events never reach the wire); the native close button is INTERCEPTED (`windowShouldClose` sends the remote action and keeps the local NSWindow — no silent local-only close; the button is disabled while a close is pending, re-enabled on failure, refreshed on every plan); a failed close shows the host's safe message in the window status label + beep (the presentation stays visible and retryable); `window_remove` is the only teardown (dismissal `resolve` + surface removal); the MAIN window's close button sends `stop_streaming` and the client app keeps running | 23 new cases / 241 new checks in `InputRoutingSuite` (11: mapper VK translation incl. side-specific modifier VKs + 1...0xFF domain check, modifier bits + noise normalization, y-flip incl. out-of-bounds preserved, window-targeted InputEvent assembly, plan inputDecision modality (blocked parent emits nothing, key window routes), sendInput paired-only + strictly-increasing shared sequence + per-connection reset, sendWindowAction request_id + sequence) and `WindowDismissalSuite` (12: auxiliary request_close + duplicate prevention, main stop_streaming never terminate, failed/denied close keeps visible + reported + retryable, ok keeps pending until the authoritative window_remove, wrong-kind/unpending results are no-ops, reset, window_action_result routed paired-only (regression for the old drop), and the full lifecycle over the real SignalingClient callback path: auxiliary close → request_close → ok → window_remove → teardown; failed close → stays visible → retry → teardown; main close → stop_streaming → window_remove). GUI rendering + live NSWindow event capture NOT RUN (headless CLT, no display — project convention: AppKit behavior code-reviewed; the mapper/plan/coordinator model is fully unit-tested) |
 | **Input-pipeline shortcut adaptation (C-INPUT, task RW-C-009, FR-08 8.1 — completes the input story; merged to main @ `32dd3dd`, 2026-12-02, fast-forward from base `286f3b2`)**: `RemoteWindowsCore/Keyboard/ShortcutAdaptationPipeline` (pure, AppKit-free, unit-tested) — the RW-C-004 `ShortcutAdaptationService` applied at the `InputEvent`-assembly point of the RW-C-008 pipeline: WHILE a remote window is the ACTIVE input target (the plan's `inputDecision(for:) == .route` — the same gate the routing applies; the AppController supplies the decision only while paired, so the service sees exactly the events that reach the remote app), a matched Mac shortcut (the plan's normative 16-rule table, FR-08 8.2 — e.g. ⌘C → Ctrl+C) is translated to its Windows chord and the chord's ordered key frames (modifier-downs, key-down, key-up, modifier-ups in reverse, at-event-time bits) are returned IN ORDER; `.consumed` (in-flight chord keys) emits NOTHING (no stray Windows key-ups, FR-07); `.passthrough` (plain keys / Shift-only / every unmatched or untranslatable combo, master off) falls through to the UNCHANGED RW-C-008 baseline kVK→WinVK mapping — nothing is ever dropped; NO remote window active (decision ≠ `.route` / nil — the user is in a local macOS app) → NO translation (local Mac shortcuts behave normally); mouse events unaffected. `RemoteInputCaptureView` now emits keys through this seam (the view stays a thin NSEvent forwarder; `shortcutService` + `shortcutInputDecision` wired per surface by the AppController, forwarded through `VideoSurfaceView` like `onInput`); the `.adapted` frames go out as `input_event` key frames via the EXISTING `SignalingClient.sendInput` path (no duplicate send path). Mapping note: ⌘⇧Z (redo) follows the plan's normative catalog to the Windows convention **Ctrl+Y** (not the generic Ctrl+Shift+Z) — the reused service implements the FR-08 8.2 table | 9 new cases / 349 new checks in `ShortcutAdaptationPipelineSuite` (suite count 19 → 20): pinned literal chords (Cmd+C/V/X/A/Z/N/W/F → Ctrl+*, each the 4-frame Ctrl-down/key-down/key-up/Ctrl-up sequence with at-event-time bits; Cmd+Shift+Z → Ctrl+Y catalog redo target), plain/Shift-only pass-through (plain 'a' → vk A bits 0; Shift+A → vk A bits 0x1; Shift-up → VK_LSHIFT), unmatched combos pass through (Cmd+B → vk B bits 0x8; Ctrl+Cmd+D → bits 0xA; Fn → no wire event — baseline unchanged, nothing dropped), master-off → baseline, active-target gating (.route → translated; .blockedByModal/.notVisible/nil/no-service → baseline Win+C; service untouched by gated-out events → next .route still translates), chord lifecycle (Cmd-down baseline Win-down, adapted chord, source C-up + Cmd-up CONSUMED on the seam, then fresh baseline), reset clears in-flight state (FR-07), and FAKE-TRANSPORT emission (FakeSession paired → window_announce → graph → ModalWindowCoordinator plan → key window = active target → 5 `input_event` key frames on the wire in translated order [Win↓, Ctrl↓(0x2), C↓(0x2), C↑(0x2), Ctrl↑(0x0)], no request_id, every frame targets the source window_id; unknown window → gate drops + baseline, not translated). NSWindow key-event capture + the AppController wiring NOT RUN headless (CLT, no display) — model + wire level unit-tested, AppKit mapping code-reviewed (project convention). No protocol change (the client `Protocol/Contract/` snapshot is untouched); host tree untouched |
+| **Power controls UI (C-POWER, task RW-C-010, FR-08 client — completes the power story with the host power adapter RW-H-015)**: `RemoteWindowsCore/Power/PowerControlModel` (pure, unit-tested state machine): `begin(action:)` builds and returns the CONFIRMATION (names the PC — the paired host name from the pairing challenge, substituted into the localized string, never hardcoded — + the effect warning) BEFORE any packet; `cancel()` sends NOTHING (no code path sends on cancel); `confirm()` sends exactly ONE `system_power_request` (the right action SLEEP/SHUTDOWN); `applyResult` REPORTS the host's typed `system_power_result` (state accepted/denied/failed + error code + host safe message shown verbatim — machine codes stay out of resources) with NO auto-retry (one request → one result end to end; the user retries explicitly by re-invoking — fresh confirmation + fresh request); no parallel power requests while one is in flight (duplicate power actions are dangerous); `reset()` on session teardown. Unsaved-data honesty: the v0.1.0 host power result carries NO unsaved-data/warning field (action/state/error_code/safe_message only — verified in host `core/power_policy.hpp`/`power_service.hpp` + `remote_windows.proto`), so the client never fabricates a host-side unsaved-data state: the SHUT DOWN confirmation always shows the generic "Any unsaved data will be lost" warning (the shutdown effect), SLEEP only the sleep effect. `SignalingClient`: new public PAIRED-ONLY `sendSystemPowerRequest` (fresh `request_id` + the shared per-connection `sequence`, the same gate as input/window_action, RW-C-008) + `onSystemPowerResult` callback — `.systemPowerResult` was silently dropped by the `default:` branch before; now routed paired-only like the other control-result kinds. AppKit (code-reviewed headless): a Power section in the main window (Sleep + Shut Down buttons, result status line) shown/ enabled only while PAIRED (unpaired → hidden + disabled, the model's gate is the backstop), NSAlert `.warning` confirmation (Confirm = first button, Cancel = second); Cancel → `model.cancel()` (no packet); Confirm → `model.confirm()` + "Sending power request…" until the typed result arrives, which is reported in the status line (beep on non-accepted); all strings via `L10n` (14 new `power.*` keys in `Localizable.en.json`) | `PowerControlSuite` 12 cases / 98 checks (fake transport; NO real power action — only the in-memory `FakeTransport`): confirmation names the PC + warns before any packet (sendCount unchanged, zero `system_power_request` envelopes), CANCEL → zero packets, CONFIRM → exactly one request with the right action (SLEEP/SHUTDOWN) + fresh request_id + strictly-increasing sequence, failure result (privilege_denied) reported with the host safe message + NO second request automatically (exactly 1 on the wire) + explicit retry allowed (2 after re-invocation), accepted/failed results reported honestly (safe message verbatim; error code the fallback when absent), unpaired (disconnected AND pairing) → controls disabled + nothing sent (the paired-only send itself is the authoritative gate), no parallel power request while one is in flight, `system_power_result` routed paired-only (suppressed before pairing — regression for the old `default:` drop) |
 | Preferences: versioned UserDefaults model (`inactive_fps` default 10, range 1–60; host address/port 47987; master shortcut toggle; `settingsSchemaVersion = 1`) | `PreferencesSuite` 3 cases pass |
 | Pinned protocol contract snapshot v0.1.0 in `Protocol/Contract/` (27 files incl. the RW-H-006 media golden vectors `test-vectors/media/`, SHA256SUMS-verified) via `tools/sync_protocol_from_host.sh`; provenance `single-repo:<commit>` | `shasum -a 256 -c SHA256SUMS` → 27 OK (re-synced 2026-11-24 at host commit `d270d15`; sync tool updated to include `test-vectors/` subdirectories) |
 | Protocol adapter (`RemoteWindowsCore/Network/`): envelope JSON codec, semantic validation (1:1 port of Host `core/protocol_validation.cpp`, same error codes/bounds), framing (uint32 BE, 8 MiB cap, incremental `FrameReader`) — reused unchanged by the signaling client | `ProtocolCodecSuite` (20 cases), `ProtocolVectorSuite` (all 22 canonical vectors), `FramingSuite` (6 cases) pass |
@@ -44,7 +64,30 @@ RW-C-005 @ `70b28656`, 905/905, RW-C-004 @ `8e812ae9`, 887/887,
 
 ## Last successful build (this tree, Mac mini)
 
-Commands (merged main @ `32dd3dd`, main checkout,
+Commands (task branch `agent/C-POWER/RW-C-010` from base `56dc67d` —
+NOT yet merged; the integration task merges + re-verifies):
+```
+cd remote-windows-client
+swift build                                          # exit 0
+swift run RemoteWindowsAppTests        # 1707 checks, exit 0
+swift run RemoteWindowsMediaProbe --loopback --duration 4   # exit 0
+```
+Result: 2026-12-02, macOS 27.2.1, Swift 6.4.2 (Command Line Tools —
+no full Xcode), SwiftPM. Build clean (exit 0).
+**1707/1707 test checks PASSED on the task branch, 0 failures**
+(exit code 0) — 1609 baseline (merged main @ `56dc67d`) + 98 new
+checks in `PowerControlSuite` (12 cases, RW-C-010; suite count
+20 → 21). Probe loopback report (machine-parseable JSON on stdout):
+`decodedFrameCount: 60, decodeErrorCount: 0` (exit 0) — the decode
+path is unchanged by this task. The NSAlert power confirmation
+dialog + Power section rendering NOT RUN headless (CLT, no display)
+— the model + wire level is unit-tested, the AppKit mapping is
+code-reviewed. NO real power action was triggered (tests use the
+in-memory `FakeTransport` only; the host adapter RW-H-015 is
+unreached by design). Host tree and protocol snapshot untouched
+(client-only change; no host file touched).
+
+Historical record (merged main @ `32dd3dd`, main checkout,
 fast-forward-merged 2026-12-02 from `agent/C-INPUT/RW-C-009`,
 base `286f3b2` — re-verified on the merge):
 ```
@@ -220,7 +263,17 @@ Historical pre-merge record: main @ `c5320e3` (2026-11-25) passed
   merged main). Still NOT RUN: live NSWindow key-event capture
   (headless CLT, no display — the AppKit forwarder is code-reviewed)
   and real-host E2E, plus visual verification of the settings UI.
-- Power controls UI (FR-11/12).
+- Power controls UI (FR-11/12) — **implemented, unit-tested, on task
+  branch `agent/C-POWER/RW-C-010` (2026-12-02; awaiting integration
+  merge)**: Sleep + Shut Down with a confirmation dialog that names
+  the PC + warns about the effect (shut down: unsaved data lost —
+  the honest generic warning, the v0.1.0 host result has no
+  unsaved-data field; sleep: PC to sleep); Cancel = no packet,
+  Confirm = one `system_power_request`, typed result reported with
+  NO auto-retry, paired-only (1707/1707 on the branch). Still
+  NOT RUN: the NSAlert confirmation dialog rendering (headless CLT,
+  no display — code-reviewed) and real-host power E2E (HUMAN-gated
+  — no test may trigger a real sleep/shutdown).
 - Pairing-secret persistence in the Keychain (later security task;
   RW-C-001 deliberately persists nothing).
 - `.app` bundle packaging (MVP runs as a SwiftPM executable).
@@ -252,7 +305,13 @@ changed to `192.168.100.139` in the host-address field for the test
 
 ## Next tasks
 
-1. ~~C-WINDOWS input routing + source-side dismissal~~ — **merged to main
+1. **Integrate RW-C-010** (task branch `agent/C-POWER/RW-C-010`,
+   base `56dc67d`, 1707/1707 + probe 60/0 on the branch): the power
+   controls UI (FR-08 client) — confirm scope/correctness/secrets,
+   FF-merge to main, re-verify the merged revision, record the merge
+   in STATUS.md. Real-host power E2E (a genuine Sleep/Shut Down
+   against DESKTOP-PC) stays HUMAN-gated on the integration record.
+2. ~~C-WINDOWS input routing + source-side dismissal~~ — **merged to main
    @ `f0ce37b` (RW-C-008, 2026-12-02, fast-forward from base `4153633`)**:
    mouse/key capture on the video NSWindows →
    `InputEvent` frames via the new public paired-only
@@ -264,7 +323,7 @@ changed to `192.168.100.139` in the host-address field for the test
    the model + wire level (client RW-C-008 + host RW-H-017/018/019);
    live NSWindow key-event capture + real-host E2E (item 2) remain
    open.
-2. ~~Input-pipeline stage (C-WINDOWS window tracking + H-INPUT): apply
+3. ~~Input-pipeline stage (C-WINDOWS window tracking + H-INPUT): apply
    `ShortcutAdaptationService.translate` only while a remote window is
    the active input target and emit `.adapted` sequences as
    `input_event` key frames (the documented seam; FR-08 8.1 gate;
@@ -277,7 +336,7 @@ changed to `192.168.100.139` in the host-address field for the test
    `sendInput` path; plain keys + untranslatable combos pass through
    unchanged (no dropped input). 1609/1609 on merged main (349 new
    checks). Live NSWindow capture + real-host E2E remain open.
-3. C-MEDIA follow-ups (post-integration): pixel-output verification of
+4. C-MEDIA follow-ups (post-integration): pixel-output verification of
    the decode/render path when a display is available (NOT RUN
    headless), and a media-channel reconnect policy after a §9.6 failure
    (currently: teardown until re-pairing).
