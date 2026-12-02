@@ -1,8 +1,25 @@
 # Windows Host — STATUS
 
 Last updated: 2026-12-02 (RW-H-023, H-NET/H-MEDIA — branch
-`agent/H-NET/RW-H-023`, base main @ `31f1f53`; pushed, **NOT merged**
-— T13-host, the HOST half of the media-channel reliability task;
+`agent/H-NET/RW-H-023`, base main @ `31f1f53`;
+**MERGED (FF) to main @ `6596539d5aa168ca44830a1315cec1add6530a71`**
+(fast-forward, 4 commits; the INTEGRATION task verified the BRANCH HEAD
+at `6596539` = the reported result_sha [code @ `e2a57b6` + 2 docs
+commits], independently re-verified pre-merge — macOS build 317/317
+(one hit of the PRE-EXISTING FLAKE-HNET member
+`SignalingE2E.MalformedFramesCountedNotCrash` in the first full run:
+green in isolation + green on immediate re-run ⇒ pre-existing, NOT a
+regression; the changed media paths are never executed by the signaling
+test) + a FRESH RelWithDebInfo configure+build 317/317; Windows runner
+(task-branch fetch + checkout at `6596539`): clean + build_ok +
+363/363 + selftest_ok, runner healthy — and re-verified the MERGED
+revision: macOS 317/317 (standard build dir) + 317/317 (fresh
+RelWithDebInfo configure+build); Windows runner `prepare 6596539`
+(merged main): build_ok + 363/363 + selftest_ok, runner healthy; the
+client tree is UNCHANGED and the canonical protocol is UNCHANGED,
+sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c).
+T13-host is the HOST half of the media-channel reliability task;
 T13-client is the separate client half):
 **T13-host / FR reliability (HOST half) — PROTOCOL §9 media-channel
 AUTO-RECONNECT (a paired client's dropped media channel is re-
