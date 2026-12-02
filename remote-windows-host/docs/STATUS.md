@@ -2,11 +2,15 @@
 
 Last updated: 2026-12-02 (RW-H-022, H-NET/H-SEC — branch
 `agent/H-NET/RW-H-022`, base main @ `5c56874`, code @ `f347034`;
-**NOT merged — a separate INTEGRATION task FF-merges to main +
-re-verifies the MERGED revision**): **FR-10/Stage-11 HOST security
-hardening — the LAN-only posture for the 0.0.0.0 bind + the
-malformed/oversized robustness suite + the offline (no-internet)
-verification — IMPLEMENTED.**
+**MERGED (FF) to main @ `f1e953c0bc3332d804ac7a86e1d301dcc92e1135`**
+(fast-forward, 2 commits; branch head verified at `f1e953c` = the
+reported result_sha; the INTEGRATION task independently re-verified the
+MERGED revision: macOS fresh-rebuild 309/309 + Windows runner
+`prepare f1e953c` build_ok, 355/355, selftest_ok, runner healthy)):
+**FR-10/Stage-11 HOST security hardening — the LAN-only posture for
+the 0.0.0.0 bind (Option A + C) + the malformed/oversized robustness
+suite + the offline (no-internet) verification — IMPLEMENTED +
+MERGED.**
 
 Posture (assessed, then hardened — no existing security weakened; the
 canonical protocol is UNCHANGED, sha256
