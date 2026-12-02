@@ -60,6 +60,8 @@
   "video.channel.rejected": "Rejected by the Windows Host",
   "video.channel.failed": "Failed: %@",
   "video.channel.closed": "Closed",
+  "video.channel.reconnecting": "Reconnecting…",
+  "video.channel.mediaLost": "Media lost — the video stream could not be re-established. Disconnect and re-pair to resume.",
   "video.resize.title": "Remote Window Size",
   "video.resize.hint": "Resize a remote window locally to the size you want, then ask the Windows Host to apply it. The Host may clamp the size; the applied size is shown below.",
   "video.resize.button": "Resize Remote Window",

@@ -50,7 +50,23 @@ final class AppController: NSObject, NSWindowDelegate,
     // pipeline (one per host window_id).
     private let pipeline = VideoPipeline()
     private var streamState: MediaStreamState?
-    private var mediaChannel: MediaChannel?
+    /// Media-channel AUTO-RECONNECT (task RW-C-015, the client half of
+    /// the Host's merged RW-H-023): when the media channel (47988)
+    /// drops mid-session — socket close, a §9.6 GCM-tag/framing
+    /// failure, a handshake reject — the signaling session (47987) is
+    /// unaffected and the client STAYS PAIRED; this model re-establishes
+    /// the media channel on the client's own (a FRESH `MediaChannel` +
+    /// FRESH `MediaStreamState` — per-window GCM packet_counters
+    /// restart at 0, matching the Host's per-Conn reset — re-running
+    /// the §9.2 handshake with the EXISTING session key: NO
+    /// re-pairing), BOUNDED (5 retries, 1/2/4/8/8s backoff) with the
+    /// HONEST `.mediaLost` terminal state — never an infinite loop,
+    /// never two media connections at once (the Host's
+    /// one-per-session supersession retires any stale duplicate). This
+    /// controller is the thin AppKit layer (it builds the channels +
+    /// streams frames to the pipeline). Code-reviewed AppKit (headless
+    /// CLT, no display).
+    private var mediaReconnect: MediaReconnectController!
     private var mediaStatusLabel: NSTextField!
 
     // Multi-window presentation (RW-C-007, role C-WINDOWS): the
@@ -217,6 +233,19 @@ final class AppController: NSObject, NSWindowDelegate,
         self.shortcutsModel = KeyboardShortcutsSettingsModel(
             preferences: preferences, store: CustomShortcutStore())
         super.init()
+        // Media auto-reconnect (task RW-C-015): the model owns the
+        // bounded retry state machine (main-thread-only, like the rest
+        // of the session wiring); this controller builds the channels
+        // and streams the frames to the pipeline. The production
+        // scheduler uses one-shot timers on the main queue.
+        self.mediaReconnect = MediaReconnectController(
+            isPaired: { [weak self] in
+                self?.client.state == .paired
+            },
+            makeChannel: { [weak self] in
+                self?.buildMediaChannel()
+            },
+            scheduler: MainQueueReconnectScheduler())
         // Transport callbacks may arrive off the main queue — hop.
         wiredClient.onStateChanged = { [weak self] state in
             DispatchQueue.main.async {
@@ -1428,16 +1457,19 @@ final class AppController: NSObject, NSWindowDelegate,
 
     // MARK: Media channel (RW-C-003)
 
-    /// Start the §9 media channel on pairing (same host as signaling,
-    /// TCP 47988), tear it down on disconnect/reject. The handshake
+    /// Manage the §9 media channel against the session state. PAIRED +
+    /// the reconnect controller idle → start (the first channel at
+    /// pairing, or a fresh start after a re-pairing). NOT paired →
+    /// stop (the full session teardown). While the controller is
+    /// active / mid-reconnect / media-lost it owns the next step —
+    /// this function never races it (task RW-C-015). The handshake
     /// proves the §9.3 session key without transmitting it; the session
     /// key itself never leaves these objects and is never logged
     /// (content policy).
     private func syncMediaChannel() {
-        let paired = client.state == .paired
-        if paired {
-            if mediaChannel == nil {
-                startMediaChannel()
+        if client.state == .paired {
+            if mediaReconnect.state == .idle {
+                mediaReconnect.start()
             }
         } else {
             stopMediaChannel()
@@ -1445,16 +1477,52 @@ final class AppController: NSObject, NSWindowDelegate,
         refreshMediaLabel()
     }
 
-    private func startMediaChannel() {
+    /// Build a FRESH media channel (the initial pairing connection OR a
+    /// bounded reconnect, task RW-C-015):
+    /// - a FRESH `MediaStreamState` — the Host restarts its per-Conn
+    ///   GCM packet_counters at 0 on every (re)connection (RW-H-023),
+    ///   so the client's per-window counters restart at 0 here to
+    ///   match (CRITICAL: if they disagreed, every GCM tag would fail);
+    /// - every window known from the control channel RE-REGISTERED
+    ///   (the Host does NOT re-announce windows on a media
+    ///   re-connection);
+    /// - the decode pipeline RESET (`pipeline.resetDecoders()` — fresh
+    ///   VideoToolbox sessions, ready for the re-connection's first
+    ///   packet, which MUST be a keyframe per §9.5; the video
+    ///   NSWindows + their held last frame stay up — no mid-GOP
+    ///   resume);
+    /// - the channel wired to feed the pipeline and report lifecycle
+    ///   back to the `MediaReconnectController`.
+    /// The §9.2 handshake is (re)done with the EXISTING session key
+    /// (derived once on pairing) — NO re-pairing.
+    private func buildMediaChannel() -> MediaChannel? {
         guard let sessionKeyHex = client.mediaSessionKey,
               let rawSessionKey = try? MediaKeys.rawSessionKey(fromHex: sessionKeyHex)
         else {
-            return
+            return nil   // no key: the controller reports mediaLost
         }
         let state = MediaStreamState(sessionKeyHex: sessionKeyHex)
+        for record in windowGraph.allRecords {
+            do {
+                _ = try state.register(windowID: record.windowID)
+            } catch {
+                // Key derivation for this window failed (should not
+                // happen with a well-formed session key): skip the
+                // window — never a crash (FR-13).
+                continue
+            }
+        }
+        // Decode-state reset (fresh VT sessions; the sinks — the video
+        // NSWindows — are NOT closed; their last frame stays held).
+        pipeline.resetDecoders()
         let channel = MediaChannel(host: preferences.hostAddress,
                                    sessionKey: rawSessionKey,
                                    state: state)
+        channel.onOpen = { [weak self] in
+            DispatchQueue.main.async {
+                self?.mediaReconnect.noteChannelOpen(channel: channel)
+            }
+        }
         channel.onFrame = { [weak self] frame in
             // Arrives on the channel's queue — hop to the main thread
             // (decode/render are main-thread UI work).
@@ -1467,25 +1535,43 @@ final class AppController: NSObject, NSWindowDelegate,
         }
         channel.onClosed = { [weak self] reason in
             DispatchQueue.main.async {
-                guard let self, self.mediaChannel === channel else { return }
-                if reason != nil {
-                    // §9.6 failure: tear down channel + streams +
-                    // windows; the signaling session is unaffected.
-                    self.mediaChannel = nil
-                    self.streamState = nil
-                    self.pipeline.removeAll()
-                }
-                self.refreshMediaLabel()
+                self?.handleMediaChannelClosed(channel: channel,
+                                               reason: reason)
             }
         }
         streamState = state
-        mediaChannel = channel
-        channel.connect()
+        return channel
+    }
+
+    /// The media channel this controller built reported a close:
+    /// - `nil` reason = a clean self-initiated close (session teardown
+    ///   via `stopMediaChannel`) — the controller already reset.
+    /// - a §9.6 reason = a media-channel failure (socket close, GCM
+    ///   tag, framing, handshake reject) while the session may still be
+    ///   PAIRED — the signaling connection is architecturally
+    ///   separate. Free the closed channel's stream state (the
+    ///   reconnect builds a fresh one — its per-window counters
+    ///   restart at 0, matching the Host) and hand the failure to the
+    ///   `MediaReconnectController` (the bounded retry / the honest
+    ///   media-lost transition). The video windows themselves STAY
+    ///   (frozen on their last frame): the re-connection resumes them
+    ///   from a fresh keyframe (task RW-C-015).
+    private func handleMediaChannelClosed(channel: MediaChannel,
+                                          reason: MediaChannel.ClosedReason?) {
+        guard mediaReconnect.currentChannel === channel else { return }
+        if reason != nil {
+            streamState = nil
+            mediaReconnect.noteChannelClosed(channel: channel,
+                                             reason: reason)
+        }
+        refreshMediaLabel()
     }
 
     private func stopMediaChannel() {
-        mediaChannel?.close()
-        mediaChannel = nil
+        // The controller cancels any pending retry + self-closes the
+        // current channel (it reports onClosed(nil); the stale guard
+        // in handleMediaChannelClosed drops it).
+        mediaReconnect.stop()
         streamState = nil
         pipeline.removeAll()   // closes every video NSWindow
         windowGraph.reset()
@@ -1545,23 +1631,31 @@ final class AppController: NSObject, NSWindowDelegate,
     /// Afterwards the full presentation plan is re-applied (z-order,
     /// modality blocking, visibility, key window).
     private func handleWindowAnnounce(_ announce: WindowAnnounce) {
-        guard client.state == .paired, streamState != nil else { return }
+        guard client.state == .paired else { return }
         let previous = windowGraph.record(for: announce.windowID)
         let incoming = RemoteWindowRecord(announce: announce)
         let needsCipherRegistration = previous == nil
             || incoming.captureSurfaceChanged(from: previous!)
         if needsCipherRegistration {
-            do {
-                _ = try streamState?.register(windowID: announce.windowID)
-            } catch {
-                // Key derivation for this window failed (should not
-                // happen with a well-formed session key): surface it,
-                // skip the window — never a crash (FR-13).
-                mediaStatusLabel.stringValue =
-                    String(format: L10n.t("video.channel.failed"),
-                           "stream registration")
-                return
+            if streamState != nil {
+                do {
+                    _ = try streamState?.register(windowID: announce.windowID)
+                } catch {
+                    // Key derivation for this window failed (should
+                    // not happen with a well-formed session key):
+                    // surface it, skip the window — never a crash
+                    // (FR-13).
+                    mediaStatusLabel.stringValue =
+                        String(format: L10n.t("video.channel.failed"),
+                               "stream registration")
+                    return
+                }
             }
+            // streamState == nil: a media reconnect is in flight
+            // (task RW-C-015) — the window is recorded in the graph
+            // now; the next channel build re-registers its cipher
+            // (fresh packet_counter = 0, matching the Host's per-Conn
+            // reset).
         }
         windowGraph.upsert(incoming)
         // Title = the announced title, rendered as host data — only
@@ -1634,7 +1728,7 @@ final class AppController: NSObject, NSWindowDelegate,
     /// `SignalingClient`'s `default:` branch). A window never announced
     /// is an honest no-op (the Host only updates announced windows).
     private func handleWindowUpdate(_ update: WindowUpdate) {
-        guard client.state == .paired, streamState != nil,
+        guard client.state == .paired,
               let previous = windowGraph.record(for: update.windowID) else {
             return
         }
@@ -1645,14 +1739,20 @@ final class AppController: NSObject, NSWindowDelegate,
             // The Host recreated the capture session (new keyframe +
             // counter reset): re-register the cipher and the fresh
             // decode state; the surface is the same NSWindow.
-            do {
-                _ = try streamState?.register(windowID: update.windowID)
-            } catch {
-                mediaStatusLabel.stringValue =
-                    String(format: L10n.t("video.channel.failed"),
-                           "stream registration")
-                return
+            if streamState != nil {
+                do {
+                    _ = try streamState?.register(windowID: update.windowID)
+                } catch {
+                    mediaStatusLabel.stringValue =
+                        String(format: L10n.t("video.channel.failed"),
+                               "stream registration")
+                    return
+                }
             }
+            // streamState == nil (a media reconnect is in flight, task
+            // RW-C-015): the surface change is already recorded in
+            // the graph; the next channel build re-registers the
+            // cipher + fresh decode state.
             pipeline.register(windowID: update.windowID, surface: surface)
         }
         let title = record.title.isEmpty
@@ -1874,17 +1974,33 @@ final class AppController: NSObject, NSWindowDelegate,
         let text: String
         if client.state != .paired {
             text = L10n.t("video.channel.idle")
-        } else if let channel = mediaChannel {
-            switch channel.state {
-            case .idle, .handshaking:
-                text = L10n.t("video.channel.connecting")
-            case .open:
-                text = L10n.t("video.channel.open")
-            case .closed:
-                text = L10n.t("video.channel.closed")
-            }
         } else {
-            text = L10n.t("video.channel.closed")
+            switch mediaReconnect.state {
+            case .mediaLost:
+                // BOUNDED retries exhausted (task RW-C-015): the
+                // HONEST terminal state — the user re-pairs
+                // (Disconnect + Connect; the session key re-derives).
+                text = L10n.t("video.channel.mediaLost")
+            case .reconnecting:
+                // A media-channel drop was detected; a bounded retry
+                // (re-handshake with the EXISTING session key) is
+                // scheduled (task RW-C-015). The windows stay, frozen
+                // on their last frame.
+                text = L10n.t("video.channel.reconnecting")
+            case .idle, .active:
+                if let channel = mediaReconnect.currentChannel {
+                    switch channel.state {
+                    case .idle, .handshaking:
+                        text = L10n.t("video.channel.connecting")
+                    case .open:
+                        text = L10n.t("video.channel.open")
+                    case .closed:
+                        text = L10n.t("video.channel.closed")
+                    }
+                } else {
+                    text = L10n.t("video.channel.closed")
+                }
+            }
         }
         mediaStatusLabel.stringValue =
             L10n.t("video.channel.label") + ": " + text

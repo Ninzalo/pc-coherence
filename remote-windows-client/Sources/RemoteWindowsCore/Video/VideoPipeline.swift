@@ -368,6 +368,25 @@ public final class VideoPipeline {
         lock.unlock()
     }
 
+    /// Reset EVERY stream's decode state WITHOUT touching the sinks
+    /// (the video NSWindows + their held last frame stay up — the
+    /// media auto-reconnect, task RW-C-015): each stream gets a FRESH
+    /// `StreamSession` (fresh decode counters + fresh FR-06 metrics,
+    /// `session = nil` — ready for the re-connection's FIRST packet,
+    /// which MUST be a keyframe, §9.5; no mid-GOP resume). The old
+    /// `VTDecompressionSession`s are released; the sinks are NOT
+    /// closed (unlike `remove`, which tears the window down).
+    /// Main thread, like `feed`.
+    public func resetDecoders() {
+        lock.lock()
+        let old = sessions
+        for (windowID, _) in old {
+            sessions[windowID] = StreamSession(windowID: windowID)
+        }
+        lock.unlock()
+        for session in old.values { releaseSession(session) }
+    }
+
     // MARK: Feed (called on the main thread, from MediaChannel.onFrame)
 
     /// Feed one decrypted H.264 Annex-B access unit to the stream.
@@ -549,7 +568,6 @@ public final class VideoPipeline {
 
         lock.lock()
         session.lastFedFrameSeq = frameSeq
-        let windowID = session.windowID
         lock.unlock()
 
         var infoFlags: VTDecodeInfoFlags = []
@@ -571,8 +589,16 @@ public final class VideoPipeline {
                 }
                 guard let self else { return }
                 if imageBuffer != nil || dropped || isError {
+                    // Attribute the resolution to the SESSION THAT WAS
+                    // FED (captured), never a by-windowID re-lookup:
+                    // a decode completion that lands AFTER a
+                    // `resetDecoders()` (media auto-reconnect,
+                    // RW-C-015) must settle on the OLD (released)
+                    // session, not pollute the fresh session's
+                    // counters (the re-connection starts on a
+                    // keyframe, §9.5).
                     DispatchQueue.main.async {
-                        self.noteDecode(windowID: windowID,
+                        self.noteDecode(session: session,
                                         pixelBuffer: imageBuffer,
                                         dropped: dropped, isError: isError)
                     }
@@ -593,23 +619,32 @@ public final class VideoPipeline {
     /// One access unit's DECODE RESOLUTION (main thread): update the
     /// counters + the FR-06 metrics (the fed frame is settled —
     /// presented, dropped, or failed) and present the pixels.
-    private func noteDecode(windowID: String, pixelBuffer: CVPixelBuffer?,
+    ///
+    /// Takes the FED `StreamSession` (captured at feed time) rather
+    /// than re-looking up by `windowID`: after a `resetDecoders()`
+    /// (media auto-reconnect, RW-C-015) the window maps to a FRESH
+    /// session, so a late completion must settle on the OLD session
+    /// that was actually fed (RW-C-015: the re-connection's counters
+    /// must count only the re-connection's frames — the first of
+    /// which is the keyframe, §9.5). The sink is still resolved by
+    /// window (sinks are NOT replaced by `resetDecoders`).
+    private func noteDecode(session: StreamSession, pixelBuffer: CVPixelBuffer?,
                             dropped: Bool, isError: Bool) {
+        let windowID = session.windowID
         lock.lock()
         let sink = sinks[windowID]
-        let session = sessions[windowID]
-        session?.noteDecodedOrNothing(dropped: dropped, isError: isError)
+        session.noteDecodedOrNothing(dropped: dropped, isError: isError)
         // FR-06 (task RW-C-012): settle the frame's arrival (the
         // OLDEST unresolved, feed order). The present timestamp is
         // taken just before the actual present call — same main-thread
         // tick (the latency is measured arrival → display).
         let now = clock()
         if dropped {
-            session?.metrics.noteDropped(atMs: now)
+            session.metrics.noteDropped(atMs: now)
         } else if isError {
-            session?.metrics.noteFailed(atMs: now)
+            session.metrics.noteFailed(atMs: now)
         } else {
-            session?.metrics.notePresented(atMs: now)
+            session.metrics.notePresented(atMs: now)
         }
         lock.unlock()
         guard !dropped, !isError, let pixelBuffer else { return }

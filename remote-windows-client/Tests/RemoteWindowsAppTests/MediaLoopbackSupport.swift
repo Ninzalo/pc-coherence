@@ -21,6 +21,13 @@ final class FakeMediaServer {
 
     private(set) var port: UInt16 = 0
     private(set) var receivedMAC: Data?
+    /// Every §9.2 client MAC received, one entry per accepted
+    /// connection, in order (task RW-C-015: the auto-reconnect re-does
+    /// the handshake with the EXISTING session key — the same MAC must
+    /// arrive again on the re-connection; NO re-pairing).
+    private(set) var receivedMACs: [Data] = []
+    /// Connections the listener has accepted (any mode), in order.
+    private(set) var connectionCount = 0
     /// The 16-byte host nonce the server sends (deterministic bytes).
     let nonce = Data((0..<16).map { UInt8($0) })
 
@@ -38,8 +45,10 @@ final class FakeMediaServer {
 
     /// Blocks until the listener reaches `.ready` (ephemeral port
     /// known) or fails. The 27.2 Network overlay: `NWListener`'s init
-    /// throws, `start(queue:)` takes no completion, and the bound port
-    /// is read from `listener.port` once the state is `.ready`.
+    /// throws, `start(queue:)` takes no completion, the `on:`
+    /// parameter is a `NWEndpoint.Port` (host-specific binds are not
+    /// expressible in this SDK), and the bound port is read from
+    /// `listener.port` once the state is `.ready`.
     func start() throws {
         let listener = try NWListener(using: .tcp, on: .any)
         self.listener = listener
@@ -69,6 +78,7 @@ final class FakeMediaServer {
     func stop() { listener?.cancel() }
 
     private func handle(_ conn: NWConnection) {
+        connectionCount += 1
         conn.start(queue: serverQueue)
         conn.stateUpdateHandler = { [weak self] state in
             guard let self, case .ready = state else { return }
@@ -87,6 +97,7 @@ final class FakeMediaServer {
             conn.receive(minimumIncompleteLength: 32, maximumLength: 32) { [weak self] data, _, _, _ in
                 guard let self else { return }
                 self.receivedMAC = data
+                self.receivedMACs.append(data ?? Data())
                 var result: UInt8 = 0x00
                 if case .accept(let sessionKey) = self.mode {
                     let expected = MediaChannel.sessionKeyMAC(

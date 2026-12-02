@@ -32,8 +32,9 @@ harness.runAll(PowerControlSuite.cases)
 harness.runAll(WindowResizeSuite.cases)
 harness.runAll(FrameRateControlSuite.cases)
 harness.runAll(KeychainPersistenceSuite.cases)
+harness.runAll(MediaReconnectSuite.cases)
 
 let total = harness.checks
 print("")
-print("TOTAL: \(total) checks across 24 suites, \(harness.failures) failure(s)")
+print("TOTAL: \(total) checks across 25 suites, \(harness.failures) failure(s)")
 exit(harness.failures == 0 ? 0 : 1)

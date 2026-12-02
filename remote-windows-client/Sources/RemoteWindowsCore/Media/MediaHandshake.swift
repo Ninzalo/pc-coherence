@@ -74,6 +74,11 @@ public final class MediaChannel {
     /// close, a `ClosedReason` = a §9.6 failure. Delivered on the
     /// channel's queue.
     public var onClosed: ((ClosedReason?) -> Void)?
+    /// Fired at most once per connection, when the §9.2 handshake is
+    /// accepted (state → `.open`), on the channel's queue. The
+    /// `MediaReconnectController` (task RW-C-015) uses it to end the
+    /// drop incident (the bounded attempt budget restarts).
+    public var onOpen: (() -> Void)?
 
     private let host: String
     private let port: Int
@@ -96,9 +101,11 @@ public final class MediaChannel {
     }
 
     /// Connect and run the §9.2 handshake. One channel = one
-    /// connection; reconnect = a fresh `MediaChannel` (re-handshake per
-    /// §9.6 is the owner's job — the app restarts the channel on
-    /// signaling re-pairing).
+    /// connection; reconnect = a FRESH `MediaChannel` — the
+    /// `MediaReconnectController` (task RW-C-015) drives the bounded
+    /// re-connections (fresh channel + re-handshake with the EXISTING
+    /// session key, per §9.6), or the app restarts the channel on
+    /// signaling re-pairing.
     public func connect() {
         guard state == .idle else { return }
         queue.async { [weak self] in
@@ -209,6 +216,7 @@ public final class MediaChannel {
             switch data.first {
             case 0x01:
                 self.state = .open
+                self.onOpen?()
                 self.receiveLoop(connection)
             case 0x00:
                 self.failConnection(.handshakeRejected)

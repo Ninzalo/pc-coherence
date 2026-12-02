@@ -1,6 +1,132 @@
 # macOS Client — STATUS
 
-Last updated: 2026-12-02 (RW-C-014 C-SEC Keychain pairing-secret
+Last updated: 2026-12-02 (RW-C-015 C-MEDIA media-channel auto-reconnect
++ performance documentation — the CLIENT half of the MERGED host
+RW-H-023): (1) ASSESSMENT (read-only, pre-change honest behavior) —
+today a media-channel (47988) DROP mid-session (socket close, a §9.6
+GCM-tag failure → `authenticationFailed`, a framing failure →
+`malformedHeader`, or the stream going silent) makes the AppController
+tear down: `mediaChannel = nil`, `streamState = nil`,
+`pipeline.removeAll()`, and a "Closed" label — NO re-handshake, NO
+timer, NO re-connection: the user must FULLY RE-PAIR. There was NO
+auto-reconnect logic anywhere. `MediaStreamState`
+(`RemoteWindowsCore/Media/MediaStreamState.swift`) holds the per-window
+GCM cipher (derived key + 8-byte nonce prefix + per-window
+`packet_counter` starting at 0 per registration) — it is DROPPED on a
+media drop; §9.6 handling = a typed close (never a crash, FR-13). (2)
+IMPLEMENTATION — `RemoteWindowsCore/Media/MediaReconnect.swift` (NEW,
+AppKit-free, deterministic): `MediaReconnectController` — a
+main-thread bounded state machine (`.idle` / `.active` /
+`.reconnecting(attempt:)` / `.mediaLost`): DETECT = the channel it
+created reports `onClosed(reason != nil)` (every §9.6 typed close +
+socket close funnels through it; a clean close while still PAIRED also
+re-establishes) → RE-ESTABLISH = a FRESH `MediaChannel` + a FRESH
+`MediaStreamState` (EVERY per-window `packet_counter` → 0 — MUST match
+the Host's per-Conn reset, RW-H-023, or the GCM tags fail) +
+`pipeline.resetDecoders()` (fresh `VTDecompressionSession` per window,
+sinks/surfaces RETAINED — the held last frame stays up) + a re-run of
+the §9.2 handshake (16-byte host nonce → 32-byte HMAC-SHA256 reply)
+with the EXISTING session key — NO re-pairing, no code re-entry, the
+signaling channel (47987) stays up and unauthenticated re-connections
+are still rejected by the Host. The re-connection's decode starts on a
+KEYFRAME (the Host's re-connected consumer's first packet is the fresh
+keyframe, RW-H-023, §9.5 anchor — the client's fresh decoder rejects a
+mid-GOP P, counted, never a crash). BOUNDED + HONEST: backoff 1s/2s/
+4s/8s/8s (capped), at most 5 reconnect attempts per drop incident →
+the honest `.mediaLost` state (L10n `video.channel.mediaLost` — the
+user re-pairs); NEVER an infinite loop. Gated on `isPaired`
+(signaling teardown → `.idle`, the normal disconnect flow owns the UI).
+ONE CONNECTION: the controller owns at most ONE `MediaChannel` at a
+time (a retry is created only AFTER the previous close is delivered) —
+the Host's one-media-connection-per-session supersession (RW-H-023)
+then retires any stale duplicate server-side (no double-push).
+`MediaChannel.onOpen` (NEW hook, fires once per connection at
+handshake accept, on the channel queue) ends the incident (the attempt
+budget restarts). `VideoPipeline.resetDecoders()` (NEW): fresh
+`StreamSession` per window (fresh counters + fresh FR-06 metrics),
+old VT sessions released, sinks NOT closed. `VideoPipeline`
+CORRECTNESS FIX: a decode RESOLUTION now settles on the FED session
+(captured at feed time) instead of a by-`windowID` re-lookup — a late
+VT completion landing after a `resetDecoders()` no longer pollutes the
+FRESH session's counters (the re-connection's counters count only the
+re-connection's frames; §9.5). AppController (thin AppKit layer,
+CODE-REVIEWED HEADLESS — the GUI was NOT launched): `mediaReconnect`
+wiring (`isPaired: client.state == .paired`; `makeChannel` builds the
+fresh state + re-registers the known windows [the Host does NOT
+re-announce on reconnect] + `resetDecoders()` + wires
+`onOpen`/`onClosed` back into the controller; the reconnect status
+shows L10n `video.channel.reconnecting`). (3) DOCS —
+`docs/PERFORMANCE.md` REWRITTEN (the old file said "no video path
+exists yet"): the measured metrics (Host `stream_status.actual_fps` —
+the ACTUAL emitted rate over a rolling 2 s window, NOT the target,
+RW-H-021; client `FrameMetricsTracker` decode FPS / queue depth /
+arrival→display latency, 1 Hz samples, RW-C-012; shown in the Frame
+Rate readout); the per-window FPS policy (target [0, 240];
+drop-to-hit pacing in the Host push path; the bounded auto policy —
+degrade ≥8 queued OR ≥250 ms sustained 5 samples, recover ≤2 AND
+≤120 ms sustained 15 samples [hysteresis: recover strictly inside
+degrade; 3× slower], steps max(1, t/4) down / +5 up [asymmetric
+anti-oscillation], bounds [5, 240] — the policy never pauses, 0 is an
+explicit user action only; user override; per-window independence);
+the keyframe-preservation invariant (an IDR is never dropped when
+target > 0; the §9.5 `latest_key_` anchor is retained independently of
+the drop-obsolete `latest()` slot — a fresh consumer always starts on
+a keyframe); the per-window resource model + no-leak guarantee (Host:
+capture/paced encoder/LatestFrameStore freed via
+`onWindowReleased`, RW-H-023; Client: VT session +
+VideoSurfaceView + metrics tracker, `resetDecoders()` releases old VT
+sessions, teardown releases pipeline/state/channel); the release build
+config (RelWithDebInfo — RW-H-023); the offline/LAN-only posture
+(RW-H-022 — exactly two LAN ports, no internet dependency anywhere);
++ the HONEST note: the code-level tests use fake capture/encode (no
+real WGC) — the documented numbers are the MECHANISM + the
+measured-metric DEFINITIONS, NOT real-world benchmarks; real-world
+FPS/latency/resource usage come from the HUMAN-gated `HUMAN:E2E` +
+`HUMAN:DISPLAY` (no benchmark figures fabricated). (4) TESTS —
+`MediaReconnectSuite` (5 cases, ~27 checks) over the in-test
+`FakeMediaServer` loopback (127.0.0.1, EPHEMERAL port, scripted
+§9.2/§9.4 stub — NO real network, NO GUI launch):
+`dropDetectedReestablishedWithExistingKey` (drop DETECTED →
+RE-ESTABLISHED — the fake server sees the SAME 32-byte MAC on
+connection 2 as on connection 1 = the §9.2 handshake re-done with the
+EXISTING session key, NO re-pair; the re-connection's per-window
+`packet_counter` restarted at 0 [its frame decrypts — a continued
+counter would have failed every GCM tag] while the OLD state shows 3
+consumed; exactly ONE connection until the drop; the session stays
+paired); `reconnectedConsumerStartsOnKeyframe` (REAL H.264 — the
+probe's generated 60-AU fixture mirrored into the test target —
+through the production decode pipeline: connection 2's mid-GOP P is
+counted + REJECTED (FR-13), the first DECODED frame after the drop is
+the keyframe, §9.5); `boundedRetriesThenHonestMediaLost` (a
+reject-everything host: backoffs 1,2,4,8,8 s asserted, 5 attempts,
+then the honest `.mediaLost` — NOT an unbounded loop);
+`stopCancelsPendingRetryAndNoRetryWhenUnpaired` (stop() cancels the
+pending retry + self-closes; an unpaired session never retries);
+`performanceDocSmokeCheck` (PERFORMANCE.md references RW-C-012 /
+RW-H-021 / RW-H-023 / RW-C-015 / VideoToolbox / RelWithDebInfo /
+HUMAN-gated + carries the no-fabricated-benchmarks note). The two
+network scenarios run with a BOUNDED scenario retry (3 attempts; the
+scenario logic is deterministic — the loopback environment under
+machine load is not; sub-checks accumulate and ONE final expectation
+is recorded per scenario — no partial-attempt failures pollute the
+count). `FakeMediaServer` gained `receivedMACs` / `connectionCount`
+(the re-handshake proof). (5) VERIFICATION: `swift build` exit 0;
+`swift run RemoteWindowsAppTests` 2317/2317 (25 suites — 2274
+baseline + 43 new from `MediaReconnectSuite`, 5 cases: the 2 network
+scenarios each record exactly ONE final expectation because of the
+bounded scenario retry; 0 failures; DETERMINISTIC — 4 consecutive
+green runs on this host, after the transient-state waits were replaced
+by persistent-fact waits [an open→frames→drop cycle completes in
+milliseconds — a poller can miss the `.open` state entirely] and the
+decode-resolution attribution fix landed). `swift run
+RemoteWindowsMediaProbe --loopback` 60 decoded / 0 errors / 0 dropped.
+The host tree is UNCHANGED (client-only — the host suite was NOT
+re-run). The canonical protocol is UNCHANGED (sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c —
+the client's pinned snapshot matches). No secrets committed (only
+synthetic derived values in tests). NOT MERGED — on branch
+`agent/C-MEDIA/RW-C-015` (base main @ `80e8337`); a separate
+INTEGRATION child merges. Previous: 2026-12-02 (RW-C-014 C-SEC Keychain pairing-secret
 persistence, FR-10 / Stage-11 security — the CLIENT half): (1) PAIRING
 ASSESSMENT (read-only; NO protocol change — the canonical
 `remote_windows.proto` is byte-identical, sha256
