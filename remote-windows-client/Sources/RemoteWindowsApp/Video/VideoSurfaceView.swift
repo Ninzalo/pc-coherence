@@ -17,6 +17,10 @@ import RemoteWindowsCore
 final class VideoSurfaceView: VideoFrameSink {
     let window: NSWindow
     let layer: CAMetalLayer
+    /// The capture view IS the content view (task RW-C-008): it
+    /// forwards mouse/key events to `onInput` (the AppController's
+    /// input router). The Metal container is its subview.
+    let captureView: RemoteInputCaptureView
     /// Nil when no Metal device is available (headless) — then
     /// presentation is a no-op and `present` never renders.
     let textureCache: CVMetalTextureCache?
@@ -24,6 +28,13 @@ final class VideoSurfaceView: VideoFrameSink {
     private let commandQueue: MTLCommandQueue?
     private let pipelineState: MTLRenderPipelineState?
     let windowID: String
+    /// One captured mouse/key event (targeted at this window) → the
+    /// AppController's input router (task RW-C-008). `nil` = capture
+    /// disabled (cleared on `close`).
+    var onInput: ((InputEvent) -> Void)? {
+        get { captureView.onInput }
+        set { captureView.onInput = newValue }
+    }
     /// Interaction blocker over the content view while a Host-side
     /// modal dialog is open (RW-C-007); `nil` when unblocked.
     private var interactionBlocker: ModalInteractionBlockerView?
@@ -81,6 +92,13 @@ final class VideoSurfaceView: VideoFrameSink {
         // No win.center() (RW-C-007): the origin comes from the Host's
         // (DPI-aware) geometry — windows present at their Host-side
         // position, not stacked at the screen center.
+        // The content view is the input capture view (task RW-C-008):
+        // mouse/key events on this NSWindow become InputEvents targeted
+        // at this window_id (code-reviewed — headless CLT, no display).
+        let captureView = RemoteInputCaptureView(windowID: windowID)
+        captureView.frame = contentRect
+        win.contentView = captureView
+        self.captureView = captureView
 
         let metalLayer = CAMetalLayer()
         metalLayer.framebufferOnly = true
@@ -93,16 +111,14 @@ final class VideoSurfaceView: VideoFrameSink {
         let container = NSView()
         container.wantsLayer = true
         container.layer = metalLayer
-        if let content = win.contentView {
-            content.addSubview(container)
-            container.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                container.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-                container.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                container.topAnchor.constraint(equalTo: content.topAnchor),
-                container.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-            ])
-        }
+        captureView.addSubview(container)
+        container.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            container.leadingAnchor.constraint(equalTo: captureView.leadingAnchor),
+            container.trailingAnchor.constraint(equalTo: captureView.trailingAnchor),
+            container.topAnchor.constraint(equalTo: captureView.topAnchor),
+            container.bottomAnchor.constraint(equalTo: captureView.bottomAnchor),
+        ])
 
         var cache: CVMetalTextureCache?
         if let device {
@@ -177,6 +193,9 @@ final class VideoSurfaceView: VideoFrameSink {
     }
 
     func close() {
+        // Capture is disabled before the window goes away (task
+        // RW-C-008): no event can outlive the surface.
+        onInput = nil
         window.close()
     }
 

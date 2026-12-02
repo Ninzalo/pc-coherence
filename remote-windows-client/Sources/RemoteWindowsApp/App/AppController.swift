@@ -54,6 +54,22 @@ final class AppController: NSObject, NSWindowDelegate,
     private let windowGraph = RemoteWindowRelationshipCoordinator()
     private var surfaces: [String: VideoSurfaceView] = [:]
 
+    // Input routing + source-side dismissal (RW-C-008, role C-WINDOWS —
+    // the client half of Stage 3A interactivity): the last applied
+    // presentation plan (its `inputDecision` gates captured events:
+    // blocked/non-visible windows emit no input) and the per-window
+    // dismissal state machine (close → request_close / stop_streaming,
+    // keep visible until the host confirms, failed close stays visible
+    // + reported). The video NSWindows are this controller's delegates
+    // (the native close button is intercepted — never a silent
+    // local-only close).
+    private var currentPlan: RemoteWindowPresentationPlan?
+    private let dismissal = RemoteWindowDismissalCoordinator()
+    /// Status line for dismissal results (pending / failed close);
+    /// `nil` while it shows nothing.
+    private var windowStatusLabel: NSTextField!
+    private var statusWindowID: String?
+
     // Keyboard shortcut adaptation (RW-C-004, role C-INPUT): the
     // settings model (master/built-in/custom toggles + CRUD, persisted)
     // and the `ShortcutAdaptationService` seam. The service is NOT
@@ -117,6 +133,11 @@ final class AppController: NSObject, NSWindowDelegate,
         wiredClient.onWindowUpdate = { [weak self] update in
             DispatchQueue.main.async {
                 self?.handleWindowUpdate(update)
+            }
+        }
+        wiredClient.onWindowActionResult = { [weak self] result in
+            DispatchQueue.main.async {
+                self?.handleWindowActionResult(result)
             }
         }
     }
@@ -185,6 +206,10 @@ final class AppController: NSObject, NSWindowDelegate,
         hostNameLabel.textColor = .secondaryLabelColor
         mediaStatusLabel = makeLabel("")
         mediaStatusLabel.textColor = .secondaryLabelColor
+        // Dismissal status (task RW-C-008): pending / failed close of a
+        // remote window. Empty while nothing is in flight.
+        windowStatusLabel = makeLabel("")
+        windowStatusLabel.textColor = .secondaryLabelColor
 
         let catalogSection = makeCatalogSection()
 
@@ -202,8 +227,8 @@ final class AppController: NSObject, NSWindowDelegate,
         shortcutsSection.isHidden = true
 
         [title, version, hostRow, codeRow, stateLabel, hostNameLabel,
-         mediaStatusLabel, shortcutsToggleButton, shortcutsSection,
-         catalogSection]
+         mediaStatusLabel, windowStatusLabel, shortcutsToggleButton,
+         shortcutsSection, catalogSection]
             .forEach { stack.addArrangedSubview($0) }
 
         let content = win.contentView!
@@ -592,6 +617,10 @@ final class AppController: NSObject, NSWindowDelegate,
         streamState = nil
         pipeline.removeAll()   // closes every video NSWindow
         windowGraph.reset()
+        // Dismissal state + status line go with the session (task
+        // RW-C-008): no pending request survives a re-pairing.
+        dismissal.reset()
+        setWindowStatus("", for: nil)
         surfaces.removeAll()
     }
 
@@ -671,6 +700,16 @@ final class AppController: NSObject, NSWindowDelegate,
             let surface = VideoSurfaceView(windowID: announce.windowID,
                                            title: title,
                                            frame: windowFrame(for: incoming))
+            // Input capture (task RW-C-008): mouse/key events on this
+            // NSWindow are routed (through the plan's modality
+            // decision) as input_event to THIS window_id. The window's
+            // close button is intercepted via the delegate below.
+            // Code-reviewed AppKit (headless CLT, no display).
+            let id = surface.windowID
+            surface.onInput = { [weak self] input in
+                self?.routeInput(from: id, input: input)
+            }
+            surface.window.delegate = self
             surfaces[announce.windowID] = surface
             pipeline.register(windowID: announce.windowID, surface: surface)
         }
@@ -717,10 +756,20 @@ final class AppController: NSObject, NSWindowDelegate,
     /// (idempotent), and re-apply the presentation plan — which
     /// releases the modality blocking on its parent and restores the
     /// parent's z-order and key state (Stage 3A: "restore the parent
-    /// window's normal interaction state").
+    /// window's normal interaction state"). It is also the AUTHORITATIVE
+    /// teardown for a pending source-side dismissal (task RW-C-008):
+    /// the presentation has been kept visible until this envelope
+    /// (window_action_result ok only confirmed acceptance).
     private func handleWindowRemove(_ remove: WindowRemove) {
         streamState?.remove(windowID: remove.windowID)
         windowGraph.remove(windowID: remove.windowID)
+        // Authoritative dismissal teardown (task RW-C-008): clear the
+        // pending close/stop and the status line, if this window's.
+        dismissal.resolve(windowID: remove.windowID)
+        if statusWindowID == remove.windowID {
+            windowStatusLabel.stringValue = ""
+            statusWindowID = nil
+        }
         surfaces.removeValue(forKey: remove.windowID)
         pipeline.remove(windowID: remove.windowID) // closes the NSWindow
         applyPresentationPlan()
@@ -747,6 +796,7 @@ final class AppController: NSObject, NSWindowDelegate,
         let plan = ModalWindowCoordinator(
             records: windowGraph.allRecords,
             clientScreenSize: clientScreenSize).plan
+        currentPlan = plan  // input-routing gate (task RW-C-008)
 
         // 1. Frames (position + size) from the DPI-aware geometry.
         for record in windowGraph.allRecords {
@@ -787,6 +837,119 @@ final class AppController: NSObject, NSWindowDelegate,
            keyWindow.isVisible {
             keyWindow.makeKeyAndOrderFront(nil)
         }
+        // 6. Close affordance (task RW-C-008): disabled while a
+        //    source-side close/stop is pending for the window.
+        refreshCloseButtons()
+    }
+
+    // MARK: Input routing (task RW-C-008, FR-05 client half)
+
+    /// Route one captured mouse/key event to the Host: the last applied
+    /// presentation plan's modality decision gates it — a BLOCKED window
+    /// (an open Host-side modal dialog) or a non-visible window emits
+    /// NO input, and the plan's key window (frontmost modal → frontmost
+    /// active → frontmost visible) always routes. A visible, unblocked,
+    /// non-key window routes as well: the Host brings the target window
+    /// to the foreground on every routed event (host RW-H-018) and
+    /// re-announces the resulting z-order/active change, which the
+    /// client then re-plans. `sendInput` is paired-only — unpaired
+    /// sends nothing (the model-level paired check is a fast no-op in
+    /// the common in-pairing state; the client is authoritative).
+    private func routeInput(from windowID: String, input: InputEvent) {
+        guard client.state == .paired,
+              let plan = currentPlan,
+              plan.inputDecision(for: windowID) == .route else { return }
+        client.sendInput(input)
+    }
+
+    // MARK: Source-side dismissal (task RW-C-008, Stage 3A client half)
+
+    /// Host `window_action_result` for a `window_action` this client
+    /// sent (previously dropped by the `SignalingClient` `default:`
+    /// branch): apply the dismissal semantics (
+    /// `RemoteWindowDismissalCoordinator`) —
+    /// - `ok`: the Host accepted; the presentation STAYS visible until
+    ///   the authoritative `window_remove` (status line: pending);
+    /// - `denied`/`failed` (e.g. `close_refused`, `close_failed`): the
+    ///   presentation STAYS visible (the Host never force-closes —
+    ///   RW-H-019 — so the remote window is still there) and the host's
+    ///   safe message is reported in the status line (non-disruptive;
+    ///   the close affordance is re-enabled — the pending marker is
+    ///   cleared by the coordinator).
+    private func handleWindowActionResult(_ result: WindowActionResult) {
+        guard client.state == .paired else { return }
+        if let failure = dismissal.applyResult(result) {
+            let message = failure.safeMessage.isEmpty
+                ? failure.errorCode : failure.safeMessage
+            setWindowStatus(String(format: L10n.t("video.close.failed"), message),
+                            for: failure.windowID)
+            NSSound.beep()
+        } else if dismissal.isPending(result.windowID) {
+            setWindowStatus(L10n.t(pendingStatusKey(for: result.kind)),
+                            for: result.windowID)
+        }
+        refreshCloseButtons()
+    }
+
+    /// The close-button interception (task RW-C-008): a remote window's
+    /// close NEVER just closes the local NSWindow silently. It sends the
+    /// remote action — auxiliary window: `window_action request_close`
+    /// (the host posts WM_CLOSE, the app decides); MAIN window:
+    /// `window_action stop_streaming` (unshare ONLY — the host maps a
+    /// main request_close to stop_streaming, so the client sends that
+    /// directly; the remote app keeps running, the client never
+    /// silently terminates it) — and the presentation stays visible
+    /// until the Host confirms (window_action_result ok → the
+    /// authoritative window_remove). Returning `false` keeps the
+    /// window; the MAIN application window (and any non-video window)
+    /// closes normally.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard let surface = surfaces.values.first(where: { $0.window === sender })
+        else { return true }
+        guard let record = windowGraph.record(for: surface.windowID),
+              let action = dismissal.beginClose(windowID: surface.windowID,
+                                                role: record.role) else {
+            // Unknown record (should not happen) or a close already
+            // pending: stay visible, no duplicate remote request.
+            return false
+        }
+        guard client.sendWindowAction(action) else {
+            // Not paired (the surfaces are torn down with the media
+            // channel, so this is defensive): clear the pending request
+            // and surface the state instead of a silent no-op (rule 6).
+            dismissal.resolve(windowID: surface.windowID)
+            setWindowStatus(L10n.t("video.close.unavailable"),
+                            for: surface.windowID)
+            NSSound.beep()
+            return false
+        }
+        setWindowStatus(L10n.t(pendingStatusKey(for: action.kind)),
+                        for: surface.windowID)
+        refreshCloseButtons()
+        return false
+    }
+
+    /// The status text for a pending action: stop_streaming stops the
+    /// share (unshare only); request_close asks the app to close.
+    private func pendingStatusKey(for kind: RWWindowActionKind) -> String {
+        kind == .stopStreaming ? "video.close.stopping" : "video.close.pending"
+    }
+
+    /// Set/clear the dismissal status line (task RW-C-008).
+    private func setWindowStatus(_ text: String, for windowID: String?) {
+        windowStatusLabel.stringValue = text
+        statusWindowID = text.isEmpty ? nil : windowID
+    }
+
+    /// Enable/disable the video windows' close buttons to match the
+    /// dismissal state (task RW-C-008): pending ⇒ disabled (no
+    /// duplicate remote request; the coordinator already guards
+    /// against one).
+    private func refreshCloseButtons() {
+        for (windowID, surface) in surfaces {
+            surface.window.standardWindowButton(.closeButton)?.isEnabled =
+                !dismissal.isPending(windowID)
+        }
     }
 
     private func refreshMediaLabel() {
@@ -811,7 +974,17 @@ final class AppController: NSObject, NSWindowDelegate,
 
     // MARK: Window delegate
 
+    /// The MAIN application window only: the video NSWindows are also
+    /// this controller's delegates (close-button interception, task
+    /// RW-C-008), but they are closed via `pipeline.remove` (a direct
+    /// `NSWindow.close()` — which bypasses the delegate), and their
+    /// close-button path is intercepted in `windowShouldClose` (returns
+    /// false — no `windowWillClose`). This guard keeps a defensive
+    /// `windowWillClose` on a video window from tearing down the
+    /// signaling session.
     func windowWillClose(_ notification: Notification) {
+        guard let win = notification.object as? NSWindow,
+              win === window else { return }
         client.disconnect()
     }
 

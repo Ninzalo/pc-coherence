@@ -52,6 +52,41 @@ public struct RemoteWindowPresentationPlan: Equatable {
     public var visibleEntries: [WindowEntry] {
         entries.filter { $0.isVisible }
     }
+
+    /// The input-routing decision for one window (task RW-C-008,
+    /// FR-05 client half): route only from a visible, unblocked
+    /// window — a blocked (modal-parent) or non-visible window emits
+    /// NO input, and the plan's key window (frontmost modal →
+    /// frontmost active → frontmost visible) always routes.
+    public func inputDecision(for windowID: String) -> RemoteInputDecision {
+        guard let entry = entry(for: windowID) else { return .notVisible }
+        if !entry.isVisible { return .notVisible }
+        if entry.isInteractionBlocked { return .blockedByModal }
+        return .route
+    }
+}
+
+/// Whether events captured on a client video NSWindow may be routed to
+/// the Host (task RW-C-008, FR-05 client half — the modality contract):
+/// - `.route`: the window is visible and not interaction-blocked. This
+///   includes the plan's key window (the frontmost modal dialog while
+///   modal — the user can type into the dialog, not the blocked parent
+///   behind it). A visible, unblocked, NON-key window routes as well:
+///   the Host brings the target window to the foreground on every
+///   routed event (host `InputRouter::route`), and re-announces the
+///   resulting z-order/active change, which the client then re-plans.
+/// - `.blockedByModal`: an open Host-side modal dialog blocks the
+///   window. The AppKit layer already swallows the window's hits
+///   (`ModalInteractionBlockerView`, RW-C-007); this is the model-level
+///   backstop — a blocked window NEVER emits input.
+/// - `.notVisible`: hidden/minimized/`visible=false` (the window has
+///   its NSWindow ordered out — no live surface can capture events) or
+///   unknown to the plan (honest drop — the Host only routes events
+///   for announced windows anyway).
+public enum RemoteInputDecision: Equatable {
+    case route
+    case blockedByModal
+    case notVisible
 }
 
 /// The plan's C-WINDOWS `ModalWindowCoordinator` (Stage 3A, client

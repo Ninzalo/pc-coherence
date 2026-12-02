@@ -136,6 +136,15 @@ public final class SignalingClient {
     /// the `default:` branch.
     /// Same delivery contract as `onCatalog`.
     public var onWindowUpdate: ((WindowUpdate) -> Void)?
+    /// Host `window_action_result` (paired-only): the typed reply to a
+    /// `window_action` this client sent (`sendWindowAction`, task
+    /// RW-C-008) — state ok/denied/failed + error code + host safe
+    /// message. Previously dropped by the `default:` branch. The caller
+    /// (AppController) applies the dismissal semantics: a failed close
+    /// keeps the presentation visible and reports the message; `ok`
+    /// keeps it visible until the authoritative `window_remove`.
+    /// Same delivery contract as `onCatalog`.
+    public var onWindowActionResult: ((WindowActionResult) -> Void)?
 
     // MARK: Internals
 
@@ -163,6 +172,12 @@ public final class SignalingClient {
     private var _timer: SignalingTimer?
     private var _frameReader = FrameReader()
     private var _nextRequestID: UInt32 = 1
+    /// Per-connection monotonic `sequence` for sequence-required kinds
+    /// (input_event, window_action, resize_request, system_power_request):
+    /// the Envelope contract says "Required, strictly increasing per
+    /// sender connection" (remote_windows.proto), so it resets on
+    /// `connect` (a new connection is a new counter) and starts at 0.
+    private var _nextSequence: UInt64 = 0
     private var pendingCallbacks: [() -> Void] = []
     private var pendingPosts: [() -> Void] = []
 
@@ -197,6 +212,7 @@ public final class SignalingClient {
             resetToDisconnected()
             _frameReader = FrameReader()
             _nextRequestID = 1
+            _nextSequence = 0
             setState(.connecting)
         } post: { [weak self] in
             self?.transport.connect(host: host, port: port)
@@ -259,6 +275,49 @@ public final class SignalingClient {
             guard _state == .paired else { return false }
             sendEnvelope(Envelope(kind: .launchApp, requestID: nextRequestID(),
                                   payload: .launchApp(LaunchApp(appID: appID))))
+            return true
+        }
+    }
+
+    // MARK: Input + window actions (task RW-C-008, Stage 3A interactivity)
+
+    /// Send one captured input event to a remote window (FR-05; the
+    /// client half of host RW-H-018 input routing). PAIRED-ONLY —
+    /// unpaired (or any other state) sends nothing and returns
+    /// `false`. Carries a fresh monotonic `sequence` (PROTOCOL §3:
+    /// input_event requires a sequence, strictly increasing per sender
+    /// connection; no request_id — input_event has no typed result in
+    /// schema v0.1.0, so no wire reply). The `windowID` must be an
+    /// announced remote window (the Host resolves it to a live window
+    /// and injects; unknown window = honest `UnknownWindow` outcome on
+    /// the host, logged, no reply).
+    @discardableResult
+    public func sendInput(_ input: InputEvent) -> Bool {
+        return withSyncResult {
+            guard _state == .paired else { return false }
+            sendEnvelope(Envelope(kind: .inputEvent, sequence: nextSequence(),
+                                  payload: .inputEvent(input)))
+            return true
+        }
+    }
+
+    /// Send a window action (activate/minimize/restore/stop_streaming/
+    /// request_close) for a remote window (Stage 3A; host RW-H-019).
+    /// PAIRED-ONLY — unpaired sends nothing and returns `false`.
+    /// Carries a fresh `request_id` + `sequence` (both required per
+    /// PROTOCOL §3 for window_action). The host replies with a typed
+    /// `window_action_result` (state ok/denied/failed + error code +
+    /// safe message), routed to `onWindowActionResult`. The caller
+    /// applies the dismissal semantics (see
+    /// `RemoteWindowDismissalCoordinator`).
+    @discardableResult
+    public func sendWindowAction(_ action: WindowAction) -> Bool {
+        return withSyncResult {
+            guard _state == .paired else { return false }
+            sendEnvelope(Envelope(kind: .windowAction,
+                                  requestID: nextRequestID(),
+                                  sequence: nextSequence(),
+                                  payload: .windowAction(action)))
             return true
         }
     }
@@ -394,10 +453,20 @@ public final class SignalingClient {
                     self?.onWindowUpdate?(update)
                 }
             }
+        case .windowActionResult(let result):
+            // Typed reply to a `window_action` this client sent
+            // (task RW-C-008; host RW-H-019). Paired-only, like the
+            // other window kinds — previously dropped by the
+            // `default:` branch.
+            if _state == .paired {
+                pendingCallbacks.append { [weak self] in
+                    self?.onWindowActionResult?(result)
+                }
+            }
         case .heartbeat:
             break // liveness only; last activity already updated
         default:
-            break // other kinds (input, power, resize, ...) are later tasks
+            break // other kinds (resize_ack, stream_status, ...) are later tasks
         }
     }
 
@@ -428,6 +497,14 @@ public final class SignalingClient {
         let id = _nextRequestID
         _nextRequestID = id == UInt32.max ? 1 : id &+ 1
         return id
+    }
+
+    /// Fresh monotonic per-connection `sequence` (UInt64, starts at 0,
+    /// wraps at max).
+    private func nextSequence() -> UInt64 {
+        let seq = _nextSequence
+        _nextSequence = seq == UInt64.max ? 0 : seq &+ 1
+        return seq
     }
 
     // MARK: Heartbeat
