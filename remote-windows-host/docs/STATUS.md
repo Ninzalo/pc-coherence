@@ -1,5 +1,120 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-03 (FLAKE-CAP, H-MEDIA — branch
+`agent/H-MEDIA/FLAKE-CAP`, base main @
+`0f3ce82f4cbfd2f1fe68bcaacb7b89dc1b768681`;
+**NOT MERGED** — the integration step re-verifies (incl. the Windows
+runner's shared unit-test re-run)):
+**FLAKE-CAP / `CapturePipeline.SourceClosedIsolatesSessionsAndRecreates`
+flake class — RESOLVED at the root: a PRODUCTION race (session-worker
+LOST WAKEUP in the capture pipeline), fixed in
+`core/capture_session_manager.{hpp,cpp}`; the test itself was CORRECT
+and is unchanged in behavior (its 5 s bounded wait IS the regression
+pin; a documentation comment was added at the pin site). NO assertion
+weakened, NO fixed sleep introduced, NO protocol change (canonical
+remote_windows.proto sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+UNCHANGED).**
+
+Observation (honest, from RW-H-025-INTEGRATION, 2026-12-03): at branch
+head `01c9263` the first local full `ctest` run failed ONCE —
+`CapturePipeline.SourceClosedIsolatesSessionsAndRecreates` — GREEN in
+isolation AND GREEN on the full-suite re-run (recorded in the RW-H-025
+entry as pre-existing; the diff under test was scripts/docs only).
+FLAKE-CAP re-exposed, classified, and root-caused it.
+
+Reproduction (base `0f3ce82` = main head; the test file + the capture
+pipeline are BYTE-IDENTICAL to `01c9263`): the prescribed 18-core peg
+(18× `yes > /dev/null`, one per core, all cores saturated; PIDs
+recorded, always killed, `ps` verified 0 remaining after every
+campaign) did NOT re-expose the window in the standard campaigns:
+targeted `--repeat until-fail:100` + `:200` = **300/300 green**;
+full-suite `--repeat until-fail:10` = **10×317/317 green**; an
+oversubscribed 36-spinner peg: **200/200 targeted green**. A
+time-bounded DIRECT-BINARY campaign (same 18-core peg, 1100 s) FAILED
+at **iteration 7129** (≈1.4e-4/iteration — the predicted
+low-probability window), with the failure:
+`capture_pipeline_test.cpp:835: Failure — waitFor([&] { return
+fx.mgr->metrics(idA).frames_delivered >= 2; }) Actual: false
+Expected: true (5017 ms)` — the test's bounded wait on A's
+POST-RECREATION delivery timed out because A's recreated worker never
+woke for frame 2.
+
+Classification: **PRODUCTION race (NOT a test-timing gap)**. The state
+the waiting side reads is read for CONTROL FLOW, not telemetry: the
+session worker's loop decides "process the queued frame" / "exit" from
+`stop_worker || gate.depth() > 0` (pre-fix
+`core/capture_session_manager.cpp:369-371`). The state itself is
+correctly guarded (atomic flag + the gate's own mutex — no
+memory-visibility bug); the defect is the condition-variable PROTOCOL:
+the worker waits on `worker_cv` with `worker_mu` held (its predicate
+check and futex block are mutually exclusive only with other
+`worker_mu` holders), but EVERY producer issued
+`worker_cv.notify_all()` while holding only `impl_->mu` — frame path
+`onCapturedFrame` (:680) and the stop/recreate paths (:110, :115,
+:273, :439, :203, :707, :733). A notify issued that way can land in
+the waiter's predicate-evaluation → futex-block window (widened by
+descheduling under load): the worker then blocks FOREVER with the
+frame already queued. For a non-final frame the next notify
+self-heals; for the LAST frame before any further event (A's frame 2
+after the SourceClosed recreation) the worker is stuck until the
+test's bounded wait times out — the observed 1-in-N full-suite
+failure (green in isolation + green on re-run: the deschedule simply
+did not land in the window). A longer bounded wait in the test cannot
+fix this (no notify ever comes for the stuck worker) — hence the fix
+belongs in production.
+
+Fix (production, media pipeline — `core/capture_session_manager.*` is
+the RW-H-011 (H-MEDIA) capture pipeline; note for integration: the
+directory-level ownership table lists `core/` under H-FOUND/H-NET, so
+the integration step should confirm this attribution — the file's
+history is exclusively H-MEDIA tasks: 078ea4c (RW-H-011), 4d139a7
+(WGC adapter), 90302cc (RW-H-023 H-NET/H-MEDIA)):
+(1) New `CaptureSessionManager::notifyWorker(Session&)`
+(`capture_session_manager.cpp:136-143`): the `notify_all` is issued
+while holding `worker_mu`, pairing the notify with the wait's lock —
+the lost-wakeup window is then UNREACHABLE: either the state change
+happened before the waiter's predicate (predicate sees it, no block)
+or the notify waits for `worker_mu` until the waiter atomically
+blocks. All 7 notify sites now route through it; the state changes
+(stop_worker / gate discard) stay under the manager lock — only the
+notify moves.
+(2) The worker's throttle-drop path no longer nests `worker_mu` →
+`impl_->mu` (it releases `worker_mu` before taking the manager lock)
+— this fixes the lock order to `impl_->mu -> worker_mu -> gate.mu_`
+required by (1); all `worker_mu`/`impl_->mu` acquirers were reviewed
+for the inversion (none remain — the pre-existing nesting would have
+been an ABBA deadlock with the new notify order).
+Behavior is UNCHANGED (same events, same counters, same states — only
+the wakeup is now reliable); NO counter weakened; NO fixed sleep
+anywhere in the fix.
+
+Verification (branch head; standard build dir, RelWithDebInfo):
+- Targeted under 18-core peg: pre-fix 300/300 (masked) and the
+  1100 s direct-binary campaign FAILED @7129; post-fix
+  **50/50 `--repeat until-fail:50` = 0 failures** + the SAME 1100 s
+  direct-binary campaign: **24,537/24,537 = 0 failures** (3.4x the pre-fix exposure that failed).
+- Full suite: pre-fix baseline **317/317** no-load; post-fix
+  **3×317/317 NO-LOAD + 3×317/317 UNDER 18-CORE LOAD** (all green).
+- Spinners: every campaign recorded its PIDs; the harness verified
+  `ps` shows 0 remaining `yes` processes after each campaign.
+- Protocol sha256
+  e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+  UNCHANGED.
+
+Windows side (for integration): the fix is in the SHARED media
+pipeline (`core/capture_session_manager.*`) — the integration step
+re-verifies the runner's unit-test suite there; this task is
+macOS-local only (no Windows runner work performed).
+
+Flake class status: the `CapturePipeline.SourceClosedIsolatesSessionsAndRecreates`
+flake class is RESOLVED at the root (production lost-wakeup; notify
+now paired with the wait's lock). No other flake member was observed
+during any FLAKE-CAP campaign (all other tests green in every
+full-suite run, loaded or not).
+
+---
+
 Last updated: 2026-12-03 (RW-H-025, H-FOUND — branch
 `agent/H-FOUND/RW-H-025`, base main @
 `c483af1d57385a5290864a83ce2e5764c973c187`;
