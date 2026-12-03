@@ -1,5 +1,117 @@
 # macOS Client — STATUS
 
+Last updated: 2026-12-03 (T15 FINAL ACCEPTANCE — agent portion, ORCH —
+branch `agent/ORCH/T15-final-acceptance`, base main @
+`66ec87a23fd50d2dcf18171ec1df4a56673aadf3` (== origin/main, clean
+tree); docs-only — no code, protocol, or build change: protocol sha256
+`e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`
+UNCHANGED in both trees (canonical + this tree's pinned snapshot);
+**MERGED (FF) to main — docs-only, same change as this record** (same
+branch / integration flow as the host entry; the verbatim
+record-commit SHA is cited in the follow-up SHA-citation commit, and
+the integration merge record quotes the final main head; the merged
+revision changes no build input, so every baseline below stands at the
+merged revision)):
+**T15 Stage-11 release — v0.1.0 FINAL RELEASE-ACCEPTANCE (agent
+portion COMPLETE) — macOS Client side.** The agent-executable portion
+of the v0.1.0 release program is complete, merged, and verified at
+main `66ec87a23fd50d2dcf18171ec1df4a56673aadf3` (== origin/main); the
+client tree is byte-identical to the RW-C-017 merged revision
+(`514e62d8c0db268540d01b1c6dc109b939941460` + its docs record
+`0f3ce82f4cbfd2f1fe68bcaacb7b89dc1b768681`) — the later main commits
+are host-tree only. Final merged chain: `d3900a1` (docs reconcile,
+pre-T15) → `fd0a31d`/`c483af1` RW-H-024 (+ merge record) →
+`01c9263`/`4047ac6` RW-H-025 (+ merge record) →
+`85efdb0635cee683b138d4054fb2fc0af09f6a20` RW-C-016 (client
+`tools/package_app.sh` + client release docs) → `e9565a3` merge record
+→ `514e62d8c0db268540d01b1c6dc109b939941460` RW-C-017 (full `swift
+build -c release` fix) → `0f3ce82` merge record → `2d27b1b` +
+`9364cf3` FLAKE-CAP (host) → `66ec87a` merge record (the base of this
+entry — docs-only on the FLAKE-CAP code head).
+
+Final baselines (client; quoted from the RW-C-016/017 integration
+records; the client tree is byte-identical at main `66ec87a`, and the
+Local sanity below re-ran the suite + probe at this branch head):
+- **Debug suite:** `swift run RemoteWindowsAppTests` → EXACTLY
+  `TOTAL: 2317 checks across 25 suites, 0 failure(s)` (deterministic —
+  re-run verified at the RW-C-017 merged revision, and again at this
+  branch head).
+- **FULL release build:** `swift package clean && swift build -c
+  release` → exit 0, `Build complete! (29.47 sec)` — ALL targets
+  (RW-C-017's acceptance core; the pre-existing full-release failure
+  is RESOLVED — the dev-only runner is now a debug-configuration
+  runner with an honest one-line release stub).
+- **Probe:** `swift run RemoteWindowsMediaProbe --loopback` →
+  `decodedFrameCount: 60, decodeErrorCount: 0, droppedFrameCount: 0`
+  (handshakeOpened true; exit 0).
+- **Packaging:** `sh tools/package_app.sh` → `STATUS package_ok`,
+  per-file SHA256 manifest **15/15 BYTE-IDENTICAL across runs** (the
+  canonical manifest in `docs/RELEASE_NOTES.md`); product binary
+  `Contents/MacOS/RemoteWindowsApp` sha256
+  `b99a9f517a7afdedfd0663e5642036adeb8c2ba9954e195ed0e3f89c91f36a62`;
+  codesign ad-hoc valid (`codesign --verify --strict` exit 0;
+  com.pc-coherence.remotewindows, arm64); the bundled-app +
+  direct-exec smoke CARRIES OVER by hash identity from the RW-C-016
+  record at merged main
+  `85efdb0635cee683b138d4054fb2fc0af09f6a20` (the product binary is
+  byte-identical to the smoke-tested bundle).
+- **Contract:** protocol sha256
+  `e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`
+  (canonical + this tree's pinned snapshot) — unchanged across the
+  whole program.
+
+Cross-tree final state (recorded in the host STATUS top entry): host
+macOS 317/317; Windows runner verbatim at code head `9364cf3` (363/363
++ selftest_ok); the flake class is RESOLVED at the root (3 members —
+RW-H-016, FLAKE-HNET, FLAKE-CAP); `rwh-host.exe` sha256
+`da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e`
+(byte-identical across all runner builds); runner-script sha256
+`9a9c44b4a69791cd25fd1ee16368a963f99f9c1ad35b3a1dd232969121c1dfae`.
+
+Known-minor reconciles (carried deliberately into this change — the
+place for them): (1) `tools/package_app.sh` header comment (lines
+7–15) REPLACED — it still described the pre-RW-C-017 product-scoping
+rationale ("the full release build fails on `@testable import`"); now
+it states the post-fix fact: the script builds ONLY the product target
+by design (fast, deterministic product artifact), and the FULL `swift
+build -c release` of all targets is verified separately and passes
+(RW-C-017). COMMENT ONLY — the script body is byte-identical to main
+(`git diff main -- tools/package_app.sh` shows only the header comment
+lines; a body change would have been a STOP). (2) The "Last
+successful build" record below was reconciled to the final state (it
+still pointed at the RW-C-017 task branch, "NOT MERGED"). (3) Next
+tasks item 5 + the two "T15 final release-acceptance record … still
+pending" lines (end of the RW-C-016 and RW-C-017 entries) were
+reconciled — the record is THIS entry.
+
+Human-gated remainder + post-v0.1.0 hardening: consolidated in the NEW
+root `USER-ACTIONS.md` (this change) — WGC consent for the production
+`rwh-host.exe`, real cross-machine E2E, real UI on a display, power /
+display-state spot checks, optional input + second-Mac checks; then
+the post-v0.1.0 hardening track (NOT in this release): TLS for 47987,
+Developer ID / notarization, cross-machine distribution.
+
+Honest limitations (v0.1.0, as in `docs/RELEASE_NOTES.md`): AD-HOC
+signing only (no Developer ID, no notarization — cross-machine
+distribution requires both; local builds run, another Mac needs
+right-click → Open); the `.app.zip` hash is NOT byte-reproducible
+(mtime/metadata — the per-file manifest is the CANONICAL artifact
+record); the dev-only test runner is DEBUG-CONFIGURATION only (the
+release configuration compiles the honest one-line stub, not the
+suites); the signaling/control channel (47987) is PLAINTEXT in v0.1.0
+(the TLS upgrade is the documented next hardening step — Host
+`SECURITY.md` / ADR-0001); the full UI is NOT RUN headless (CLT, no
+display — HUMAN:DISPLAY, `USER-ACTIONS.md` item 3).
+
+Local sanity at this branch head (confirms the record matches the live
+state; docs-only change): `swift run RemoteWindowsAppTests` → EXACTLY
+`TOTAL: 2317 checks across 25 suites, 0 failure(s)`; `swift run
+RemoteWindowsMediaProbe --loopback` → 60/0/0; protocol sha256
+unchanged in both trees; `git diff main -- tools/package_app.sh` =
+header comment lines only (body byte-identical).
+
+---
+
 Last updated: 2026-12-03 (RW-C-017 C-FOUND client build hygiene — the
 FULL `swift build -c release` (all targets) now passes; RESOLVES the
 RW-C-016 pre-existing finding; client-only, NO protocol change, NO
@@ -162,7 +274,8 @@ one-line stub, not the suites); ad-hoc signing only (no Developer ID,
 no notarization — cross-machine distribution is future work); the zip
 line is hash-non-reproducible (mtime/metadata — the per-file manifest
 is the CANONICAL artifact record). The T15 final release-acceptance
-record (orchestrator) is still pending.
+record (orchestrator) — NOW RECORDED: the T15 FINAL ACCEPTANCE entry
+at the top of this file + the root `USER-ACTIONS.md` (this change).
 Previous: 2026-12-03 (RW-C-016 C-FOUND .app bundle packaging +
 release tooling + client release docs — T15 Stage-11 release, CLIENT
 half; the HOST half (RW-H-024) is already on main; MERGED to main @
@@ -320,8 +433,9 @@ remains the recorded release command); honest limitations: ad-hoc
 signing only (no Developer ID, no notarization — cross-machine
 distribution is future work), zip-hash non-reproducibility
 (documented — the per-file manifest is the CANONICAL artifact
-record). The T15 final release-acceptance record (orchestrator) is
-still pending. Previous: 2026-12-02 (RW-C-015 C-MEDIA media-channel auto-reconnect
+record). The T15 final release-acceptance record (orchestrator) — NOW RECORDED (the T15 FINAL ACCEPTANCE entry
+at the top of this file + the root `USER-ACTIONS.md`, this change).
+Previous: 2026-12-02 (RW-C-015 C-MEDIA media-channel auto-reconnect
 + performance documentation — the CLIENT half of the MERGED host
 RW-H-023): (1) ASSESSMENT (read-only, pre-change honest behavior) —
 today a media-channel (47988) DROP mid-session (socket close, a §9.6
@@ -790,9 +904,13 @@ RW-C-005 @ `70b28656`, 905/905, RW-C-004 @ `8e812ae9`, 887/887,
 
 ## Last successful build (this tree, Mac mini)
 
-Commands (branch `agent/C-FOUND/RW-C-017`, base main @ `e9565a3`,
-this machine 2026-12-03 — RW-C-017, NOT MERGED; host tree untouched,
-client-only change):
+Commands (merged main @
+`66ec87a23fd50d2dcf171ec1df4a56673aadf3` == origin/main; the client
+tree is BYTE-IDENTICAL to the RW-C-017 merged revision — the later
+main commits are host-tree only; this machine 2026-12-03 — the
+evidence below is the RW-C-017 integration re-verify at the merged
+revision, re-confirmed at this branch head by the T15 FINAL ACCEPTANCE
+entry at the top of this file):
 ```
 cd remote-windows-client
 swift package clean
@@ -1138,28 +1256,31 @@ changed to `192.168.100.139` in the host-address field for the test
    checks). Live NSWindow capture + real-host E2E remain open.
 4. C-MEDIA follow-up (post-integration): pixel-output verification of the
    decode/render path when a display is available (NOT RUN headless —
-   HUMAN:DISPLAY). The media-channel auto-reconnect policy after a §9.6
+   HUMAN:DISPLAY — consolidated in the root `USER-ACTIONS.md`, this
+   change, items 2–3). The media-channel auto-reconnect policy after a §9.6
    failure is now IMPLEMENTED (RW-C-015 @ `99d8f89`).
-5. T15 Stage-11 release — CLIENT half (RW-C-016): **MERGED to main @
-   `85efdb0`** (2026-12-03, fast-forward from base `4047ac68`;
-   independent INTEGRATION re-verify at the exact branch head + the
-   merged revision recorded in the RW-C-016 entry below — the
-   "NOT MERGED" wording previously in this section was reconciled by
-   RW-C-017). The package-maintenance finding it recorded (the
-   pre-existing full-`swift build -c release` failure — the dev-only
-   test-runner's `@testable import RemoteWindowsCore` does not compile
-   in release; SwiftPM passes `-enable-testing` only in debug; Swift
-   6.4.2 explicit module build rejects it) is **RESOLVED by RW-C-017**
-   (branch `agent/C-FOUND/RW-C-017`, base main @ `e9565a3`, NOT MERGED
-   — pending independent INTEGRATION re-verify + FF-merge): the
-   dev-only runner is now a debug-configuration runner (`#if DEBUG`
-   suite files + an honest one-line release stub in `main.swift`); the
-   FULL `swift build -c release` (all targets) passes (evidence in the
-   RW-C-017 entry at the top); `tools/package_app.sh` KEEPS the
-   product-scoped recorded command (`swift build -c release --product
-   RemoteWindowsApp`) — the full build is separately verified. Then
-   the T15 final release-acceptance record (orchestrator; the host
-   half RW-H-024 is already on main).
+5. T15 Stage-11 release — **COMPLETE (agent portion)**: the CLIENT
+   half RW-C-016 is MERGED to main @ `85efdb0` (the package-
+   maintenance finding it recorded — the pre-existing full-`swift
+   build -c release` failure on the dev-only test-runner's `@testable
+   import RemoteWindowsCore` — is **RESOLVED by RW-C-017**, MERGED to
+   main @ `514e62d8c0db268540d01b1c6dc109b939941460`, record
+   `0f3ce82`; the stale "NOT MERGED" wording for RW-C-017 previously
+   in this section is reconciled by this entry): the dev-only runner
+   is now a debug-configuration runner (`#if DEBUG` suite files + an
+   honest one-line release stub in `main.swift`); the FULL `swift
+   build -c release` (all targets) passes (evidence in the RW-C-017
+   entry at the top); `tools/package_app.sh` KEEPS the product-scoped
+   recorded command (`swift build -c release --product
+   RemoteWindowsApp`) — the full build is separately verified. The T15
+   FINAL release-acceptance record (orchestrator) is the T15 FINAL
+   ACCEPTANCE entry at the top of this file (host counterpart in
+   `remote-windows-host/docs/STATUS.md`); the HUMAN-gated remainder is
+   consolidated in the root `USER-ACTIONS.md` (this change), and the
+   post-v0.1.0 hardening track (NOT in this release): TLS for the
+   signaling/control channel 47987 (the documented next step), Apple
+   Developer ID + notarization (cross-machine distribution), and the
+   Intel client build (explicitly OUT of scope — v0.1.0 is arm64).
 
 ## Notes
 

@@ -1,5 +1,107 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-03 (T15 FINAL ACCEPTANCE — agent portion, ORCH —
+branch `agent/ORCH/T15-final-acceptance`, base main @
+`66ec87a23fd50d2dcf18171ec1df4a56673aadf3` (== origin/main, clean
+tree); docs-only — no code, protocol, or runner change: canonical
+`remote_windows.proto` sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+UNCHANGED in both trees (the client pinned snapshot matches
+byte-for-byte); **MERGED (FF) to main — docs-only, same change as this
+record** (the separate integration child reviews + FF-merges branch
+`agent/ORCH/T15-final-acceptance`; the verbatim record-commit SHA is
+cited in the follow-up SHA-citation commit, and the integration merge
+record quotes the final main head; the merged revision changes no
+build input, so every baseline below stands at the merged revision)):
+**T15 Stage-11 release — v0.1.0 FINAL RELEASE-ACCEPTANCE (agent
+portion COMPLETE).** The agent-executable portion of the v0.1.0
+release program is complete, merged, and verified at main
+`66ec87a23fd50d2dcf18171ec1df4a56673aadf3` (== origin/main). Final
+merged chain (T15 + reliability tail): `d3900a1` (docs reconcile,
+pre-T15) → `fd0a31d` RW-H-024 (runner `package` action + host
+RELEASE_NOTES/TROUBLESHOOTING) → `c483af1` merge record → `01c9263`
+RW-H-025 (package report ordering: SHA256 lines + artifacts first,
+terminal `package_ok` LAST) → `4047ac6` merge record → `85efdb0`
+RW-C-016 (client `tools/package_app.sh` + client release docs) →
+`e9565a3` merge record → `514e62d` RW-C-017 (full `swift build -c
+release` fix) → `0f3ce82` merge record → `2d27b1b` + `9364cf3`
+FLAKE-CAP (capture-worker lost-wakeup production fix + its record) →
+`66ec87a` merge record (the base of this entry — docs-only on the
+FLAKE-CAP code head).
+
+Final baselines (quoted from the integration merge records; the
+Windows-runner lines are at CODE HEAD
+`9364cf3a55381a3fe349092bfdb5bb81b99ed780` — the final main `66ec87a`
+is a docs-only commit on top, so the runner evidence stands at the
+final code state and is NOT re-run for this docs-only change):
+- **Host macOS** (standard build dir `remote-windows-host/build`,
+  RelWithDebInfo): **317/317 ctest** — re-verified at the FLAKE-CAP
+  code head `9364cf3` AND re-run at main `66ec87a` ("100% tests passed
+  out of 317"); re-run again at this branch head (Local sanity below).
+- **Host Windows** (DESKTOP-PC runner, verbatim `RWH` lines at
+  `9364cf3`): `RWH status=prepared` + `RWH sha=9364cf3a55381a3fe349092bfdb5bb81b99ed780`;
+  `RWH status=build_ok`; `100% tests passed out of 363` + `RWH
+  status=tests_ok` (test 363
+  `MediaE2E.RealWindowToH264OverMediaChannel` honest-skip in session 0
+  — WGC consent-gated, by design); selftest JSON
+  `{"selftest":true,"passed":true,...,"pairing":"accepted","media_handshake":"accepted","media_handshake_reject":"rejected","media_keyframe":"received","media_packets":3}`
+  + `RWH status=selftest_ok`; `RWH status=ok`, `RWH host=DESKTOP-PC`.
+
+Flake class — RESOLVED at the root (3 members, each regression-pinned
+with before/after counts in the entries above):
+1. **RW-H-016** — H-MEDIA media handshake/challenge async counters:
+   PRODUCTION fix (atomic visibility); counters never weakened.
+2. **FLAKE-HNET** — H-NET signaling malformed-frame counter:
+   TEST-TIMING fix (bounded wait on a persistent fact; no fixed
+   sleep).
+3. **FLAKE-CAP** — capture-worker LOST WAKEUP (PRODUCTION):
+   `notifyWorker()` pairing at all 8 notify sites + fixed lock order
+   `impl_->mu → worker_mu → gate.mu_`; reproduced pre-fix at
+   iteration 7129 under the 18-core peg (≈1.4e-4/iteration); post-fix
+   24,537/24,537 same-condition + 50/50 targeted under load +
+   3×317/317 no-load + 3×317/317 under-load.
+
+Release artifact + contract hashes (the release values; the full
+verbatim `RWH artifact=` manifests are in the RW-H-024/025 entries
+above):
+- `rwh-host.exe` sha256
+  `da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e`
+  — byte-identical across all runner builds.
+- Canonical protocol `remote_windows.proto` sha256
+  `e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`
+  — unchanged across the whole program (client pinned snapshot
+  matches).
+- Runner script `tools/windows_runner.ps1` sha256
+  `9a9c44b4a69791cd25fd1ee16368a963f99f9c1ad35b3a1dd232969121c1dfae`
+  (10242 B) — PC copy `C:\rwh\rwh-runner.ps1` == repo.
+
+Human-gated remainder (the HUMAN half of the v0.1.0 acceptance —
+consolidated in the NEW root `USER-ACTIONS.md`, this change): (1)
+one-time WGC consent for the production `rwh-host.exe` (DESKTOP-PC,
+interactive session); (2) real cross-machine WGC E2E (Mac mini →
+DESKTOP-PC, 47987 + 47988); (3) real UI on a display; (4)
+real-machine power + display-state spot checks; (5) (optional)
+named-app input round-trip; (6) (optional) second-Mac spot check.
+
+Honest limitations (v0.1.0, as in `docs/RELEASE_NOTES.md`): the
+signaling/control channel (47987) is PLAINTEXT in v0.1.0 (pairing
+handshake HMAC-authenticated, media AES-256-GCM; the TLS upgrade of
+47987 is the documented next hardening step — `SECURITY.md` /
+ADR-0001); `MediaE2E.RealWindowToH264OverMediaChannel` honest-skip in
+session 0 (WGC consent-gated — live capture is human-gated,
+`USER-ACTIONS.md` item 1); code signing / notarization N/A on the host
+(the client-side ad-hoc-signing limitation is recorded in the client
+tree). Win32 app targets are NOT RUN on macOS by design (AGENTS.md) —
+never PASS.
+
+Local sanity at this branch head (confirms the record matches the live
+state; docs-only change, no build inputs touched): ctest → 317/317
+("100% tests passed out of 317"); canonical protocol sha256 unchanged;
+`git diff main` = exactly 4 files (root `USER-ACTIONS.md` NEW, both
+`docs/STATUS.md`, client `tools/package_app.sh` COMMENT-ONLY).
+
+---
+
 Last updated: 2026-12-03 (FLAKE-CAP, H-MEDIA — branch
 `agent/H-MEDIA/FLAKE-CAP`, base main @
 `0f3ce82f4cbfd2f1fe68bcaacb7b89dc1b768681`;
@@ -1680,6 +1782,19 @@ cmake -S remote-windows-host -B remote-windows-host/build
 cmake --build remote-windows-host/build -j
 ctest --test-dir remote-windows-host/build --output-on-failure
 ```
+Result: 2026-12-03 (T15 FINAL ACCEPTANCE, ORCH — main @
+`66ec87a23fd50d2dcf18171ec1df4a56673aadf3` == origin/main, clean tree;
+docs-only on the FLAKE-CAP code head
+`9364cf3a55381a3fe349092bfdb5bb81b99ed780`), macOS 27.2.1, CMake 4.5.1,
+Ninja 1.13.2, clang (Apple). Build clean (exit 0).
+**317/317 tests PASSED on main @ `66ec87a`** ("100% tests passed out of
+317"; standard build dir, RelWithDebInfo; the WIN32-only suites —
+`win32_media_e2e_test`, the `rwh-host` app — are NOT RUN on macOS by
+design; the full 363-test set + selftest are verified on the Windows
+runner at code head `9364cf3`, quoted verbatim in the T15 FINAL
+ACCEPTANCE entry at the top of this file). Prior record: 317/317 @
+merged main @ `9364cf3` (the post-FLAKE-CAP re-run; entry at the top
+of this file).
 Result: 2026-12-02 (RW-H-018, H-INPUT, branch
 `agent/H-INPUT/RW-H-018`, base main @ `81f8cd5`; **MERGED (FF) to main
 @ `0f762cfa899e9b148a1eb34005986e641610ed0a`** — re-verified on the
@@ -2298,19 +2413,27 @@ Windows runner (DESKTOP-PC), 2026-11-24:
 
 ## Next tasks
 
-**Current state (main @ `0dcf28d`, 2026-12-02):** all feature FRs
-(FR-01–FR-09) and the reliability work (T13: host RW-H-023 + client RW-C-015
-media-channel auto-reconnect) are COMPLETE at the code level and merged to
-main (see the per-task entries at the top of this file). Both loopback flake
-classes are RESOLVED (RW-H-016 — the H-MEDIA async handshake/challenge
-counter races; FLAKE-HNET — the H-NET signaling malformed-frame timing).
-Deterministic baselines: macOS Host **317/317** CTest (standard + release
-RelWithDebInfo), Windows runner **363/363** + `selftest_ok`, macOS Client
-**2317/2317** (25 suites), probe loopback **60/0**. The canonical protocol is
-unchanged (sha256 e1875235…).
+**Current state (main @
+`66ec87a23fd50d2dcf18171ec1df4a56673aadf3` == origin/main, 2026-12-03):**
+all feature FRs (FR-01–FR-09), the reliability work (T13 + the flake
+class — RESOLVED at the root, 3 members: RW-H-016 — the H-MEDIA async
+handshake/challenge counter races; FLAKE-HNET — the H-NET signaling
+malformed-frame timing; FLAKE-CAP — the capture-worker lost wakeup),
+and the T15 Stage-11 release (agent portion: host RW-H-024/025 +
+client RW-C-016/017) are COMPLETE at the code level and MERGED to main
+(the per-task entries at the top of this file). The T15 FINAL
+ACCEPTANCE record (agent portion) is the entry at the top of this
+file. Deterministic baselines: macOS Host **317/317** CTest (standard
+build dir, RelWithDebInfo), Windows runner **363/363** + `selftest_ok`
+(verified at code head `9364cf3`, quoted verbatim in the top entry),
+macOS Client **2317/2317** (25 suites) + full clean release build +
+probe loopback **60/0/0** + package manifest 15/15 (client
+`docs/STATUS.md` top entry). The canonical protocol is unchanged
+(sha256 e1875235…).
 
-Remaining work is HUMAN-gated (no automated evidence can substitute for it)
-+ the Stage-11 release (T15):
+Remaining work is HUMAN-gated (no automated evidence can substitute for
+it — consolidated with concrete HOW steps in the root `USER-ACTIONS.md`,
+this change):
 
 1. HUMAN:E2E — real WGC capture → paced H.264 encode → §9 media channel →
    VideoToolbox decode → display over the real LAN. WGC consent is a one-time
@@ -2326,19 +2449,26 @@ Remaining work is HUMAN-gated (no automated evidence can substitute for it)
    verify it runs, its windows are captured/shared, and dismissal works.
 5. HUMAN:MACBOOK — MacBook Client compatibility smoke (the Client's
    secondary supported target; the Mac mini is the primary build/test box).
-6. T15 — the Stage-11 release (packaging + final acceptance): **host
-   half DONE (RW-H-024, entry at the top of this file — runner
-   `package` action + release notes + troubleshooting, verified green
-   on the task branch; MERGED (FF) to main @
-   `fd0a31d3dbb34ac3a5991eca9c9837fe0bac51f9`, integration re-verified
-   + merged-revision runner green)**; the RW-H-024 integration-defect
-   fix (RW-H-025 — `package`-action report ordering, entry at the top
-   of this file) is MERGED (FF) to main @
-   `01c9263c11dbd0b472b5c566212838f0c9a683b7`, independently
-   re-verified at the branch head and at the merged revision (full
-   runner sequence green; the staged `rwh-host.exe` is BYTE-IDENTICAL
-   to this entry's manifest); client half (macOS Client
-   .app packaging) pending as a separate task.
+6. T15 — the Stage-11 release (packaging + final acceptance):
+   **COMPLETE (agent portion)** — host half RW-H-024 (MERGED (FF) to
+   main @ `fd0a31d3dbb34ac3a5991eca9c9837fe0bac51f9`, runner `package`
+   action + release notes + troubleshooting) + RW-H-025 (MERGED (FF)
+   to main @ `01c9263c11dbd0b472b5c566212838f0c9a683b7`, the
+   `package`-action report-ordering fix; full runner sequence green at
+   the merged revision; the staged `rwh-host.exe` is byte-identical,
+   sha256
+   `da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e`)
+   and client half RW-C-016 (MERGED to main @
+   `85efdb0635cee683b138d4054fb2fc0af09f6a20`) + RW-C-017 (MERGED to
+   main @ `514e62d8c0db268540d01b1c6dc109b939941460`) are all on main;
+   the FINAL ACCEPTANCE record is the entry at the top of this file
+   (+ the client counterpart), and the HUMAN-gated remainder is in
+   the root `USER-ACTIONS.md`. Post-v0.1.0 hardening (NOT in this
+   release): TLS for the signaling/control channel 47987 (the
+   documented next step — SECURITY.md / ADR-0001), Apple Developer ID
+   + notarization for the client (cross-machine distribution), and
+   the Intel client build (explicitly OUT of scope — v0.1.0 is
+   arm64).
 
 Done:
 

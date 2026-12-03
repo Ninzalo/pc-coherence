@@ -4,15 +4,15 @@
 # WHAT IT DOES (packaging only — no smoke tests, no network, no credentials)
 #   1. Release-builds the app:
 #          swift build -c release --product RemoteWindowsApp
-#      (product-scoped on purpose: the package's dev-only test-runner
-#      executable `RemoteWindowsAppTests` uses `@testable import
-#      RemoteWindowsCore` and does NOT compile in release mode — SwiftPM
-#      does not pass -enable-testing in release, and Swift 6.4's explicit
-#      module build rejects the import. That is a pre-existing package
-#      property of the dev harness, not of the app; the shipped product
-#      (RemoteWindowsApp + RemoteWindowsCore) compiles in release. The
-#      app binary here is a genuine -O/WMO release build, never a debug
-#      substitute.)
+#      (product-scoped BY DESIGN — a packaging tool builds exactly what
+#      it ships: a fast, deterministic product artifact. The dev-only
+#      test-runner executable `RemoteWindowsAppTests` is now a
+#      DEBUG-CONFIGURATION runner (RW-C-017: `#if DEBUG` suite files +
+#      an honest one-line release stub), so the FULL `swift build
+#      -c release` of ALL targets now passes and is verified separately
+#      — see docs/RELEASE_NOTES.md + docs/STATUS.md, RW-C-017 entry.
+#      The app binary here is a genuine -O/WMO release build, never a
+#      debug substitute.)
 #   2. Assembles dist/RemoteWindows.app:
 #        Contents/Info.plist                    (static, see below)
 #        Contents/MacOS/RemoteWindowsApp        (release binary)
