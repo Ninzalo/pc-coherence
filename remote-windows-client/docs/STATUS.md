@@ -112,9 +112,51 @@ alive after 4 s (pid 4429), clean kill by PID ("Terminated: 15"),
 confirmed gone. Protocol UNCHANGED in both trees (canonical sha256
 `e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c` —
 client-only change, snapshot untouched). `git status`: only the
-write-path files + `dist/` (now gitignored). NOT MERGED — separate
-INTEGRATION re-verify + the T15 final release-acceptance record
-(orchestrator) pending. Previous: 2026-12-02 (RW-C-015 C-MEDIA media-channel auto-reconnect
+write-path files + `dist/` (now gitignored). MERGED to main @
+`85efdb0` (FF-merge from base main @ `4047ac68`; independent
+INTEGRATION re-verify at the EXACT branch head (85efdb0, clean
+tree): `swift build` exit 0 + `swift run RemoteWindowsAppTests`
+2317/2317 (25 suites, 0 failures) + `swift run RemoteWindowsMediaProbe
+--loopback` 60 decoded / 0 errors / 0 dropped; AND at the MERGED
+revision (fresh `sh remote-windows-client/tools/package_app.sh`
+run from the repo root: exit 0, `STATUS package_ok` — all 15
+per-file ARTIFACT hashes BYTE-IDENTICAL to the recorded
+final-head manifest; the zip line differs only by the merged-head
+SHA in the artifact name + the documented mtime/metadata
+zip-hash non-reproducibility — `codesign --verify --strict` exit 0
+(adhoc, com.pc-coherence.remotewindows, arm64); bundled-app smoke
+in BOTH launch modes at the merged head: `open` (pid 17946) +
+direct exec (pid 18174), alive after 5 s, SIGTERM by PID,
+confirmed gone, 0 new crash reports in
+`~/Library/Logs/DiagnosticReports/`). Review findings: client-tree
+only (5 files — 4 under remote-windows-client/ + the one root
+`.gitignore` `dist/` line; 0 diff lines under remote-windows-host/
+or Protocol/Contract/); no protocol change (canonical sha256
+e1875235… unchanged in BOTH trees); `package_app.sh` has no network
+calls, no credentials, no hardcoded machine/user paths (FR-14 —
+paths resolve from the script's own location; `--dist` optional;
+verified running from the repo root); the ok-path emits the
+complete manifest + `STATUS package_ok` LAST (failure = `STATUS
+package_failed reason=...` + exit 1, never an ok without a complete
+manifest); the dual resource-bundle copy is load-bearing in BOTH
+directions (the release `Bundle.module` accessor — verified against
+the generated SwiftPM source — resolves `Bundle.main.resourceURL` /
+`Bundle.main.bundleURL` differently by launch mode: LaunchServices
+`open` → the `Contents/Resources` copy, direct exec → the
+`Contents/MacOS` copy; a missing copy = `fatalError` at the first
+L10n use); docs contain no secrets (artifact hashes only); the
+pre-existing full-`swift build -c release` failure is RE-STATED and
+ROUTED, NOT fixed (re-confirmed at the merged head: exit 1,
+`unable to resolve Swift module dependency to a compatible module:
+'RemoteWindowsCore'` in the dev-only `RemoteWindowsAppTests`
+target — SwiftPM passes `-enable-testing` debug-only; the
+product-scoped `swift build -c release --product RemoteWindowsApp`
+remains the recorded release command); honest limitations: ad-hoc
+signing only (no Developer ID, no notarization — cross-machine
+distribution is future work), zip-hash non-reproducibility
+(documented — the per-file manifest is the CANONICAL artifact
+record). The T15 final release-acceptance record (orchestrator) is
+still pending. Previous: 2026-12-02 (RW-C-015 C-MEDIA media-channel auto-reconnect
 + performance documentation — the CLIENT half of the MERGED host
 RW-H-023): (1) ASSESSMENT (read-only, pre-change honest behavior) —
 today a media-channel (47988) DROP mid-session (socket close, a §9.6
