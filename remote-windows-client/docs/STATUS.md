@@ -105,9 +105,64 @@ documented mtime/metadata zip-hash non-reproducibility); protocol
 UNCHANGED in both trees (canonical + client pinned snapshot sha256
 `e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`);
 `git status --porcelain`: only the 28 `Tests/RemoteWindowsAppTests/`
-files (27 wraps + `main.swift`; `dist/` is gitignored). NOT MERGED —
-pending independent INTEGRATION re-verify + FF-merge. The T15 final
-release-acceptance record (orchestrator) is still pending.
+files (27 wraps + `main.swift`; `dist/` is gitignored). MERGED to main
+@ `514e62d` (FF-merge from base main @ `e9565a3`; independent
+INTEGRATION re-verify at the EXACT branch head (514e62d, clean tree):
+diff review — all 28 runner files are PURE wraps (a uniform 6-line
+reason header + `#if DEBUG` + `#endif` per file, with one documented
+header variant in `VideoConstructionSuite.swift`; the only removed
+lines in the whole diff are 3 identical closing braces from
+trailing-newline normalization — zero modified suite/assertion/order
+lines), `main.swift` keeps the full suite dispatch under `#if DEBUG`
+with the one-line honest `#else` stub + `exit(0)`, docs accurate and
+secret-free, protocol sha256 `e1875235…` identical in BOTH trees, and
+`tools/package_app.sh` byte-identical to base (empty diff); then
+`swift package clean && swift build -c release` → exit 0, `Build
+complete! (29.47 sec)` — the FULL build, ALL targets (only diagnostics:
+the pre-existing CLT `ld: warning: search path … not found` toolchain
+warnings), `swift build` → exit 0, `swift run RemoteWindowsAppTests`
+→ exit 0, EXACTLY `TOTAL: 2317 checks across 25 suites, 0 failure(s)`
+(twice, deterministic), `swift run RemoteWindowsMediaProbe --loopback`
+→ 60 decoded / 0 errors / 0 dropped, `swift run -c release
+RemoteWindowsAppTests` → exit 0 + the exact stub line; AND at the
+MERGED revision: `swift build -c release` → exit 0, `Build complete!
+(5.70 sec)` — incremental on the identical revision already freshly
+clean-built at the branch head, `swift run RemoteWindowsAppTests`
+→ 2317/2317 (25 suites, 0 failures), `swift run
+RemoteWindowsMediaProbe --loopback` → 60/0/0, fresh `sh
+remote-windows-client/tools/package_app.sh` from the repo root → exit
+0, `STATUS package_ok` — all 15 per-file ARTIFACT hashes
+BYTE-IDENTICAL to the recorded merged-main manifest (in particular
+`Contents/MacOS/RemoteWindowsApp` sha256
+`b99a9f517a7afdedfd0663e5642036adeb8c2ba9954e195ed0e3f89c91f36a62` —
+the product binary is byte-identical to the merged-main record); only
+the zip line differs (the merged-head SHA in the artifact name + the
+documented mtime/metadata zip-hash non-reproducibility); `codesign
+--verify --strict` → exit 0 (adhoc, com.pc-coherence.remotewindows,
+arm64). BUNDLED-APP SMOKE CARRY-OVER (not re-launched): the packaged
+product binary is byte-identical to the bundle smoke-tested at merged
+main `85efdb0` (BOTH launch modes — LaunchServices `open` + direct
+exec, alive, SIGTERM by PID, confirmed gone, 0 new crash reports — per
+the RW-C-016 merge record below), so that smoke evidence carries over
+unchanged; the full UI remains NOT RUN headless (CLT, no display —
+HUMAN:DISPLAY). Option A (public test seam) was MEASURED (9 distinct
+internal symbols, 4 of them synthesized inits, across 6 core files)
+and REJECTED — exposing synthesized inits forces NEW public API
+declarations and would recompile the product against a changed module
+interface, while Option B guarantees the byte-identical product
+binary by construction. KNOWN-MINOR (left untouched for the T15 final
+docs commit, house precedent): `tools/package_app.sh` header comment
+lines 7–15 still carry the pre-fix product-scoping rationale ("the
+dev-only test-runner … does NOT compile in release mode"), now
+stale-but-harmless — the script itself stays product-scoped BY DESIGN
+(a packaging tool builds exactly what it ships) and was deliberately
+left byte-identical by this change. Honest limitations: the test
+runner is DEBUG-ONLY (the release configuration compiles the honest
+one-line stub, not the suites); ad-hoc signing only (no Developer ID,
+no notarization — cross-machine distribution is future work); the zip
+line is hash-non-reproducible (mtime/metadata — the per-file manifest
+is the CANONICAL artifact record). The T15 final release-acceptance
+record (orchestrator) is still pending.
 Previous: 2026-12-03 (RW-C-016 C-FOUND .app bundle packaging +
 release tooling + client release docs — T15 Stage-11 release, CLIENT
 half; the HOST half (RW-H-024) is already on main; MERGED to main @
