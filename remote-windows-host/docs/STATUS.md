@@ -3,7 +3,12 @@
 Last updated: 2026-12-03 (RW-H-025, H-FOUND — branch
 `agent/H-FOUND/RW-H-025`, base main @
 `c483af1d57385a5290864a83ce2e5764c973c187`;
-**NOT MERGED**):
+**MERGED (FF) to main @
+`01c9263c11dbd0b472b5c566212838f0c9a683b7`** (branch head verified at
+the EXACT result_sha via `git rev-parse` + clean tree; fast-forward, 2
+commits — the 2nd docs-only; the INTEGRATION task independently
+re-verified at the branch head BEFORE merging and at the MERGED
+revision — merge record in the INTEGRATION bullet below):
 **T15 Stage-11 release — HOST half: RW-H-024 integration-defect fix —
 the runner `package` action's report ordering (host tree only; the
 canonical protocol is UNCHANGED, sha256
@@ -70,6 +75,77 @@ other line of the runner is byte-identical):
   only change) + `ctest` → **317/317** (9.16 s); canonical protocol
   sha256 e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
   UNCHANGED. Win32 targets NOT RUN on macOS by design (AGENTS.md).
+- **INTEGRATION (independent re-verification, 2026-12-03; separate
+  INTEGRATION-role task, no candidate edits):** at the EXACT branch
+  head `01c9263c11dbd0b472b5c566212838f0c9a683b7` (`git rev-parse`,
+  clean tree; local + origin branch refs both at this SHA): diff scope
+  re-confirmed — `git diff --stat c483af1 01c9263` = exactly 2 files
+  (`tools/windows_runner.ps1` + `docs/STATUS.md`); the runner diff is a
+  SINGLE hunk inside the `package` action's report tail (the per-file
+  `RWH artifact=` lines are accumulated by the `$artifactLines =
+  foreach …` assignment — `emit` output inside the loop is captured,
+  not printed — and emitted only in step (4) after every copy + hash
+  succeeded, with the terminal `RWH status=package_ok` line LAST; any
+  failure throws before step (4) so the existing catch emits
+  `RWH status=package_failed` + reason + exit 2 with the accumulated
+  lines suppressed — no `package_ok` line exists anywhere on the
+  failure path, verified by control-flow read; allow-list,
+  prepared-checkout guard, staging path scheme, file list, watchdog,
+  and ALL other actions byte-identical per the full-file diff). The
+  STATUS.md entry scanned — no pairing codes/keys/credentials.
+  Canonical protocol sha256
+  e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+  UNCHANGED at the branch head; the Client pinned snapshot is
+  identical. `git diff --stat fd0a31d 01c9263` shows ONLY
+  `windows_runner.ps1` + `docs/STATUS.md` — the C++/protocol/build
+  inputs are byte-identical to the fully-verified `fd0a31d` revision.
+  Repo `windows_runner.ps1` at branch head sha256
+  `9a9c44b4a69791cd25fd1ee16368a963f99f9c1ad35b3a1dd232969121c1dfae`
+  (10242 B) == the PC copy `C:\rwh\rwh-runner.ps1` `(Get-FileHash
+  …).Hash` (verified BEFORE any action). Local (macOS) at the EXACT
+  branch head: first ctest run 316/317 with one failure —
+  `CapturePipeline.SourceClosedIsolatesSessionsAndRecreates` — GREEN in
+  isolation AND GREEN on a full-suite re-run after the failure ⇒
+  pre-existing flake, not a regression (the diff contains no C++ at
+  all); final local state **317/317**. FF-merged to main @
+  `01c9263c11dbd0b472b5c566212838f0c9a683b7`, pushed to origin/main
+  (main == origin/main before the docs merge-record commit).
+  MERGED-revision verification on DESKTOP-PC, verbatim `RWH` lines in
+  emitted order: `prepare 01c9263…` → `RWH status=prepared` + `RWH
+  sha=01c9263c11dbd0b472b5c566212838f0c9a683b7`; `build` → `RWH
+  status=build_ok`; `unit-tests` → **`100% tests passed out of
+  363`** (58.37 s; the session-0 consent-gated
+  `MediaE2E.RealWindowToH264OverMediaChannel` honest-SKIPs by design —
+  no real WGC), `RWH ctest_exit=0`, `RWH status=tests_ok`; `selftest`
+  → JSON `"passed":true` (pairing:accepted, launch:started,
+  launch_unknown:rejected, media_handshake:accepted,
+  media_handshake_reject:rejected, media_keyframe:received,
+  media_packets:3), `RWH selftest_exit=0`, `RWH status=selftest_ok`;
+  `package` → `RWH sha=01c9263c11dbd0b472b5c566212838f0c9a683b7`,
+  `RWH artifact_dir=C:\rwh\release\01c9263c11dbd0b472b5c566212838f0c9a683b7`,
+  then the 5 artifact lines sorted by filename: `RWH
+  artifact=README.md sha256=29088ef8d50dd7553a3cb99380d8b04b89bab8998c7be3501411068f85ec9dbf`,
+  `RWH artifact=RELEASE_NOTES.md
+  sha256=252734876bc4128ed73f2e20ce8b15c2cda2ed73f78260040e0255cc71a45511`,
+  `RWH artifact=rwh-host.exe
+  sha256=da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e`
+  (BYTE-IDENTICAL to the fd0a31d staged exe — the fresh merged-revision
+  build from byte-identical C++ sources reproduced it exactly), `RWH
+  artifact=SECURITY.md
+  sha256=98e8b702f7a83eb491e82a7ff24805cdcf21f97a4d7f82cddcb3c270af5bb680`,
+  `RWH artifact=TROUBLESHOOTING.md
+  sha256=a208d3ba7af41978fdcc9d8f2e3e5038c568829dc0bdbef954518255de1e1e65`
+  — and, proving the terminal ordering, EXACTLY ONE `RWH
+  status=package_ok`, as the LAST line after all five `RWH artifact=`
+  lines (exit 0). Final `status` → `RWH status=ok` (runner healthy, no
+  orphaned builds; one benign rc=255 SSH transport death during a
+  `status` call, succeeded on retry per the documented rule). Local
+  re-check after the merge (main @ 01c9263): **317/317** (10.38 s).
+  Reasoning note: the docs-only merge-record commit that FOLLOWS this
+  revision changes no build inputs and no staged manifest —
+  `STATUS.md` is NOT among the 5 staged artifacts — so the
+  `C:\rwh\release\01c9263…\` manifest above remains the canonical
+  release manifest for this revision.
 
 ---
 
@@ -2068,9 +2144,11 @@ Remaining work is HUMAN-gated (no automated evidence can substitute for it)
    `fd0a31d3dbb34ac3a5991eca9c9837fe0bac51f9`, integration re-verified
    + merged-revision runner green)**; the RW-H-024 integration-defect
    fix (RW-H-025 — `package`-action report ordering, entry at the top
-   of this file; runner-verified green at code head
-   `1b0b135716d79d18a0e6d79584b6454c0bf2fd15`) is on branch
-   `agent/H-FOUND/RW-H-025`, NOT MERGED; client half (macOS Client
+   of this file) is MERGED (FF) to main @
+   `01c9263c11dbd0b472b5c566212838f0c9a683b7`, independently
+   re-verified at the branch head and at the merged revision (full
+   runner sequence green; the staged `rwh-host.exe` is BYTE-IDENTICAL
+   to this entry's manifest); client half (macOS Client
    .app packaging) pending as a separate task.
 
 Done:
