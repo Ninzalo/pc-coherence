@@ -1,3 +1,10 @@
+// DEBUG-ONLY (task RW-C-017, role C-FOUND): this file belongs to the
+// dev-only assertion-harness runner, which uses `@testable import
+// RemoteWindowsCore`; SwiftPM passes -enable-testing only in the
+// debug configuration, so this file is compiled out of release
+// builds and main.swift compiles an honest stub instead — the
+// FULL `swift build -c release` (all targets) passes.
+#if DEBUG
 import Foundation
 import CryptoKit
 import Network
@@ -109,3 +116,4 @@ enum MediaHandshakeSuite {
         },
     ]
 }
+#endif

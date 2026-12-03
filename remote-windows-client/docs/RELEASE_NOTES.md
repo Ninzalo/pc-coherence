@@ -60,20 +60,41 @@ The script's exact build invocation (recorded in the script header):
 swift build -c release --product RemoteWindowsApp
 ```
 
-**Why the release build is product-scoped.** The FULL `swift build
--c release` (all targets) does NOT compile on clean main — a
-PRE-EXISTING finding, reported not fixed by this task (Sources/tests/
-Package.swift are outside its write scope): the dev-only test-runner
-executable `RemoteWindowsAppTests` uses `@testable import
-RemoteWindowsCore`, and SwiftPM passes `-enable-testing` only in debug
-mode, so under the release configuration Swift 6.4's explicit module
-build rejects the import (`unable to resolve Swift module dependency to
-a compatible module: 'RemoteWindowsCore'` — "module built without
-'-enable-testing'"). The SHIPPED product (the `RemoteWindowsApp`
-executable + `RemoteWindowsCore`) compiles in release:
-`swift build -c release --product RemoteWindowsApp` exits 0. The
-packaged binary is a genuine release build — never a debug substitute.
-See `docs/STATUS.md`, RW-C-016 entry, for the full evidence.
+**Why the packaging command is product-scoped — and the FULL release
+build (RESOLVED by RW-C-017).** `tools/package_app.sh` keeps the
+PRODUCT-scoped command (`swift build -c release --product
+RemoteWindowsApp`) on purpose: a packaging tool builds exactly what it
+ships, and that recorded command is UNCHANGED by RW-C-017. The
+previously recorded pre-existing finding — the FULL `swift build
+-c release` (all targets) did NOT compile on clean main, failing on
+the dev-only test-runner executable `RemoteWindowsAppTests` (`@testable
+import RemoteWindowsCore`; SwiftPM passes `-enable-testing` only in the
+debug configuration, so Swift 6.4's explicit module build rejected the
+import: `unable to resolve Swift module dependency to a compatible
+module: 'RemoteWindowsCore'`) — is RESOLVED on branch
+`agent/C-FOUND/RW-C-017` (base main @ `e9565a3`, NOT merged yet): the
+dev-only runner is now a DEBUG-CONFIGURATION runner — the 27
+runner-coupled files in `Tests/RemoteWindowsAppTests/` (the 26
+`@testable` files + `VideoConstructionSuite`, which uses the runner's
+debug-only `harness` global) are wrapped in `#if DEBUG ... #endif`, and
+`main.swift` compiles an honest one-line release stub (exit 0) in the
+release configuration. The debug build compiles the SAME source (same
+suites, same order, same output — 2317 checks / 25 suites / 0
+failures, identical to the main baseline). `RemoteWindowsCore` and the
+app product are UNTOUCHED (no public API growth): the packaged product
+binary is byte-identical to the merged-main record —
+`Contents/MacOS/RemoteWindowsApp` sha256
+`b99a9f517a7afdedfd0663e5642036adeb8c2ba9954e195ed0e3f89c91f36a62`.
+EVIDENCE (clean, on the branch): `swift package clean && swift build
+-c release` → exit 0, `Build complete!` (FULL build, ALL targets);
+`swift build` → exit 0; `swift run RemoteWindowsAppTests` → `TOTAL:
+2317 checks across 25 suites, 0 failure(s)` (exit 0); `swift run
+-c release RemoteWindowsAppTests` → the honest stub line, exit 0;
+`sh tools/package_app.sh` → exit 0, `STATUS package_ok`, all 15
+per-file `ARTIFACT` hashes byte-identical to the record below (the zip
+line differs per the documented mtime caveat). The packaged binary
+remains a genuine -O/WMO release build — never a debug substitute. See
+`docs/STATUS.md`, RW-C-017 entry, for the full evidence.
 
 Debug/verification baselines (unchanged by this release):
 
@@ -219,9 +240,6 @@ this MVP.**
   ADR-0001).
 - **No Developer ID / notarization** (above) — local builds run;
   cross-machine distribution is future work.
-- **The full-package release build does not compile** (pre-existing;
-  see "Why the release build is product-scoped") — routed as a
-  package-maintenance finding, not fixed in this task.
 - **The app writes no long-term log** — structured state is visible in
   the UI status lines (see `TROUBLESHOOTING.md` §7); crash triage is
   via Console.app / crash reports.

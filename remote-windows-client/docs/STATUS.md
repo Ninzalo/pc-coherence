@@ -1,8 +1,118 @@
 # macOS Client — STATUS
 
-Last updated: 2026-12-03 (RW-C-016 C-FOUND .app bundle packaging +
+Last updated: 2026-12-03 (RW-C-017 C-FOUND client build hygiene — the
+FULL `swift build -c release` (all targets) now passes; RESOLVES the
+RW-C-016 pre-existing finding; client-only, NO protocol change, NO
+product-code change): (1) FINDING (re-confirmed at base main @
+`e9565a3`) — `swift package clean && swift build -c release` (FULL,
+all targets) failed, exit 1: `error:
+Tests/RemoteWindowsAppTests/CatalogLaunchSuite.swift:2:18 unable to
+resolve Swift module dependency to a compatible module:
+'RemoteWindowsCore'` — the dev-only test-runner EXECUTABLE target
+`RemoteWindowsAppTests` (the custom assertion-harness runner, NOT
+XCTest) uses `@testable import RemoteWindowsCore`, and SwiftPM passes
+`-enable-testing` only in the debug configuration, so the release
+build of that target fails (Swift 6.4's explicit module build rejects
+the import). (2) MEASUREMENT (decision input, before choosing the
+fix) — `grep -rln "@testable" Tests/ Sources/` = 26 files, ALL in
+`Tests/RemoteWindowsAppTests/` (25 suite/support files +
+`Harness.swift`; `main.swift`, `Fixture.swift` and
+`VideoConstructionSuite.swift` have no `@testable`). The internal
+(non-public) `RemoteWindowsCore` surface the harness actually uses was
+enumerated with the compiler itself (scratch copy, `@testable` →
+plain `import`, iterate build → expose the named internal symbol →
+rebuild until green): 9 distinct symbols across 6 core files —
+`MediaFrameReader.init()` (MediaFraming.swift — the class's synthesized
+default init; exposing it needs an explicit public init),
+`MediaKeys.MediaKeysError` (MediaKeys.swift — nested internal enum),
+`MediaReconnectToken.init(id:)` (MediaReconnect.swift — synthesized
+memberwise init of a struct with a `public let`), `FrameReader.init()`
+(Framing.swift — synthesized class default init),
+`RememberedHostsModel.encode` (RememberedHostsModel.swift — internal
+static func), `RememberedHost.init(hostName:address:port:sessionKeyHex:)`
+(RememberedHostsModel.swift — synthesized memberwise init of a public
+struct), `VideoPipeline.ParsedNAL` + its 3 members (VideoPipeline.swift
+— the internal result struct of the NAL test surface),
+`VideoPipeline.parseNalUnits` + `VideoPipeline.annexBToAVCC`
+(VideoPipeline.swift — internal static funcs, already under the
+`// MARK: NAL parsing (test surface)` comment). (3) CHOSEN FIX —
+OPTION B (debug-only runner), NOT Option A (public test seam) — WHY:
+the 9-symbol surface is nominally inside Option A's ≤15 band, but it
+is spread across 6 core files in 5 areas, 4 of the 9 are SYNTHESIZED
+initializers (exposing them means NEW public init declarations, not
+access-level flips — a real public-API growth of the product core),
+and Option A would recompile the app product against a changed module
+interface, leaving the byte-identical product binary (`Contents/
+MacOS/RemoteWindowsApp` sha256 `b99a9f51…`) to chance; Option B
+touches ONLY the dev-only runner target — the core module and the
+product binary are unchanged BY CONSTRUCTION (the hash constraint is
+guaranteed, not verified after the fact), the debug path stays
+byte-identical (the `#if DEBUG` branches compile the same source in
+debug), and the change stays inside the runner's own write path. (4)
+IMPLEMENTATION — `Tests/RemoteWindowsAppTests/`: the 26 `@testable`
+files + `VideoConstructionSuite.swift` (no `@testable` import, but it
+uses the runner's debug-only `harness` global + `Harness.Case` —
+runner-coupled) are each wrapped in a uniform `#if DEBUG ... #endif`
+(whole declaration set + a short uniform header comment naming the
+reason; the generated `Fixture.swift` is untouched) and `main.swift`
+gains the release-configuration stub: `#else` → one honest line
+(`RemoteWindowsAppTests is a debug-configuration test runner; build in
+debug (swift run RemoteWindowsAppTests) to run the suites.`) +
+`exit(0)`. No `Package.swift` change (the target already builds in
+both configurations); no `RemoteWindowsCore` change;
+`tools/package_app.sh` UNCHANGED — the recorded release command stays
+product-scoped (`swift build -c release --product RemoteWindowsApp`),
+by design (a packaging tool builds what it ships); the FULL build is
+now separately verified. No assertion weakened, no new dependency,
+debug suite logic/order/output untouched. (5) DOCS —
+`docs/RELEASE_NOTES.md`: the "Why the release build is product-scoped"
+pre-existing-finding paragraph replaced with the RESOLUTION (option +
+rationale + clean full-release evidence + the explicit note that
+`package_app.sh` stays product-scoped while the full build is
+verified); the "full-package release build does not compile"
+known-limitation bullet removed (no longer true). `docs/STATUS.md`:
+this entry; the "Last successful build" record updated to this branch;
+the stale RW-C-016 "NOT MERGED" state texts (Next tasks item 5, the
+old "Last successful build" header, the `.app` bundle NOT-implemented
+bullet) reconciled — RW-C-016 IS merged to main @ `85efdb0` (the
+merge record in the entry below stands; only the downstream section
+wording was left stale by the integration docs commit `e9565a3`).
+(6) VERIFICATION (this Mac mini, branch `agent/C-FOUND/RW-C-017`,
+base `e9565a3`; macOS 27.2.1, Swift 6.4.2 CLT; full-release first,
+then the debug suite) — `swift package clean && swift build -c
+release` → exit 0, `Build complete! (29.21 sec)` — the FULL build,
+ALL targets (the acceptance core; the only diagnostics are the
+pre-existing CLT `ld: warning: search path … not found` toolchain
+warnings, present on main as well); `swift build` → exit 0 (`Build
+complete! (31.41 sec)`); `swift run RemoteWindowsAppTests` → exit 0,
+EXACTLY `TOTAL: 2317 checks across 25 suites, 0 failure(s)` (234 PASS
+lines, 0 FAIL lines — identical behavior to the main baseline: same
+suites, same order, same output); `swift run RemoteWindowsMediaProbe
+--loopback` → exit 0, JSON report `decodedFrameCount: 60,
+decodeErrorCount: 0, droppedFrameCount: 0` (receivedFrameCount 60,
+receivedKeyframeCount 2, handshakeOpened true); `swift run -c release
+RemoteWindowsAppTests` → exit 0, prints exactly the honest stub line
+`RemoteWindowsAppTests is a debug-configuration test runner; build in
+debug (swift run RemoteWindowsAppTests) to run the suites.`;
+packaging regression `sh tools/package_app.sh` → exit 0, `STATUS
+package_ok`, ALL 15 per-file `ARTIFACT` hashes BYTE-IDENTICAL to the
+merged-main record in `docs/RELEASE_NOTES.md` — in particular
+`Contents/MacOS/RemoteWindowsApp
+sha256=b99a9f517a7afdedfd0663e5642036adeb8c2ba9954e195ed0e3f89c91f36a62`
+(the product binary is byte-identical to the merged-main record);
+only the zip line differs (the checkout SHA in the artifact name + the
+documented mtime/metadata zip-hash non-reproducibility); protocol
+UNCHANGED in both trees (canonical + client pinned snapshot sha256
+`e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`);
+`git status --porcelain`: only the 28 `Tests/RemoteWindowsAppTests/`
+files (27 wraps + `main.swift`; `dist/` is gitignored). NOT MERGED —
+pending independent INTEGRATION re-verify + FF-merge. The T15 final
+release-acceptance record (orchestrator) is still pending.
+Previous: 2026-12-03 (RW-C-016 C-FOUND .app bundle packaging +
 release tooling + client release docs — T15 Stage-11 release, CLIENT
-half; the HOST half (RW-H-024) is already on main): (1) SCOPE — a
+half; the HOST half (RW-H-024) is already on main; MERGED to main @
+`85efdb0` — the full record incl. the integration re-verify follows
+below): (1) SCOPE — a
 deterministic `tools/package_app.sh` that release-builds the SwiftPM
 app, assembles a proper `RemoteWindows.app` bundle (Info.plist +
 executable + the SwiftPM resource bundle, ad-hoc signed), and emits a
@@ -625,37 +735,44 @@ RW-C-005 @ `70b28656`, 905/905, RW-C-004 @ `8e812ae9`, 887/887,
 
 ## Last successful build (this tree, Mac mini)
 
-Commands (branch `agent/C-FOUND/RW-C-016`, base main @ `4047ac68`,
-this machine 2026-12-03 — RW-C-016, NOT MERGED; host tree untouched,
+Commands (branch `agent/C-FOUND/RW-C-017`, base main @ `e9565a3`,
+this machine 2026-12-03 — RW-C-017, NOT MERGED; host tree untouched,
 client-only change):
 ```
 cd remote-windows-client
-swift build                                          # exit 0
-swift run RemoteWindowsAppTests        # 2317 checks, 25 suites, exit 0
+swift package clean
+swift build -c release                     # exit 0 — FULL build, all targets ("Build complete!")
+swift build                                # exit 0 (debug)
+swift run RemoteWindowsAppTests            # 2317 checks, 25 suites, exit 0
 swift run RemoteWindowsMediaProbe --loopback         # 60/0, exit 0
-swift build -c release --product RemoteWindowsApp    # exit 0 (release)
-sh tools/package_app.sh                          # exit 0, STATUS package_ok
+swift run -c release RemoteWindowsAppTests           # honest stub line, exit 0
+sh tools/package_app.sh                    # exit 0, STATUS package_ok
 ```
 Result: 2026-12-03, macOS 27.2.1, Swift 6.4.2 (Command Line Tools —
-no full Xcode), SwiftPM. Debug build clean (exit 0).
-**2317/2317 test checks PASSED, 0 failures** (exit code 0) — matches
-the main baseline (RW-C-015 @ `99d8f89`: 2317 checks, 25 suites).
+no full Xcode), SwiftPM. FULL release build (ALL targets, after a
+clean) green: `swift package clean && swift build -c release` → exit
+0, "Build complete!" — the pre-existing full-release failure recorded
+by RW-C-016 is RESOLVED (see the RW-C-017 entry at the top). Debug
+build clean (exit 0).
+**2317/2317 test checks PASSED, 0 failures** (exit code 0) —
+IDENTICAL to the main baseline (same suites, same order, same output
+— the `#if DEBUG` wrapping is transparent to the debug configuration;
+RW-C-016 @ `85efdb0`: 2317 checks, 25 suites).
 Probe loopback report (machine-parseable JSON on stdout):
 `decodedFrameCount: 60, decodeErrorCount: 0, droppedFrameCount: 0`
-(exit 0). RELEASE build (product-scoped — the FULL `swift build
--c release` fails on the dev-only test-runner executable, a
-PRE-EXISTING finding, see the RW-C-016 entry at the top) green:
-`swift build -c release --product RemoteWindowsApp` exit 0.
-Packaging: `sh tools/package_app.sh` → `STATUS package_ok`, 15
-per-file `ARTIFACT` lines + 1 zip line (verbatim in
-`docs/RELEASE_NOTES.md`); `codesign --verify --strict` passes ("valid
-on disk", "satisfies its Designated Requirement"); bundled app
-smoke-tested via LaunchServices `open` (alive 4 s, pid 4158, killed
-by PID, gone, no crash report) AND direct exec (alive 4 s, pid 4429,
-killed by PID, gone) — L10n/`Bundle.module` resource loading proven
-in both launch modes. The full UI is still NOT RUN headless (CLT, no
-display — HUMAN:DISPLAY). Protocol sha256 `e1875235…` unchanged in
-both trees.
+(exit 0). Release runner stub: `swift run -c release
+RemoteWindowsAppTests` prints "RemoteWindowsAppTests is a
+debug-configuration test runner; build in debug (swift run
+RemoteWindowsAppTests) to run the suites." and exits 0. Packaging:
+`sh tools/package_app.sh` → `STATUS package_ok`, ALL 15 per-file
+`ARTIFACT` hashes BYTE-IDENTICAL to the merged-main record in
+`docs/RELEASE_NOTES.md` — in particular `Contents/MacOS/RemoteWindowsApp`
+sha256 `b99a9f517a7afdedfd0663e5642036adeb8c2ba9954e195ed0e3f89c91f36a62`
+(the product binary is byte-identical to the merged-main record);
+only the zip line differs (the checkout SHA in the artifact name + the
+documented mtime/metadata zip-hash non-reproducibility). Protocol
+sha256 `e1875235…` unchanged in both trees. The full UI is still NOT
+RUN headless (CLT, no display — HUMAN:DISPLAY).
 
 Previous build record (merged main @ `8d7c1a3`, main checkout,
 fast-forward-merged 2026-12-02 from `agent/C-MEDIA/RW-C-012`, base
@@ -897,14 +1014,13 @@ Historical pre-merge record: main @ `c5320e3` (2026-11-25) passed
   no display — code-reviewed) and real-host power E2E (HUMAN-gated
   — no test may trigger a real sleep/shutdown).
 - ~~`.app` bundle packaging (MVP runs as a SwiftPM executable)~~ —
-  **IMPLEMENTED on branch `agent/C-FOUND/RW-C-016` (RW-C-016, NOT
-  MERGED — see the entry at the top)**: `tools/package_app.sh`
-  release-builds, assembles, and ad-hoc-signs `RemoteWindows.app`
-  with the machine-readable per-file SHA256 manifest + zip (verified
-  on this Mac mini, CLT only). The DEV workflow still runs the bare
-  SwiftPM executable (`swift run RemoteWindowsApp`); both paths are
-  smoke-tested. Merging makes the bundle the primary distribution
-  artifact for the MVP.
+  **IMPLEMENTED + MERGED to main @ `85efdb0` (RW-C-016)**:
+  `tools/package_app.sh` release-builds, assembles, and ad-hoc-signs
+  `RemoteWindows.app` with the machine-readable per-file SHA256
+  manifest + zip (verified on this Mac mini, CLT only). The DEV
+  workflow still runs the bare SwiftPM executable (`swift run
+  RemoteWindowsApp`); both paths are smoke-tested. The bundle is the
+  primary distribution artifact for the MVP (on main).
 
 ## LAN end-to-end pairing — verified (2026-11-24)
 
@@ -969,20 +1085,26 @@ changed to `192.168.100.139` in the host-address field for the test
    decode/render path when a display is available (NOT RUN headless —
    HUMAN:DISPLAY). The media-channel auto-reconnect policy after a §9.6
    failure is now IMPLEMENTED (RW-C-015 @ `99d8f89`).
-5. T15 Stage-11 release — CLIENT half (RW-C-016): `tools/package_app.sh`
-   + client release notes/troubleshooting are on branch
-   `agent/C-FOUND/RW-C-016` (NOT MERGED — pending independent
-   INTEGRATION re-verify + FF-merge), then the T15 final
-   release-acceptance record (orchestrator; the host half RW-H-024 is
-   already on main). Separately routed (package maintenance, not
-   blocked on it): the pre-existing full-`swift build -c release`
-   failure — the dev-only test-runner executable's `@testable import
-   RemoteWindowsCore` does not compile in release (SwiftPM passes
-   `-enable-testing` only in debug; Swift 6.4.2 explicit module build
-   rejects it). The recorded release command is product-scoped
-   (`swift build -c release --product RemoteWindowsApp`) until that is
-   fixed; the app product itself compiles in release (evidence in the
-   RW-C-016 entry at the top).
+5. T15 Stage-11 release — CLIENT half (RW-C-016): **MERGED to main @
+   `85efdb0`** (2026-12-03, fast-forward from base `4047ac68`;
+   independent INTEGRATION re-verify at the exact branch head + the
+   merged revision recorded in the RW-C-016 entry below — the
+   "NOT MERGED" wording previously in this section was reconciled by
+   RW-C-017). The package-maintenance finding it recorded (the
+   pre-existing full-`swift build -c release` failure — the dev-only
+   test-runner's `@testable import RemoteWindowsCore` does not compile
+   in release; SwiftPM passes `-enable-testing` only in debug; Swift
+   6.4.2 explicit module build rejects it) is **RESOLVED by RW-C-017**
+   (branch `agent/C-FOUND/RW-C-017`, base main @ `e9565a3`, NOT MERGED
+   — pending independent INTEGRATION re-verify + FF-merge): the
+   dev-only runner is now a debug-configuration runner (`#if DEBUG`
+   suite files + an honest one-line release stub in `main.swift`); the
+   FULL `swift build -c release` (all targets) passes (evidence in the
+   RW-C-017 entry at the top); `tools/package_app.sh` KEEPS the
+   product-scoped recorded command (`swift build -c release --product
+   RemoteWindowsApp`) — the full build is separately verified. Then
+   the T15 final release-acceptance record (orchestrator; the host
+   half RW-H-024 is already on main).
 
 ## Notes
 

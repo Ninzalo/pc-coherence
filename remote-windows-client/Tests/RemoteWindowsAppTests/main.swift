@@ -4,6 +4,13 @@ import Foundation
 // Command-Line-Tools-only environment). Exit code 0 = all suites pass.
 // Unbuffered stdout: `swift run ... | tail` must not swallow per-case
 // output if a case ever hangs (block-buffered pipes lose it on kill).
+//
+// DEBUG-ONLY RUNNER (task RW-C-017, role C-FOUND): the suites use
+// `@testable import RemoteWindowsCore`, and SwiftPM passes -enable-testing
+// only in the debug configuration, so the suite files are wrapped in
+// `#if DEBUG` and the release configuration compiles the honest stub
+// below instead — the FULL `swift build -c release` (all targets) passes.
+#if DEBUG
 setvbuf(stdout, nil, _IONBF, 0)
 
 let harness = Harness()
@@ -38,3 +45,7 @@ let total = harness.checks
 print("")
 print("TOTAL: \(total) checks across 25 suites, \(harness.failures) failure(s)")
 exit(harness.failures == 0 ? 0 : 1)
+#else
+print("RemoteWindowsAppTests is a debug-configuration test runner; build in debug (swift run RemoteWindowsAppTests) to run the suites.")
+exit(0)
+#endif

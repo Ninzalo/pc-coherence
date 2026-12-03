@@ -1,3 +1,10 @@
+// DEBUG-ONLY (task RW-C-017, role C-FOUND): this suite belongs to the
+// dev-only assertion-harness runner (it uses the runner's `harness`
+// global + `Harness.Case`, both compiled out of release — see
+// main.swift), so it is excluded from release builds; main.swift
+// compiles an honest stub instead and the FULL `swift build -c
+// release` (all targets) passes.
+#if DEBUG
 import Foundation
 import CoreMedia
 import VideoToolbox
@@ -57,3 +64,4 @@ enum VideoConstructionSuite {
         },
     ]
 }
+#endif
