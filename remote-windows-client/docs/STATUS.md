@@ -108,9 +108,37 @@ not possible on this CLT (no display), so the scroll reachability + the
 label clearing are verified by the user's human-in-the-box re-run
 (HUMAN:DISPLAY) — NOT RUN headless, NOT claimed passed. Headless GUI smoke
 of the release binary: NOT RUN (GUI app, no display — the human re-run
-covers it). NOT MERGED (integration pending — this entry records the
-branch; the integrator re-verifies at the exact branch head and records the
-merge).
+covers it). **MERGED (FF) to main @
+`b2ef690a38c07829d7059487bffcdf0dd146a46f`** (FF of branch
+`agent/C-FOUND/HI-BOX-UI-01`, 1 commit; this closing commit is the
+merge record; the merged revision IS the verified branch head, so
+every baseline above stands at the merged revision; INTEGRATION
+re-verify in this closing commit — reviewed at branch head `b2ef690`
+AND the merged revision: diff scope = exactly the 2 files above
+(+147/−3), no drive-by edits, no secrets; constraint structure
+verified (scroll pinned to the content view on all four edges, stack
+= documentView pinned leading +20 / trailing −20 / top +20 to
+scroll.contentView with width = the scroll content width, no bottom
+pin, no conflicting constraints, 560×560 non-resizable kept); the
+isHidden-driven sections (Remote Window Size, Shortcuts, Catalog)
+untouched; `refreshMediaLabel()` is on the main queue immediately
+after `noteChannelOpen` in `channel.onOpen`; protocol sha256
+`e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`
+UNCHANGED in both trees; all 4/4 40-hex citations in this entry
+resolved (base sha, protocol sha, new + old product-binary shas —
+the old one grounded in the merged-main record); every file:line
+citation re-checked against the base `f6f7e24` file (the entry's
+stated convention) and the branch head: all resolve; `swift build`
+(debug) exit 0; `swift run RemoteWindowsAppTests` exit 0 EXACTLY
+`TOTAL: 2317 checks across 25 suites, 0 failure(s)`; `swift build
+-c release` exit 0; `bash tools/package_app.sh` exit 0 STATUS
+package_ok, 15/15 per-file hashes + `codesign --verify --strict`
+exit 0; product-binary sha256
+`b59552d232058da705c04c61013bee50881398c159fb28d8e53d0b5e42b9402d`
+reproduced. HUMAN:DISPLAY re-run PENDING — the user quits and
+reopens dist/RemoteWindows.app (repkgaged in place; the in-place
+.app replacement is safe on macOS) and scrolls to the Applications
+catalog to Launch Notepad):
 
 ---
 
