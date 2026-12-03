@@ -607,6 +607,10 @@ int AppController::runGui(const Options& opts) {
   struct ResumeFailureSink : core::IEncodedFrameConsumer {
     core::IEncodedFrameConsumer* inner;
     app::Logger* log;
+    // Explicit constructor: a class with virtual members is NOT an
+    // aggregate (MSVC C2440 on the brace form).
+    ResumeFailureSink(core::IEncodedFrameConsumer* inner, app::Logger* log)
+        : inner(inner), log(log) {}
     void onEncodedFrame(const core::EncodedFrame& f) override {
       inner->onEncodedFrame(f);
     }
