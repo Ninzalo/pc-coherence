@@ -1,5 +1,50 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-03 (HI-BOX-PREP + HI-BOX-DOCS-RECONCILE — docs
+reconcile, ORCH — branch `agent/ORCH/HI-BOX-docs-reconcile`, base
+main @ `29a7a07b06fb9d0adda6938672de5dc32a9c4446` (== origin/main,
+clean tree); docs-only — no code, protocol, or runner change:
+canonical `remote_windows.proto` sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+UNCHANGED in both trees; **NOT MERGED**):
+**Final `rwh-host.exe` image-rotation finding + current-state docs
+reconciled.** The HI-BOX prep pass found the forward-looking docs
+still citing the pre-FLAKE-CAP exe hash
+`da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e`
+as the v0.1.0 final artifact. The FLAKE-CAP merge
+(`9364cf3a55381a3fe349092bfdb5bb81b99ed780`) changed PRODUCTION C++
+(`core/capture_session_manager.*`), so the runner build image
+rotated to
+`dec3167d921ef29ff9d5df5213133564e0ca542f67b6aa5a70a32636e43778d6`;
+the `29a7a07` build was a ninja no-op on byte-identical C++ inputs,
+so this IS the image of the 363/363 + selftest-passed:true runner
+evidence at `9364cf3`. Independently re-verified from disk by this
+task (read-only, over ssh — the sole PC action): `Get-FileHash` of
+`C:\rwh\release\29a7a07b06fb9d0adda6938672de5dc32a9c4446\rwh-host.exe`
+→ `DEC3167D921EF29FF9D5DF5213133564E0CA542F67B6AA5A70A32636E43778D6`
+(match, case-insensitive). The pre-FLAKE-CAP `da06e498…` value stays
+in the RW-H-024/025 merge records (accurate history at their own
+SHAs — untouched). Current-state statements reconciled to
+`dec3167d…`: the T15 entry below (this file), the client
+`docs/STATUS.md` cross-tree line, the host `docs/RELEASE_NOTES.md`
+artifact manifest, and root `USER-ACTIONS.md` item 1 — which also
+fixed a stale staging path: `C:\rwh\release\9364cf3…\` NEVER existed
+on the PC (no `package` run at `9364cf3`); the real staged dir is
+`C:\rwh\release\29a7a07…\` (the `9364cf3` citations in the merge/
+runner records remain — those are code SHAs). One-time WGC consent
+is per-IMAGE, so it is granted to THIS staged copy (the
+`C:\rwh\build\rwh-host.exe` fallback is the same `dec3167d…` image).
+Firewall: the "RemoteWindows Host" LAN-scoped inbound
+47987/47988 rule (`docs/TROUBLESHOOTING.md` §2) was ABSENT on
+DESKTOP-PC as of the prep pass; it was added on 2026-12-03 by this
+task over ssh under explicit user authorization (the one granted PC
+settings change for the HI-BOX run) and verified via `netsh
+advfirewall firewall show rule name="RemoteWindows Host"` (Enabled,
+Direction In, RemoteIP 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16, TCP
+47987,47988, Action Allow) + `netstat -ano | findstr ":47987 :47988"`
+(no listener yet — the host is not running). Local sanity at this
+branch head: `ctest` 317/317.
+
 Last updated: 2026-12-03 (T15 FINAL ACCEPTANCE — agent portion, ORCH —
 branch `agent/ORCH/T15-final-acceptance`, base main @
 `66ec87a23fd50d2dcf18171ec1df4a56673aadf3` (== origin/main, clean
@@ -77,8 +122,13 @@ Release artifact + contract hashes (the release values; the full
 verbatim `RWH artifact=` manifests are in the RW-H-024/025 entries
 above):
 - `rwh-host.exe` sha256
-  `da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e`
-  — byte-identical across all runner builds.
+  `dec3167d921ef29ff9d5df5213133564e0ca542f67b6aa5a70a32636e43778d6`
+  — image rotated by the FLAKE-CAP production change
+  (`9364cf3`, `core/capture_session_manager.*`); `da06e498…` remains
+  the pre-FLAKE-CAP value (see the RW-H-024/025 records). Final
+  artifact verified on disk at the `29a7a07` staging (Get-FileHash)
+  and is the image of the 363/363 + selftest-passed:true runner
+  evidence.
 - Canonical protocol `remote_windows.proto` sha256
   `e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`
   — unchanged across the whole program (client pinned snapshot

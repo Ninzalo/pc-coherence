@@ -77,8 +77,10 @@ Cross-tree final state (recorded in the host STATUS top entry): host
 macOS 317/317; Windows runner verbatim at code head `9364cf3` (363/363
 + selftest_ok); the flake class is RESOLVED at the root (3 members —
 RW-H-016, FLAKE-HNET, FLAKE-CAP); `rwh-host.exe` sha256
-`da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e`
-(byte-identical across all runner builds); runner-script sha256
+`dec3167d921ef29ff9d5df5213133564e0ca542f67b6aa5a70a32636e43778d6`
+(rotated at the FLAKE-CAP merge `9364cf3` — production C++ change;
+pre-FLAKE-CAP `da06e498…` is recorded in the host STATUS history —
+see the host T15 entry); runner-script sha256
 `9a9c44b4a69791cd25fd1ee16368a963f99f9c1ad35b3a1dd232969121c1dfae`.
 
 Known-minor reconciles (carried deliberately into this change — the

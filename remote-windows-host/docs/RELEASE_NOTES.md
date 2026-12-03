@@ -83,11 +83,20 @@ machine-readable manifest (plan §18.5).
 
 | File | SHA256 (staged, per runner `package` report) |
 |---|---|
-| rwh-host.exe | da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e |
+| rwh-host.exe | dec3167d921ef29ff9d5df5213133564e0ca542f67b6aa5a70a32636e43778d6 |
 | README.md | 29088ef8d50dd7553a3cb99380d8b04b89bab8998c7be3501411068f85ec9dbf |
 | SECURITY.md | 98e8b702f7a83eb491e82a7ff24805cdcf21f97a4d7f82cddcb3c270af5bb680 |
 | TROUBLESHOOTING.md | a208d3ba7af41978fdcc9d8f2e3e5038c568829dc0bdbef954518255de1e1e65 |
 | RELEASE_NOTES.md | (this file — self-hash is not embeddable; see the runner `RWH artifact=RELEASE_NOTES.md sha256=…` line in `docs/STATUS.md`) |
+
+Note: the exe image rotated at the FLAKE-CAP merge (`9364cf3`,
+production C++ change in `core/capture_session_manager.*`) — the
+`14a58c8`-era staged builds were byte-identical
+`da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e`,
+recorded in `docs/STATUS.md` (RW-H-024/025); the final staged
+artifact is the `29a7a07` package (verified on disk, Get-FileHash),
+and the staged docs above are unchanged across the rotation (their
+hashes hold at the `29a7a07` staging too).
 
 Release-verification SHA: `14a58c8fbc9d6556fa22101c230cf44f16cb5caa`
 (branch `agent/H-FOUND/RW-H-024`, checked out on the runner with

@@ -41,17 +41,22 @@ human-unconfirmed on real hardware."**
   design.
 - **HOW.**
   1. At the PC's desktop (the user's session), verify the copy you
-     run is the release binary — byte-identical across all runner
-     builds, sha256
-     `da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e`
+     run is the release binary — sha256
+     `dec3167d921ef29ff9d5df5213133564e0ca542f67b6aa5a70a32636e43778d6`
      (`Get-FileHash <path>`). Canonical locations:
-     `C:\rwh\release\9364cf3a55381a3fe349092bfdb5bb81b99ed780\rwh-host.exe`
-     (the staged release for the code head) or
-     `C:\rwh\build\rwh-host.exe` (the runner build dir — use it if
-     the release dir for that SHA is not present). Consent is
-     per-IMAGE (per exact file), so consent whichever copy you run.
+     `C:\rwh\release\29a7a07b06fb9d0adda6938672de5dc32a9c4446\rwh-host.exe`
+     (the staged release at main `29a7a07`) or
+     `C:\rwh\build\rwh-host.exe` (the runner build dir — the same
+     `dec3167d…` image; use it if the staged release dir is not
+     present). Consent is per-IMAGE (per exact file), so consent
+     whichever copy you run. NOTE: the image rotated at the FLAKE-CAP
+     merge (`9364cf3`, production C++ change in
+     `core/capture_session_manager.*`) — the pre-FLAKE-CAP builds were
+     byte-identical `da06e498…`, recorded in the host STATUS history
+     (RW-H-024/025); consent is per-image, so the grant is for THIS
+     staged copy.
   2. Launch it:
-     `C:\rwh\release\9364cf3a55381a3fe349092bfdb5bb81b99ed780\rwh-host.exe --selftest`
+     `C:\rwh\release\29a7a07b06fb9d0adda6938672de5dc32a9c4446\rwh-host.exe --selftest`
      (or the same exe via the established schtasks
      interactive-session pattern).
   3. When Windows asks for screen-capture consent for rwh-host.exe,
