@@ -59,28 +59,44 @@ remote-windows-host/tools/windows-runner.sh package       # stage release artifa
 ```
 
 Toolchain on DESKTOP-PC (from the runner `status` report at the
-release-verification SHA):
+release-verification SHA, plus the pinned VS toolchain):
 
 ```
-TOOLCHAIN_PLACEHOLDER
+RWH host=DESKTOP-PC
+RWH cmake=cmake version 4.5.1
+RWH ninja=1.13.2
+RWH git=git version 2.54.0.windows.1
 ```
+
+(Windows compiler: VS Build Tools 2026 18.8, MSVC 14.51, Windows SDK
+10.0.26100.0 — the runner's pinned toolchain; the runner imports the
+VS x64 dev environment per run via VsDevCmd.)
 
 **Artifact manifest.** The `package` action stages exactly these files
 into `C:\rwh\release\<40-hex-sha>\` (nothing else) and emits a
 machine-readable `RWH artifact=<name> sha256=<hash>` line for each (the
-full verbatim report is quoted in `docs/STATUS.md`, RW-H-024 entry):
+full verbatim report is quoted in `docs/STATUS.md`, RW-H-024 entry).
+The SHA256 values below are of the STAGED files as reported by the
+runner (the Windows checkout stages CRLF line endings for the docs);
+the runner's per-file `RWH artifact=...` lines are the canonical
+machine-readable manifest (plan §18.5).
 
-| File | SHA256 |
+| File | SHA256 (staged, per runner `package` report) |
 |---|---|
-| rwh-host.exe | EXE_SHA256_PLACEHOLDER |
-| README.md | 2b7efc22ccd7c23e49199759cbbe1c0474e872ac816c4fbe516dfdeb4bf6d0a5 |
-| SECURITY.md | cc1bd83b920138a18be70c9457abf1297311c885754546c6a049356108920b45 |
-| TROUBLESHOOTING.md | 3a8414838d7bbf5eb0168ef8387cd44314331e83e74ebac691c9f51554f46de1 |
+| rwh-host.exe | da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e |
+| README.md | 29088ef8d50dd7553a3cb99380d8b04b89bab8998c7be3501411068f85ec9dbf |
+| SECURITY.md | 98e8b702f7a83eb491e82a7ff24805cdcf21f97a4d7f82cddcb3c270af5bb680 |
+| TROUBLESHOOTING.md | a208d3ba7af41978fdcc9d8f2e3e5038c568829dc0bdbef954518255de1e1e65 |
 | RELEASE_NOTES.md | (this file — self-hash is not embeddable; see the runner `RWH artifact=RELEASE_NOTES.md sha256=…` line in `docs/STATUS.md`) |
 
-Release-verification SHA (task branch checked out on the runner,
-`git rev-parse HEAD` confirmed): `RELEASE_SHA_PLACEHOLDER` (branch
-`agent/H-FOUND/RW-H-024`).
+Release-verification SHA: `14a58c8fbc9d6556fa22101c230cf44f16cb5caa`
+(branch `agent/H-FOUND/RW-H-024`, checked out on the runner with
+`git rev-parse HEAD` confirmed) — at this SHA the full allow-listed
+sequence `build` → `unit-tests` → `selftest` → `package` is green
+(evidence in `docs/STATUS.md`, RW-H-024 entry). A docs-only follow-up
+commit (this notes file's final values + STATUS evidence) re-verified
+the staged `rwh-host.exe` byte-identical via a `package` re-run at the
+final branch head.
 
 **Ports / network posture.** LAN-only. TCP **47987** = signaling +
 control (pairing-gated), TCP **47988** = encrypted media (AES-256-GCM).

@@ -1,5 +1,121 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-03 (RW-H-024, H-FOUND — branch
+`agent/H-FOUND/RW-H-024`, base main @
+`d3900a1ab9498af2b787c8128b0693a18f1cb0e4`;
+**NOT MERGED** — the separate integration task records the merge):
+**T15 Stage-11 release — HOST half: reproducible Windows Host release
+packaging — IMPLEMENTED + VERIFIED (host tree only; the canonical
+protocol is UNCHANGED, sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c; the
+client tree is UNTOUCHED).**
+
+RW-H-024 (H-FOUND) — release-packaging runner action + release docs:
+- **Runner action (ADDITIVE; existing actions keep byte-identical
+  behavior):** new allow-listed `package` action in
+  `tools/windows_runner.ps1` (PC copy `C:\rwh\rwh-runner.ps1`
+  re-uploaded, byte-identical) + `tools/windows-runner.sh` passthrough.
+  The action requires a prepared checkout, emits
+  `RWH sha=<checked-out 40-hex>` first, then: (1) stages into
+  `C:\rwh\release\<40-hex>\` (that exact path removed if present);
+  (2) copies the built `C:\rwh\build\rwh-host.exe` (the single-config
+  Ninja generator's output path — the same fixed path the selftest
+  action executes) + the checkout docs README.md, docs/SECURITY.md,
+  docs/TROUBLESHOOTING.md, docs/RELEASE_NOTES.md; (3) SHA256 of every
+  staged file; (4) emits `RWH status=package_ok`,
+  `RWH artifact_dir=…`, then ONE `RWH artifact=<filename>
+  sha256=<64-hex>` line per file, sorted by filename. Fixed paths only
+  (derived from the prepared checkout + the validated 40-hex SHA — no
+  user-supplied string reaches the shell); on ANY failure an honest
+  `RWH status=package_failed` + reason line + non-zero exit — never a
+  `package_ok` without every hash present. Same allow-list mechanics as
+  the other actions (`[ValidateSet]` + prepared-checkout guard); inside
+  the existing 25-minute watchdog.
+- **Docs:** NEW `docs/RELEASE_NOTES.md` (v0.1.0 MVP entry: scope, exact
+  build commands (Mac portable + Windows runner), the release-config
+  note — RelWithDebInfo is the product release config (the pinned
+  runner invocation), artifact manifest (staged hashes), protocol
+  v0.1.0 + canonical sha256, ports 47987/47988 + LAN-only/no-internet
+  posture, honest known-limitations list pointing at the HUMAN-gated
+  acceptance items) and NEW `docs/TROUBLESHOOTING.md` (runner/SSH
+  connectivity + the rc=255 benign-transport-death note, firewall for
+  47987/47988 LAN-scoped only per docs/SECURITY.md, pairing flow (tray
+  "Show pairing code...", 300 s code TTL, rotation on consume/expiry,
+  3 failures → 60 s lockout), WGC consent (per-image,
+  session-0-incompatible; the production exe consent is a one-time USER
+  action, never automated), log location
+  (%LOCALAPPDATA%\RemoteWindows\host.log) + the live-process
+  full-buffered-log caveat, session-0 vs interactive differences
+  (tray icon, capture, GUI tests), hung-runner triage (read-only
+  first; kill the test exe, then ctest, then the local job), and the
+  netfix_wired boot-time wired-IP note). No secrets, no pairing codes,
+  no credentials in either doc.
+- **Root `.gitignore`:** added `build-release/` (decision: it was NOT
+  covered — only `build/` is — and showed as untracked).
+- **Local (macOS, branch head):** `cmake --build
+  remote-windows-host/build -j && ctest --test-dir
+  remote-windows-host/build --output-on-failure` → build exit 0 +
+  **317/317** (9.65 s). Canonical protocol sha256
+  e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+  (verified).
+- **Windows runner (DESKTOP-PC; task-branch pre-merge verification):**
+  runner script re-uploaded chunked-base64; remote
+  `(Get-FileHash 'C:\rwh\rwh-runner.ps1' -Algorithm SHA256).Hash` ==
+  the local repo `windows_runner.ps1` sha256
+  `996d244d3560495524da1326c96dc1e98b24f6a4bb71d96f35616cd498db98b4`
+  (byte-identical) BEFORE any action. Checkout: `git fetch origin
+  agent/H-FOUND/RW-H-024` + `git checkout
+  14a58c8fbc9d6556fa22101c230cf44f16cb5caa`, `git rev-parse HEAD` =
+  `14a58c8fbc9d6556fa22101c230cf44f16cb5caa` (clean tree). Allow-listed
+  actions at this EXACT SHA:
+  - `status` → `RWH status=ok`, `RWH host=DESKTOP-PC`, `RWH
+    cmake=cmake version 4.5.1`, `RWH ninja=1.13.2`, `RWH git=git
+    version 2.54.0.windows.1` (the MSVC/SDK side: the runner's pinned
+    VS Build Tools 2026 18.8 / MSVC 14.51 / Windows SDK 10.0.26100.0).
+  - `build` → `RWH status=build_ok`
+  - `unit-tests` → **`100% tests passed out of 363`** (58.52 s; the
+    session-0 consent-gated `MediaE2E.RealWindowToH264OverMediaChannel`
+    honest-SKIPs by design — no real WGC), `RWH ctest_exit=0`, `RWH
+    status=tests_ok`
+  - `selftest` → JSON `"passed":true` (pairing:accepted,
+    launch:started, launch_unknown:rejected, media_handshake:accepted,
+    media_handshake_reject:rejected, media_keyframe:received,
+    media_packets:3), `RWH selftest_exit=0`, `RWH status=selftest_ok`
+  - `package` → `RWH status=package_ok`, `RWH
+    artifact_dir=C:\rwh\release\14a58c8fbc9d6556fa22101c230cf44f16cb5caa`
+    + the 5 artifact lines (sorted by filename): README.md
+    `29088ef8d50dd7553a3cb99380d8b04b89bab8998c7be3501411068f85ec9dbf`,
+    RELEASE_NOTES.md
+    `f1c3c6e59e1fae4ef721f7eb6ff8ae45a345cb3158828cf7eab61ddc41751ae1`,
+    rwh-host.exe
+    `da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e`,
+    SECURITY.md
+    `98e8b702f7a83eb491e82a7ff24805cdcf21f97a4d7f82cddcb3c270af5bb680`,
+    TROUBLESHOOTING.md
+    `a208d3ba7af41978fdcc9d8f2e3e5038c568829dc0bdbef954518255de1e1e65`.
+    Note (honest): the docs stage with CRLF line endings from the
+    Windows checkout, so their staged hashes differ from the LF
+    working-tree hashes on the Mac; the runner's `RWH artifact=...`
+    lines are the canonical manifest (plan §18.5).
+  - **Docs-only follow-up commit (this entry + the final release-notes
+    values), re-verified at the FINAL branch head** (no build re-run —
+    the docs commit changes no compile inputs): `package` re-run →
+    staged `rwh-host.exe` BYTE-IDENTICAL (sha256
+    `da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e`
+    unchanged) + `RWH status=package_ok` with the full 5-file manifest
+    (see the RELEASE_NOTES.md manifest, whose staged
+    `RWH artifact=RELEASE_NOTES.md sha256=252734876bc4128ed73f2e20ce8b15c2cda2ed73f78260040e0255cc71a45511`
+    is the final file's hash). Runner healthy (`RWH status=ok`) at the
+    end; no orphaned processes.
+- HUMAN-gated acceptance items (real WGC-capture E2E, display
+  verification, real sleep/shutdown, named-app launch acceptance,
+  MacBook Client smoke) are NOT run by this task — see the release
+  notes' known-limitations list. The T15 client half (macOS Client
+  .app packaging) is a SEPARATE task. Win32 targets NOT RUN on macOS by
+  design (AGENTS.md).
+
+---
+
 Last updated: 2026-12-02 (FLAKE-HNET, H-NET — branch
 `agent/H-NET/FLAKE-HNET`, base main @ `f00ec66`;
 **MERGED (FF) to main @ `3c9a0d5997f23126406849011546024ae2e2bd3b`**
@@ -1814,7 +1930,11 @@ Remaining work is HUMAN-gated (no automated evidence can substitute for it)
    verify it runs, its windows are captured/shared, and dismissal works.
 5. HUMAN:MACBOOK — MacBook Client compatibility smoke (the Client's
    secondary supported target; the Mac mini is the primary build/test box).
-6. T15 — the Stage-11 release (packaging + final acceptance).
+6. T15 — the Stage-11 release (packaging + final acceptance): **host
+   half DONE (RW-H-024, entry at the top of this file — runner
+   `package` action + release notes + troubleshooting, verified green
+   on the task branch; NOT merged)**; client half (macOS Client .app
+   packaging) pending as a separate task.
 
 Done:
 
