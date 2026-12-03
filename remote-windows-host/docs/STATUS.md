@@ -7,15 +7,24 @@ tree); docs-only — no code, protocol, or runner change: canonical
 `remote_windows.proto` sha256
 e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
 UNCHANGED in both trees (the client pinned snapshot matches
-byte-for-byte); **MERGED (FF) to main — docs-only, same change as this
-record** (the separate integration child reviews + FF-merges branch
+byte-for-byte); **MERGED (FF) to main @
+`bc26b38d360e498da98f26fbc40dee7274475c83`** (FF of branch
 `agent/ORCH/T15-final-acceptance`; record commit @
 `04e320656f8bcf4200dba32c2cd3833cc9063a42` — this entry +
 `USER-ACTIONS.md` + the minor reconciles; the follow-up commit is the
-SHA-citation commit, the branch head the FF-merge lands on main; the
-integration merge record quotes the final main head; the merged
-revision changes no build input, so every baseline below stands at the
-merged revision)):
+SHA-citation commit; the merged revision changes no build input, so
+every baseline below stands at the merged revision; INTEGRATION
+re-verify in this closing commit — reviewed at branch head `bc26b38`
+AND the merged revision: 317/317 ctest, client 2317/2317, probe
+60/0/0, protocol sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c,
+42/42 SHA sweep, `package_app.sh` comment-only, pairing facts grounded
+at `app/SessionAuth.cpp:66`; runner NOT re-run — docs-only, evidence
+quoted from the FLAKE-CAP record @
+`9364cf3a55381a3fe349092bfdb5bb81b99ed780`; this commit also
+reconciles the four pairing-count lines (USER-ACTIONS.md:83, client
+`docs/TROUBLESHOOTING.md`:25, client `docs/STATUS.md`:605 + :361) to
+the production 3/60/300):
 **T15 Stage-11 release — v0.1.0 FINAL RELEASE-ACCEPTANCE (agent
 portion COMPLETE).** The agent-executable portion of the v0.1.0
 release program is complete, merged, and verified at main

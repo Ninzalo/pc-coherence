@@ -80,7 +80,8 @@ human-unconfirmed on real hardware."**
        --pairing-code <6-digit code> --host-name DESKTOP-PC
      ```
      The 6-digit code: PC tray → "Show pairing code…" (TTL 300 s;
-     5 attempts → 60 s lockout — Host `docs/TROUBLESHOOTING.md` §3).
+     3 failed attempts → 60 s lockout — Host `docs/TROUBLESHOOTING.md`
+     §3; TTL 300 s / 3 attempts / 60 s = production config).
      The probe pairs over 47987, opens 47988, decodes for the
      default 30 s window (`--duration N` to change), and prints a
      secret-free JSON decode report. Alternative:

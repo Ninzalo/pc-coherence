@@ -71,8 +71,10 @@ the dev-only test-runner executable `RemoteWindowsAppTests` (`@testable
 import RemoteWindowsCore`; SwiftPM passes `-enable-testing` only in the
 debug configuration, so Swift 6.4's explicit module build rejected the
 import: `unable to resolve Swift module dependency to a compatible
-module: 'RemoteWindowsCore'`) — is RESOLVED on branch
-`agent/C-FOUND/RW-C-017` (base main @ `e9565a3`, NOT merged yet): the
+module: 'RemoteWindowsCore'`) — is RESOLVED and MERGED to main @
+`514e62d8c0db268540d01b1c6dc109b939941460` (branch
+`agent/C-FOUND/RW-C-017`, base main @ `e9565a3` — full clean release
+build verified): the
 dev-only runner is now a DEBUG-CONFIGURATION runner — the 27
 runner-coupled files in `Tests/RemoteWindowsAppTests/` (the 26
 `@testable` files + `VideoConstructionSuite`, which uses the runner's

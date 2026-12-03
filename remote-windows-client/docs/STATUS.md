@@ -6,14 +6,25 @@ branch `agent/ORCH/T15-final-acceptance`, base main @
 tree); docs-only — no code, protocol, or build change: protocol sha256
 `e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`
 UNCHANGED in both trees (canonical + this tree's pinned snapshot);
-**MERGED (FF) to main — docs-only, same change as this record** (same
-branch / integration flow as the host entry; record commit @
+**MERGED (FF) to main @
+`bc26b38d360e498da98f26fbc40dee7274475c83`** (same branch /
+integration flow as the host entry; FF of
+`agent/ORCH/T15-final-acceptance`; record commit @
 `04e320656f8bcf4200dba32c2cd3833cc9063a42` — this entry +
 `USER-ACTIONS.md` + the minor reconciles; the follow-up commit is the
-SHA-citation commit, the branch head the FF-merge lands on main; the
-integration merge record quotes the final main head; the merged
-revision changes no build input, so every baseline below stands at the
-merged revision)):
+SHA-citation commit; the merged revision changes no build input, so
+every baseline below stands at the merged revision; INTEGRATION
+re-verify in this closing commit — reviewed at branch head `bc26b38`
+AND the merged revision: 317/317 ctest, client 2317/2317, probe
+60/0/0, protocol sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c,
+42/42 SHA sweep, `package_app.sh` comment-only, pairing facts grounded
+at `app/SessionAuth.cpp:66`; runner NOT re-run — docs-only, evidence
+quoted from the FLAKE-CAP record @
+`9364cf3a55381a3fe349092bfdb5bb81b99ed780`; this commit also
+reconciles the four pairing-count lines (USER-ACTIONS.md:83, client
+`docs/TROUBLESHOOTING.md`:25, client `docs/STATUS.md`:605 + :361) to
+the production 3/60/300):
 **T15 Stage-11 release — v0.1.0 FINAL RELEASE-ACCEPTANCE (agent
 portion COMPLETE) — macOS Client side.** The agent-executable portion
 of the v0.1.0 release program is complete, merged, and verified at
@@ -358,7 +369,7 @@ LAN-only/no-internet posture, the ad-hoc-signing + no-notarization
 limitation with the Gatekeeper note (local builds run; distribution to
 other Macs requires Developer ID + notarization — future work), and
 the honest HUMAN-gated known-limitations list); `docs/TROUBLESHOOTING.md`
-(NEW: connecting + the pairing-code flow incl. TTL 300 s / 5 attempts
+(NEW: connecting + the pairing-code flow incl. TTL 300 s / 3 attempts
 / 60 s lockout / rotation, "no video after pairing" (47988, §9.6
 typed close reasons, the bounded 1/2/4/8/8 s auto-reconnect + the
 honest `.mediaLost`), remembered hosts + Keychain (forget flow; the
@@ -602,7 +613,7 @@ ASSESSMENT (read-only; NO protocol change — the canonical
 `remote_windows.proto` is byte-identical, sha256
 e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c, and
 the client's pinned snapshot matches it) — the "shared secret" is the
-ONE-TIME 6-digit tray code (TTL 300 s, 5 attempts, 60 s lockout; the
+ONE-TIME 6-digit tray code (TTL 300 s, 3 attempts, 60 s lockout; the
 host rotates it); the session key is DERIVED deterministically by
 both sides from (code, host_name) — there is NO separate longer-lived
 credential: `PairingResult` carries only accepted/error_code/

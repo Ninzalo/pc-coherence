@@ -22,7 +22,7 @@ code appears in the tray ("Show pairing code…"). Rules (PROTOCOL §6):
   tray dialog — type it into the pairing-code field and submit;
 - **TTL 300 s**: a stale code is rejected (the Host rotates it —
   show a fresh one);
-- **5 attempts**, then a **60 s host-side lockout**: the status shows
+- **3 attempts**, then a **60 s host-side lockout**: the status shows
   `status.locked` ("Locked"); the Client **never auto-retries when
   locked** — wait for the lockout to pass, then explicitly retry with
   a fresh code;
