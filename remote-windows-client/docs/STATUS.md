@@ -1,6 +1,120 @@
 # macOS Client — STATUS
 
-Last updated: 2026-12-02 (RW-C-015 C-MEDIA media-channel auto-reconnect
+Last updated: 2026-12-03 (RW-C-016 C-FOUND .app bundle packaging +
+release tooling + client release docs — T15 Stage-11 release, CLIENT
+half; the HOST half (RW-H-024) is already on main): (1) SCOPE — a
+deterministic `tools/package_app.sh` that release-builds the SwiftPM
+app, assembles a proper `RemoteWindows.app` bundle (Info.plist +
+executable + the SwiftPM resource bundle, ad-hoc signed), and emits a
+machine-readable artifact manifest (per-file SHA256 = canonical) +
+`.app.zip`; plus `docs/RELEASE_NOTES.md` (v0.1.0 client entry, host
+house style) + `docs/TROUBLESHOOTING.md`; verified on this Mac mini
+(CLT only, no full Xcode). NO runtime behavior changes, NO protocol
+change, NO Sources/test changes. (2) FINDING (PRE-EXISTING, reported
+NOT fixed — Sources/tests/Package.swift are outside this task's write
+scope) — the FULL `swift build -c release` does NOT compile on clean
+main (base `4047ac68`): the dev-only test-runner executable
+`RemoteWindowsAppTests` uses `@testable import RemoteWindowsCore` (17
+test files), and SwiftPM passes `-enable-testing` only in debug mode
+— under the release configuration Swift 6.4.2's explicit module build
+rejects the import: `unable to resolve Swift module dependency to a
+compatible module: 'RemoteWindowsCore'` ("module built without
+'-enable-testing'" / "built for incompatible target"); reproducible
+after `swift package clean` (not cache pollution). The SHIPPED
+product compiles in release: `swift build -c release --product
+RemoteWindowsApp` exit 0 — THAT is the recorded release command in
+the script + docs (a genuine -O/WMO release binary, never a debug
+substitute). Route as a package-maintenance finding (e.g. replace
+`@testable` with a public test seam, or scope the release build to
+products). (3) IMPLEMENTATION — `tools/package_app.sh` (NEW;
+deterministic: no network, no credentials, no hardcoded machine
+paths — runs from the repo root or the client tree via the script's
+own location; optional `--dist <dir>`, default
+`remote-windows-client/dist/`): (a) `swift build -c release
+--product RemoteWindowsApp` (log → `dist/release_build.log`); (b)
+locates the binary + the SwiftPM resource bundle via
+`--show-bin-path` (no hardcoded `.build` layout — this toolchain
+resolves products to `.build/out/Products/Release`); (c) assembles
+`dist/RemoteWindows.app`: static Info.plist (CFBundleIdentifier
+`com.pc-coherence.remotewindows`, CFBundleName `RemoteWindows`,
+CFBundleDisplayName "Remote Windows Client", CFBundleExecutable
+`RemoteWindowsApp`, CFBundlePackageType `APPL`, version 0.1.0/0.1.0,
+LSMinimumSystemVersion 13.0, NSHighResolutionCapable true,
+CFBundleInfoDictionaryVersion 6.0, CFBundleDevelopmentRegion en; NO
+CFBundleIconFile — no `.icns` asset exists in the repo and none was
+fabricated; `plutil -lint` clean), `Contents/MacOS/RemoteWindowsApp`,
+and the resource bundle (`Localizable.en.json` for `L10n` via
+`Bundle.module`) copied to BOTH `Contents/MacOS/` and
+`Contents/Resources/` — empirically verified layout: the release
+`Bundle.module` accessor resolves `Bundle.main.resourceURL` /
+`Bundle(for:).resourceURL` / `Bundle.main.bundleURL`, which differ by
+launch mode (a LaunchServices `open`: bundleURL = the .app root,
+resourceURL = `Contents/Resources` → the Resources copy resolves;
+direct exec: bundleURL = `Contents/MacOS` → the MacOS copy resolves;
+a probe app measured both on this macOS 27.2.1); a missing bundle =
+`fatalError` at startup (the app builds its main window from L10n
+strings at `applicationDidFinishLaunching`), so the 4 s liveness
+smoke is a real resource-resolution test; (d) ad-hoc codesign — the
+NESTED bundles are signed first (codesign rejects an unsigned nested
+code object; `--deep` is deprecated), then the .app: `codesign
+--force --sign - --timestamp=none` (log → `dist/codesign.log`) +
+`codesign --verify --strict`; (e) machine-readable manifest:
+`BASE_SHA=<git HEAD>` + `DIST=` + one `ARTIFACT name=<path relative
+to the .app root> sha256=<hash>` line per file inside the .app
+(`LC_ALL=C` sorted) — the per-file manifest is the CANONICAL
+reproducible record — + the `ditto -c -k --sequesterRsrc --keepParent`
+zip `RemoteWindows-<40-hex-sha>.app.zip` + its hash + a final
+`STATUS package_ok` (`STATUS package_failed reason=...` + exit 1 on
+any failure — never an ok without a complete manifest). The zip hash
+is NOT guaranteed reproducible across runs/machines (archive
+metadata/mtimes) — documented; the per-file manifest is canonical.
+Root `.gitignore`: one-line `dist/` addition (the output dir was not
+covered by any existing pattern; decision recorded here). (4) DOCS —
+`docs/RELEASE_NOTES.md` (NEW; v0.1.0 client entry mirroring the host
+house style: scope, exact build + package commands incl. the CLT-only
+environment note, the .app layout + Info.plist summary, the verbatim
+artifact manifest, protocol v0.1.0 sha256, ports 47987/47988 +
+LAN-only/no-internet posture, the ad-hoc-signing + no-notarization
+limitation with the Gatekeeper note (local builds run; distribution to
+other Macs requires Developer ID + notarization — future work), and
+the honest HUMAN-gated known-limitations list); `docs/TROUBLESHOOTING.md`
+(NEW: connecting + the pairing-code flow incl. TTL 300 s / 5 attempts
+/ 60 s lockout / rotation, "no video after pairing" (47988, §9.6
+typed close reasons, the bounded 1/2/4/8/8 s auto-reconnect + the
+honest `.mediaLost`), remembered hosts + Keychain (forget flow; the
+fresh 6-digit code is still required per v0.1.0 — no passwordless
+reconnect), frame-rate readout meanings (target vs measured vs decode
+FPS vs queue depth), headless/CLT limitations, ports + firewall (LAN
+scope), crash/log triage (Console.app / crash reports; the app writes
+no long-term log), no-secrets rule). (5) VERIFICATION (this Mac mini,
+branch `agent/C-FOUND/RW-C-016`, base `4047ac68`; macOS 27.2.1, Swift
+6.4.2 CLT) — `swift build` exit 0; `swift run RemoteWindowsAppTests`
+2317/2317 checks, 25 suites, 0 failures (matches the main baseline);
+`swift run RemoteWindowsMediaProbe --loopback` 60 decoded / 0 errors /
+0 dropped (handshakeOpened true); `swift build -c release --product
+RemoteWindowsApp` exit 0; `sh tools/package_app.sh` (from the client
+tree) exit 0, `STATUS package_ok`, 15 per-file ARTIFACT lines + 1 zip
+line (verbatim in `docs/RELEASE_NOTES.md`); DETERMINISM — two
+independent runs at the same tree state produced BYTE-IDENTICAL
+per-file hashes (the canonical record is reproducible) while the zip
+hash differed (the documented metadata caveat — honest);
+`codesign --verify --strict --verbose=2 dist/RemoteWindows.app` →
+"valid on disk" + "satisfies its Designated Requirement", exit 0
+(`codesign -dvv`: Identifier=com.pc-coherence.remotewindows,
+Format=app bundle with Mach-O thin (arm64), flags=0x2(adhoc),
+Signature=adhoc, Info.plist entries=11); BUNDLED-APP SMOKE TEST —
+(1) `open dist/RemoteWindows.app` (LaunchServices — proves the BUNDLE
++ the `Contents/Resources` resource-bundle copy): process alive after
+4 s (pid 4158), SIGTERM by PID, confirmed gone, no new crash report
+in `~/Library/Logs/DiagnosticReports/`; (2) direct exec of
+`Contents/MacOS/RemoteWindowsApp` (proves the `Contents/MacOS` copy):
+alive after 4 s (pid 4429), clean kill by PID ("Terminated: 15"),
+confirmed gone. Protocol UNCHANGED in both trees (canonical sha256
+`e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c` —
+client-only change, snapshot untouched). `git status`: only the
+write-path files + `dist/` (now gitignored). NOT MERGED — separate
+INTEGRATION re-verify + the T15 final release-acceptance record
+(orchestrator) pending. Previous: 2026-12-02 (RW-C-015 C-MEDIA media-channel auto-reconnect
 + performance documentation — the CLIENT half of the MERGED host
 RW-H-023): (1) ASSESSMENT (read-only, pre-change honest behavior) —
 today a media-channel (47988) DROP mid-session (socket close, a §9.6
@@ -469,9 +583,41 @@ RW-C-005 @ `70b28656`, 905/905, RW-C-004 @ `8e812ae9`, 887/887,
 
 ## Last successful build (this tree, Mac mini)
 
-Commands (merged main @ `8d7c1a3`, main checkout, fast-forward-merged
-2026-12-02 from `agent/C-MEDIA/RW-C-012`, base `c0b9e17` —
-independently re-verified on the merged revision):
+Commands (branch `agent/C-FOUND/RW-C-016`, base main @ `4047ac68`,
+this machine 2026-12-03 — RW-C-016, NOT MERGED; host tree untouched,
+client-only change):
+```
+cd remote-windows-client
+swift build                                          # exit 0
+swift run RemoteWindowsAppTests        # 2317 checks, 25 suites, exit 0
+swift run RemoteWindowsMediaProbe --loopback         # 60/0, exit 0
+swift build -c release --product RemoteWindowsApp    # exit 0 (release)
+sh tools/package_app.sh                          # exit 0, STATUS package_ok
+```
+Result: 2026-12-03, macOS 27.2.1, Swift 6.4.2 (Command Line Tools —
+no full Xcode), SwiftPM. Debug build clean (exit 0).
+**2317/2317 test checks PASSED, 0 failures** (exit code 0) — matches
+the main baseline (RW-C-015 @ `99d8f89`: 2317 checks, 25 suites).
+Probe loopback report (machine-parseable JSON on stdout):
+`decodedFrameCount: 60, decodeErrorCount: 0, droppedFrameCount: 0`
+(exit 0). RELEASE build (product-scoped — the FULL `swift build
+-c release` fails on the dev-only test-runner executable, a
+PRE-EXISTING finding, see the RW-C-016 entry at the top) green:
+`swift build -c release --product RemoteWindowsApp` exit 0.
+Packaging: `sh tools/package_app.sh` → `STATUS package_ok`, 15
+per-file `ARTIFACT` lines + 1 zip line (verbatim in
+`docs/RELEASE_NOTES.md`); `codesign --verify --strict` passes ("valid
+on disk", "satisfies its Designated Requirement"); bundled app
+smoke-tested via LaunchServices `open` (alive 4 s, pid 4158, killed
+by PID, gone, no crash report) AND direct exec (alive 4 s, pid 4429,
+killed by PID, gone) — L10n/`Bundle.module` resource loading proven
+in both launch modes. The full UI is still NOT RUN headless (CLT, no
+display — HUMAN:DISPLAY). Protocol sha256 `e1875235…` unchanged in
+both trees.
+
+Previous build record (merged main @ `8d7c1a3`, main checkout,
+fast-forward-merged 2026-12-02 from `agent/C-MEDIA/RW-C-012`, base
+`c0b9e17` — independently re-verified on the merged revision):
 ```
 cd remote-windows-client
 swift build                                          # exit 0
@@ -708,7 +854,15 @@ Historical pre-merge record: main @ `c5320e3` (2026-11-25) passed
   NOT RUN: the NSAlert confirmation dialog rendering (headless CLT,
   no display — code-reviewed) and real-host power E2E (HUMAN-gated
   — no test may trigger a real sleep/shutdown).
-- `.app` bundle packaging (MVP runs as a SwiftPM executable).
+- ~~`.app` bundle packaging (MVP runs as a SwiftPM executable)~~ —
+  **IMPLEMENTED on branch `agent/C-FOUND/RW-C-016` (RW-C-016, NOT
+  MERGED — see the entry at the top)**: `tools/package_app.sh`
+  release-builds, assembles, and ad-hoc-signs `RemoteWindows.app`
+  with the machine-readable per-file SHA256 manifest + zip (verified
+  on this Mac mini, CLT only). The DEV workflow still runs the bare
+  SwiftPM executable (`swift run RemoteWindowsApp`); both paths are
+  smoke-tested. Merging makes the bundle the primary distribution
+  artifact for the MVP.
 
 ## LAN end-to-end pairing — verified (2026-11-24)
 
@@ -773,6 +927,20 @@ changed to `192.168.100.139` in the host-address field for the test
    decode/render path when a display is available (NOT RUN headless —
    HUMAN:DISPLAY). The media-channel auto-reconnect policy after a §9.6
    failure is now IMPLEMENTED (RW-C-015 @ `99d8f89`).
+5. T15 Stage-11 release — CLIENT half (RW-C-016): `tools/package_app.sh`
+   + client release notes/troubleshooting are on branch
+   `agent/C-FOUND/RW-C-016` (NOT MERGED — pending independent
+   INTEGRATION re-verify + FF-merge), then the T15 final
+   release-acceptance record (orchestrator; the host half RW-H-024 is
+   already on main). Separately routed (package maintenance, not
+   blocked on it): the pre-existing full-`swift build -c release`
+   failure — the dev-only test-runner executable's `@testable import
+   RemoteWindowsCore` does not compile in release (SwiftPM passes
+   `-enable-testing` only in debug; Swift 6.4.2 explicit module build
+   rejects it). The recorded release command is product-scoped
+   (`swift build -c release --product RemoteWindowsApp`) until that is
+   fixed; the app product itself compiles in release (evidence in the
+   RW-C-016 entry at the top).
 
 ## Notes
 

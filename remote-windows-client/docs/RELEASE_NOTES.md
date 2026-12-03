@@ -1,0 +1,227 @@
+# macOS Client — Release Notes
+
+## v0.1.0 (MVP)
+
+**Scope.** The macOS Client is a native AppKit remote-desktop client for
+macOS 13+, built as the SwiftPM package `RemoteWindows` (library
+`RemoteWindowsCore` + executable `RemoteWindowsApp`). It pairs with a
+Windows Host over one-time-code pairing (PROTOCOL §6: an unpaired
+client can do nothing), connects over signaling + control
+(`SignalingClient`, TCP 47987), receives the PROTOCOL §9 media channel
+(TCP 47988, AES-256-GCM, keyframe-first,
+bounded auto-reconnect with the existing session key after a §9.6
+drop, honest `.mediaLost` after the bounded budget) and decodes H.264
+through VideoToolbox (`VTDecompressionSession` per window). It presents
+remote windows with their relationship graph (z-order, modality, DPI-
+aware geometry), routes mouse/keyboard input to the focused remote
+window with Mac-shortcut adaptation (FR-08), supports per-window
+resize / full-screen / local scale, per-window + global frame-rate
+targets with a bounded automatic policy and a measured readout
+(FR-06), typed SLEEP/SHUTDOWN power actions behind a confirmation
+dialog that names the PC, named-app launch from the Host's allow-listed
+catalog (FR-09), and remembered hosts with pairing secrets stored in
+the real macOS Keychain (`.whenUnlockedThisDeviceOnly`, never synced,
+never readable while locked — FR-10). This release ships it as a
+proper, ad-hoc-signed `RemoteWindows.app` bundle produced by
+`tools/package_app.sh` (previously the MVP ran as a bare SwiftPM
+executable). The Windows peer is the Windows Host (sibling tree
+`remote-windows-host/`; its packaging is the other half of this
+release — RW-H-024, on main).
+
+**Protocol.** PROTOCOL contract **v0.1.0** — canonical schema
+`remote-windows-host/protocol/remote_windows.proto`, sha256
+`e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`
+(verified at release in BOTH trees; the Client holds a pinned,
+checksum-verified snapshot in `Protocol/Contract/`). No protocol
+change in this release.
+
+**Build configuration.** Release = SwiftPM `-c release` (Swift 6.4.2:
+`-O` + whole-module-optimization). Built and packaged on macOS 27.2.1
+with the **Swift Command Line Tools only (no full Xcode)** — the CLT
+ships the Swift compiler + SDK, which is sufficient for this pure-
+SwiftPM package (no Xcode-only frameworks are used; the XCTest
+framework is the only Xcode-only dependency in the repo and it is NOT
+used — the test runner is a plain executable with a minimal assertion
+harness, see `docs/STATUS.md` "Environment deviation").
+
+**Build commands (exact).**
+
+Release build + package (works from the repo root or the client tree —
+the script resolves its own location; `--dist <dir>` overrides the
+output dir, default `remote-windows-client/dist/`):
+
+```
+sh remote-windows-client/tools/package_app.sh
+```
+
+The script's exact build invocation (recorded in the script header):
+
+```
+swift build -c release --product RemoteWindowsApp
+```
+
+**Why the release build is product-scoped.** The FULL `swift build
+-c release` (all targets) does NOT compile on clean main — a
+PRE-EXISTING finding, reported not fixed by this task (Sources/tests/
+Package.swift are outside its write scope): the dev-only test-runner
+executable `RemoteWindowsAppTests` uses `@testable import
+RemoteWindowsCore`, and SwiftPM passes `-enable-testing` only in debug
+mode, so under the release configuration Swift 6.4's explicit module
+build rejects the import (`unable to resolve Swift module dependency to
+a compatible module: 'RemoteWindowsCore'` — "module built without
+'-enable-testing'"). The SHIPPED product (the `RemoteWindowsApp`
+executable + `RemoteWindowsCore`) compiles in release:
+`swift build -c release --product RemoteWindowsApp` exits 0. The
+packaged binary is a genuine release build — never a debug substitute.
+See `docs/STATUS.md`, RW-C-016 entry, for the full evidence.
+
+Debug/verification baselines (unchanged by this release):
+
+```
+cd remote-windows-client
+swift build                                   # exit 0
+swift run RemoteWindowsAppTests               # 2317 checks, 25 suites, exit 0
+swift run RemoteWindowsMediaProbe --loopback  # 60 decoded / 0 errors / 0 dropped, exit 0
+```
+
+**The .app bundle.** `tools/package_app.sh` assembles
+`dist/RemoteWindows.app`:
+
+```
+RemoteWindows.app/
+  Contents/
+    Info.plist
+    MacOS/
+      RemoteWindowsApp                            (release binary)
+      RemoteWindows_RemoteWindowsCore.bundle/     (resource bundle copy A)
+    Resources/
+      RemoteWindows_RemoteWindowsCore.bundle/     (resource bundle copy B)
+    _CodeSignature/                               (from ad-hoc signing)
+```
+
+The resource bundle carries `Localizable.en.json` for the `L10n`
+helper, which loads it via SwiftPM's `Bundle.module`. The RELEASE
+`Bundle.module` accessor (the `#if DEBUG` env-var override is
+inactive) resolves, in order: `Bundle.main.resourceURL`,
+`Bundle(for:).resourceURL`, `Bundle.main.bundleURL` — and
+`fatalError`s if none hit. Those candidates DIFFER by launch mode
+(verified empirically on macOS 27.2.1): launched via LaunchServices
+(`open` / Finder) `bundleURL` = the `.app` root and `resourceURL` =
+`Contents/Resources` → copy B (Contents/Resources) resolves; executed
+directly (`Contents/MacOS/RemoteWindowsApp`) `bundleURL` =
+`Contents/MacOS` → copy A resolves. The app builds its main window
+from L10n strings at launch, so a missing bundle = crash at startup —
+the 4-second liveness smoke test is therefore a real
+resource-resolution test (it passed for BOTH launch modes; see
+`docs/STATUS.md` RW-C-016 entry).
+
+`Info.plist` (static, written by the script; `plutil -lint` clean):
+`CFBundleIdentifier com.pc-coherence.remotewindows`,
+`CFBundleName RemoteWindows`, `CFBundleDisplayName "Remote Windows
+Client"`, `CFBundleExecutable RemoteWindowsApp`,
+`CFBundlePackageType APPL`, `CFBundleShortVersionString 0.1.0`,
+`CFBundleVersion 0.1.0`, `LSMinimumSystemVersion 13.0`,
+`NSHighResolutionCapable true`, `CFBundleInfoDictionaryVersion 6.0`,
+`CFBundleDevelopmentRegion en`. **No `CFBundleIconFile`** — there is
+no `.icns` asset in the repo and none was fabricated. No entitlements
+file: the app is NOT sandboxed (the Keychain uses
+`.whenUnlockedThisDeviceOnly`; outbound LAN TCP needs no entitlement).
+
+**Signing.** Ad-hoc: the nested resource bundles are signed first
+(codesign rejects an unsigned nested code object; `--deep` is
+deprecated), then the .app — `codesign --force --sign -
+--timestamp=none`. `codesign --verify --strict` passes ("valid on
+disk", "satisfies its Designated Requirement"); `codesign -dvv`:
+`Identifier=com.pc-coherence.remotewindows`,
+`Format=app bundle with Mach-O thin (arm64)`, `flags=0x2(adhoc)`,
+`Signature=adhoc`.
+
+**Artifact manifest.** The script emits, per run: `BASE_SHA=<40-hex>`
+(git HEAD of the packaged checkout), `DIST=<abs path>`, one
+`ARTIFACT name=<path> sha256=<hash>` line per file inside the .app
+(paths relative to the .app root, `LC_ALL=C` sorted), the zip artifact
+line, and a final `STATUS package_ok` (or `STATUS package_failed
+reason=...` + exit 1 — `package_ok` is never emitted without a
+complete manifest). The **per-file manifest is the CANONICAL,
+reproducible record** (content-addressed; verified: two independent
+runs at the same tree state produced byte-identical per-file hashes).
+The `.app.zip` is `ditto -c -k --sequesterRsrc --keepParent
+RemoteWindows.app RemoteWindows-<40-hex-sha>.app.zip`; the ZIP HASH
+IS NOT GUARANTEED REPRODUCIBLE across runs/machines (archive metadata
+/ file mtimes — empirically: same-SHA runs gave identical per-file
+hashes but different zip hashes). The verbatim manifest below is from
+the actual run at base SHA `4047ac68` (the per-file lines are
+invariant at any branch head with the same tree state; the zip name
+carries the SHA of the checkout that produced it):
+
+```
+BASE_SHA=4047ac68df12e0fef8d442559f739f63ac9bdb88
+DIST=/Users/nnzlgg/pc-coherence/remote-windows-client/dist
+ARTIFACT name=Contents/Info.plist sha256=57ad63eaf9ff3ea185333030c14352e577d2b27d2b5060146db7e295fdb718f2
+ARTIFACT name=Contents/MacOS/RemoteWindowsApp sha256=b99a9f517a7afdedfd0663e5642036adeb8c2ba9954e195ed0e3f89c91f36a62
+ARTIFACT name=Contents/MacOS/RemoteWindows_RemoteWindowsCore.bundle/Contents/Info.plist sha256=643b37d000b45eeca6a4654ad23a0850b227812994c8f158043ff1172b0e9b12
+ARTIFACT name=Contents/MacOS/RemoteWindows_RemoteWindowsCore.bundle/Contents/Resources/Localizable.en.json sha256=1f82344568cd747603849e896b3dbbf8641ac1b111e292af7d36b37c065bae90
+ARTIFACT name=Contents/MacOS/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeDirectory sha256=6185b8254545f7a7e730979eec83054d036de7df311517cf9cfd6c0897de0e33
+ARTIFACT name=Contents/MacOS/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeRequirements sha256=987920904eab650e75788c054aa0b0524e6a80bfc71aa32df8d237a61743f986
+ARTIFACT name=Contents/MacOS/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeResources sha256=2aa0dee2ba3e18d27a826d0730347b3a3036b394a2136ad82936feba3c805c9b
+ARTIFACT name=Contents/MacOS/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeSignature sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+ARTIFACT name=Contents/Resources/RemoteWindows_RemoteWindowsCore.bundle/Contents/Info.plist sha256=643b37d000b45eeca6a4654ad23a0850b227812994c8f158043ff1172b0e9b12
+ARTIFACT name=Contents/Resources/RemoteWindows_RemoteWindowsCore.bundle/Contents/Resources/Localizable.en.json sha256=1f82344568cd747603849e896b3dbbf8641ac1b111e292af7d36b37c065bae90
+ARTIFACT name=Contents/Resources/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeDirectory sha256=6185b8254545f7a7e730979eec83054d036de7df311517cf9cfd6c0897de0e33
+ARTIFACT name=Contents/Resources/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeRequirements sha256=987920904eab650e75788c054aa0b0524e6a80bfc71aa32df8d237a61743f986
+ARTIFACT name=Contents/Resources/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeResources sha256=2aa0dee2ba3e18d27a826d0730347b3a3036b394a2136ad82936feba3c805c9b
+ARTIFACT name=Contents/Resources/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeSignature sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+ARTIFACT name=Contents/_CodeSignature/CodeResources sha256=479348c6442705a34d05a3e432f6e8cf6d17f88f08a28838eaf95164e4a8d14c
+ARTIFACT name=RemoteWindows-4047ac68df12e0fef8d442559f739f63ac9bdb88.app.zip sha256=1f4d0dcf241b6f20e0d24308c0c0d4ac7b5c52c833538f974d1a6571985f23f2
+STATUS package_ok
+```
+
+**Ports / network posture.** LAN-only. TCP **47987** = signaling +
+control (pairing-gated), TCP **47988** = encrypted media
+(AES-256-GCM). The Client is a pure TCP client: it dials only the
+user-entered host address; no DNS-to-internet requirement, no HTTP,
+no telemetry, no update checks — no internet dependency anywhere on
+the connect/pair/stream path.
+
+**Signing & distribution limitation (honest).** This MVP release is
+**ad-hoc signed only** — no Apple Developer ID, no notarization, no
+entitlements. Consequence (Gatekeeper): a bundle built and run on the
+same Mac runs fine; on ANOTHER Mac, Gatekeeper blocks an app from an
+unidentified developer until the user right-click → Open (or
+re-signs it). **Distribution to other Macs requires Developer ID
+signing + notarization — future work, explicitly out of scope for
+this MVP.**
+
+**Known limitations (honest, v0.1.0 MVP).**
+
+- **Real WGC-capture E2E over the LAN is NOT run** — WGC consent is a
+  one-time USER action at the PC (per-image, session-0-incompatible).
+  Live capture → H.264 → §9 media → VideoToolbox decode → display on a
+  real Mac is a HUMAN-gated acceptance item (HUMAN:E2E); the headless
+  loopback probe (60 decoded / 0 errors) proves the decode path only.
+- **Multi-window display verification is HUMAN-gated** — z-order,
+  dialogs above parents, modality, DPI-aware geometry on a real macOS
+  display have not been visually accepted (HUMAN:DISPLAY; the build
+  machine is headless — UI rendering NOT RUN).
+- **Real power actions are NOT run** — the typed SLEEP/SHUTDOWN path
+  is unit-verified (typed request → confirmation → one
+  `system_power_request`; the real OS action is a separate
+  HUMAN-gated acceptance item).
+- **Named-app launch acceptance is HUMAN-gated** — launching a real
+  Start-Menu app by app_id, verifying it runs, its windows are
+  captured/shared, and dismissal works (HUMAN:APPS).
+- **MacBook Client compatibility smoke is NOT run** — the MacBook is
+  the Client's secondary supported target (Mac mini is primary);
+  pending a separate smoke.
+- The **signaling/control channel (47987) is plaintext** (pairing
+  handshake HMAC-authenticated, media AES-256-GCM; TLS upgrade of
+  47987 is the documented next hardening step — Host `SECURITY.md`,
+  ADR-0001).
+- **No Developer ID / notarization** (above) — local builds run;
+  cross-machine distribution is future work.
+- **The full-package release build does not compile** (pre-existing;
+  see "Why the release build is product-scoped") — routed as a
+  package-maintenance finding, not fixed in this task.
+- **The app writes no long-term log** — structured state is visible in
+  the UI status lines (see `TROUBLESHOOTING.md` §7); crash triage is
+  via Console.app / crash reports.

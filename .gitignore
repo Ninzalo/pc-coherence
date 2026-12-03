@@ -5,6 +5,7 @@
 build/
 build-release/
 out/
+dist/
 *.build/
 .build/
 DerivedData/
