@@ -431,11 +431,34 @@ final class AppController: NSObject, NSWindowDelegate,
          shortcutsSection, catalogSection]
             .forEach { stack.addArrangedSubview($0) }
 
+        // Wrap the main content column in an NSScrollView (task
+        // HI-BOX-UI-FIX, defect A): the full paired-state column exceeds
+        // the fixed 560pt content height (the headless UI trace measured
+        // ~919pt with 1 remembered host + an 84-entry catalog), and the
+        // window is deliberately NOT resizable — so without scrolling,
+        // the last arranged subviews (Keyboard Shortcuts + the
+        // Applications catalog, the ONLY launch_app path) render below
+        // the window bottom and are unreachable. The scroll view becomes
+        // the window content; the stack stays its document view with the
+        // same 20pt margins. Hidden arranged subviews (Remote Window
+        // Size, Shortcuts) still collapse the stack's intrinsic height
+        // unchanged, so their refresh paths keep working.
         let content = win.contentView!
-        content.addSubview(stack)
+        let scroll = NSScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.drawsBackground = false
+        scroll.documentView = stack
+        content.addSubview(scroll)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: content.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor, constant: -20),
+            stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor, constant: 20),
         ])
 
         win.center()
@@ -1521,6 +1544,13 @@ final class AppController: NSObject, NSWindowDelegate,
         channel.onOpen = { [weak self] in
             DispatchQueue.main.async {
                 self?.mediaReconnect.noteChannelOpen(channel: channel)
+                // The §9.2 handshake succeeded: the channel is OPEN.
+                // noteChannelOpen only restarts the attempt budget (it
+                // fires no state change and onStateChange is not wired),
+                // so refresh here — otherwise the "Connecting..."
+                // (attempt-in-progress) label persists even with the
+                // channel open (task HI-BOX-UI-FIX, defect B).
+                self?.refreshMediaLabel()
             }
         }
         channel.onFrame = { [weak self] frame in

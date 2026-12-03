@@ -1,5 +1,119 @@
 # macOS Client — STATUS
 
+Last updated: 2026-12-03 (HI-BOX-UI-FIX C-FOUND — two live human-in-the-box
+UI defects in the macOS Client fixed in ONE file: (A) the main window's
+content column is now scrollable, so the last sections (Keyboard Shortcuts
++ the Applications catalog — the ONLY `launch_app` path) are reachable,
+and (B) the video-channel label clears "Connecting..." to its open state
+on a successful §9.2 media handshake; client-only, NO protocol change, NO
+host-tree change, C-FOUND-owned `Sources/RemoteWindowsApp/` only):
+(1) DEFECT A (BLOCKING the E2E) — the Applications (catalog) section was
+UNREACHABLE. Verified read-only UI trace (HI-BOX-UI-TRACE) with file:line
+at base main @ `f6f7e24c24e51be33d5e2d8750674f30fd853a55`: the main window
+is ONE NSWindow, content 560x560, styleMask `[.titled, .closable,
+.miniaturizable]` — NOT resizable (`AppController.swift`:320-325); the
+content column is a single plain vertical NSStackView added DIRECTLY to the
+content view, pinned leading+top with a 20pt margin (`AppController.swift`
+:434-439, pre-fix), with NO NSScrollView around it (the app's only scroll
+view is the 520x200 table scroll INSIDE the catalog section,
+`:498-504`); no main menu is installed (`main.swift`:7-13), no second
+window, no view switch. The section order (15 arranged subviews,
+`:426-432`) puts the Catalog LAST (15th), after the Shortcuts toggle (13th)
++ Shortcuts section (14th, hidden by default). Measured (headless AppKit
+replica of the exact layout, paired state, 1 remembered host, 84-entry
+catalog): stack content ~919pt in a 560pt content view — the Shortcuts
+toggle ~610-634pt, the Applications section ~648-939pt, i.e. its top edge
+~88pt BELOW the window bottom; the user sees sections 1-12 only. Catalog
+gating is FINE (`refreshCatalogUI` `:1332-1346` —
+`catalogSection.isHidden = !paired`; list visible = paired &&
+`model.entries.count > 0`; the live state (paired + 84 delivered entries;
+host log `app_catalog_request` entries=84) satisfies it), and the
+catalog-response→model→UI path is intact (`SignalingClient.swift`:530-544,
+`:724-737`; `AppController.swift`:256-261; `CatalogLaunchModel.swift`
+:124-129; `ProtocolCodec.swift`:225-240) — the section is un-hidden and
+populated; it simply renders outside the window bounds. No in-app
+workaround: the only `launch_app` path is table selection + the Launch
+button (`launchAction` `:985-1006` → `CatalogLaunchModel.launch`
+`:227-241`, gated on paired + launch capability `:208-211`, button
+enablement `:1372`). (2) FIX A — wrap the main content stack in an
+NSScrollView (`showMainWindow`, now `AppController.swift`:434-462): the
+scroll view becomes the window content (`scroll.documentView = stack`;
+`hasVerticalScroller = true`; `autohidesScrollers = true`;
+`drawsBackground = false`), pinned to the content view on all four edges;
+the stack is pinned to `scroll.contentView` leading +20 / trailing -20 /
+top +20 (width = the scroll content width, the same 20pt margins as before;
+height from the stack's intrinsic content size). The 560x560 default window
+size is KEPT — NO `.resizable` added (minimal change; the NSScrollView
+approach was preferred over the resizable+grow-to-fit fallback). Result:
+the paired-state column (~919pt) scrolls and the Applications section
+(header, "N applications available" count, "Search applications" field,
+Name/Status table, Launch button) becomes reachable. The hidden sections
+(Remote Window Size, Shortcuts) still hide/show correctly inside the scroll
+document — `isHidden` on arranged subviews collapses the stack's intrinsic
+height unchanged, and their refresh paths were re-checked:
+`refreshVideoSizeUI` `:1210-1213` sets `videoSizeSection.isHidden`;
+`toggleShortcutsSection` `:833-835` toggles `shortcutsSection.isHidden`;
+`refreshCatalogUI` `:1336` sets `catalogSection.isHidden`. The catalog's
+own 520x200 table scroll is a nested document view — unaffected. (3)
+DEFECT B (cosmetic) — the video-channel label was stuck at
+"Connecting...". Verified by APP-DIAG: after a successful §9.2 media
+handshake the label never updated. `channel.onOpen`
+(`AppController.swift`:1521-1525, pre-fix) called ONLY
+`mediaReconnect.noteChannelOpen` (`MediaReconnect.swift`:221-224 — it only
+restarts the attempt budget; it fires NO state change, and
+`mediaReconnect.onStateChange` is NEVER wired in the AppController
+constructor area `:241-248`); `refreshMediaLabel`
+(`AppController.swift`:1973-2007) was called ONLY from `syncMediaChannel`
+(signaling state changes, `:1477`) and `handleMediaChannelClosed`
+(`:1567`). So "Connecting..." (meaning attempt-in-progress, `:1973-2007`)
+persisted even with the channel OPEN (proven live: host log
+`media.handshake_accept` 20:02:25Z + lsof ESTABLISHED on :47988, stable).
+(4) FIX B — call `refreshMediaLabel()` from the `channel.onOpen` handler
+(now `AppController.swift`:1544-1555; the call is at `:1553`, on the main
+queue immediately after `noteChannelOpen`) — channel-open is the event that
+clears "Connecting...". MediaReconnect was NOT restructured (the sanctioned
+minimal fix). Verified the state at onOpen: both
+`MediaReconnectController.start` (`MediaReconnect.swift`:214) and
+`beginReconnectAttempt` (`:295`) call `setState(.active)` before
+`channel.connect()`, so at onOpen `state == .active` and
+`currentChannel === channel`, and `refreshMediaLabel` reads
+`channel.state == .open` → "open" — correct on BOTH the initial-connection
+and the bounded-reconnect paths. (5) SCOPE — ONE code file:
+`Sources/RemoteWindowsApp/App/AppController.swift` (+33/-3; C-FOUND-owned
+`RemoteWindowsApp/`); NO protocol change (canonical + this tree's pinned
+snapshot sha256 `e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`
+UNCHANGED in both trees); NO host-tree change; NO secrets. (6) VERIFICATION
+(this Mac mini, branch `agent/C-FOUND/HI-BOX-UI-01`, base main @ `f6f7e24`;
+macOS 27.2.1, Swift CLT) — `swift build` (debug) → exit 0, `Build complete!
+(4.09 sec)` (only the pre-existing CLT `ld: warning: search path … not
+found` + NoUsage warnings, present on main); `swift run RemoteWindowsAppTests`
+→ exit 0, EXACTLY `TOTAL: 2317 checks across 25 suites, 0 failure(s)` — the
+authoritative logic suite (NOTE: `swift test` exits 1 with "no tests found"
+under the CLT — EXPECTED, NOT a failure; the custom runner IS the suite);
+`swift build -c release` → exit 0, `Build complete! (7.95 sec)` — ALL
+targets; `bash tools/package_app.sh` → exit 0, `STATUS package_ok`, all 15
+per-file `ARTIFACT` hashes for the .app + `codesign --verify --strict` →
+exit 0 ("valid on disk", "satisfies its Designated Requirement"; ad-hoc,
+com.pc-coherence.remotewindows, arm64). NEW product binary
+`Contents/MacOS/RemoteWindowsApp` sha256
+`b59552d232058da705c04c61013bee50881398c159fb28d8e53d0b5e42b9402d` (CHANGED
+from the merged-main record
+`b99a9f517a7afdedfd0663e5642036adeb8c2ba9954e195ed0e3f89c91f36a62` —
+EXPECTED: the product binary changed; the old .app is currently running on
+the user's Mac, and replacing it in-place is safe on macOS). Honest
+limitations: the UI change (the scroll-view wiring + the label refresh) is
+AppKit UI and is NOT unit-tested — the 2317-check suite is logic-level and
+does not touch `AppController`'s window construction; a headless UI test is
+not possible on this CLT (no display), so the scroll reachability + the
+label clearing are verified by the user's human-in-the-box re-run
+(HUMAN:DISPLAY) — NOT RUN headless, NOT claimed passed. Headless GUI smoke
+of the release binary: NOT RUN (GUI app, no display — the human re-run
+covers it). NOT MERGED (integration pending — this entry records the
+branch; the integrator re-verifies at the exact branch head and records the
+merge).
+
+---
+
 Last updated: 2026-12-03 (T15 FINAL ACCEPTANCE — agent portion, ORCH —
 branch `agent/ORCH/T15-final-acceptance`, base main @
 `66ec87a23fd50d2dcf18171ec1df4a56673aadf3` (== origin/main, clean
