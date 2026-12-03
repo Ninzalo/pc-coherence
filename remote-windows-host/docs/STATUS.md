@@ -6,7 +6,24 @@ main @ `29a7a07b06fb9d0adda6938672de5dc32a9c4446` (== origin/main,
 clean tree); docs-only — no code, protocol, or runner change:
 canonical `remote_windows.proto` sha256
 e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
-UNCHANGED in both trees; **NOT MERGED**):
+UNCHANGED in both trees; **MERGED (FF) to main @
+`ca5fe79e8b1074f77ebc28a25ad65d37d262db24`** (FF of branch
+`agent/ORCH/HI-BOX-docs-reconcile`, 1 commit — this entry + the 3
+companion doc fixes; this closing commit is the SHA-citation
+follow-up; the merged revision changes no build input, so every
+baseline stands at the merged revision; INTEGRATION re-verify in
+this closing commit — reviewed at branch head `ca5fe79` AND the
+merged revision: 4/4 current-state spots state `dec3167d…` + the
+FLAKE-CAP rotation rationale, 7/7 historical `da06e498…` records
+untouched, 0 stale `release\9364cf3…` staging paths, protocol sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+both trees, ctest 317/317 at branch head AND merged revision;
+runner NOT re-run — docs-only; borderline verdicts (confirmed-left,
+no edits): (a) "Next tasks" T15 COMPLETE clause citing
+`da06e498…` as the RW-H-025 (merged @ `01c9263`) package record =
+accurate history at that SHA; (b) USER-ACTIONS header + T15 entry
+citing main @ `66ec87a` as the recorded acceptance baseline =
+accurate as-recorded state):
 **Final `rwh-host.exe` image-rotation finding + current-state docs
 reconciled.** The HI-BOX prep pass found the forward-looking docs
 still citing the pre-FLAKE-CAP exe hash
