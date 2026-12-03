@@ -1,5 +1,78 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-03 (RW-H-025, H-FOUND — branch
+`agent/H-FOUND/RW-H-025`, base main @
+`c483af1d57385a5290864a83ce2e5764c973c187`;
+**NOT MERGED**):
+**T15 Stage-11 release — HOST half: RW-H-024 integration-defect fix —
+the runner `package` action's report ordering (host tree only; the
+canonical protocol is UNCHANGED, sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c; the
+client tree is UNTOUCHED).**
+
+RW-H-025 (H-FOUND) — package-action report ordering (minimal diff —
+the package action's reporting order only; every other action and every
+other line of the runner is byte-identical):
+- **Defect fixed (integration finding on RW-H-024):** in
+  `tools/windows_runner.ps1` the `package` action emitted
+  `RWH status=package_ok` BEFORE the SHA256 loop (its success condition
+  was "all 5 files present + copied"); a hash failure inside the loop
+  would have APPENDED `RWH status=package_failed` to a report that
+  already contained `package_ok`. A machine-readable report must
+  contain exactly one terminal status line, and `package_ok` only when
+  complete.
+- **Fix (reporting order only — the ok-path file list, paths, and line
+  contents are unchanged):** the 5 staged files are verified + copied
+  exactly as before (`C:\rwh\release\<sha>\` staging scheme, file list,
+  allow-list, prepared-checkout guard, and 25-minute watchdog all
+  untouched); each SHA256 is now computed FIRST, accumulating the
+  per-file `RWH artifact=<filename> sha256=<64-hex>` lines (sorted by
+  filename, as before) in a variable; the manifest lines are emitted
+  only after every copy + hash succeeded, with the terminal status
+  line LAST: `RWH sha=` (first line, unchanged) →
+  `RWH artifact_dir=` → the 5 `RWH artifact=` lines →
+  `RWH status=package_ok` → exit 0. On ANY failure (missing file, copy
+  failure, hash failure) the accumulated lines are never emitted and
+  the existing catch emits `RWH status=package_failed` +
+  `RWH reason=<which file/step>` + exit 2 — no `package_ok` line exists
+  anywhere in that path (code-reviewed; no fault injection was added to
+  the runner, out of scope). PS 5.1 discipline unchanged (top-level
+  `exit` codes, child output via Write-Host, no `exit { scriptblock }`).
+- **Evidence (task-branch code head
+  `1b0b135716d79d18a0e6d79584b6454c0bf2fd15`, branch
+  `agent/H-FOUND/RW-H-025` pushed to origin):** runner re-uploaded to
+  `C:\rwh\rwh-runner.ps1` (base64 chunks, PS 5.1 FileStream-Append) —
+  local sha256 `9a9c44b4a69791cd25fd1ee16368a963f99f9c1ad35b3a1dd232969121c1dfae`
+  == remote `Get-FileHash` (recorded byte-for-byte, 10242 bytes),
+  verified BEFORE any action; local parse check
+  `pwsh -NoProfile [scriptblock]::Create(...)` OK. PC-side
+  `git fetch origin agent/H-FOUND/RW-H-025` + `git checkout 1b0b135…`
+  (`git rev-parse HEAD` = the exact SHA); the previously built
+  `C:\rwh\build\rwh-host.exe` verified present with sha256
+  `da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e`
+  (UNCHANGED build inputs — script + docs only — so NO rebuild).
+  `windows-runner.sh package` (verbatim): `RWH sha=1b0b135716d79d18a0e6d79584b6454c0bf2fd15`,
+  `RWH artifact_dir=C:\rwh\release\1b0b135716d79d18a0e6d79584b6454c0bf2fd15`,
+  `RWH artifact=README.md sha256=29088ef8d50dd7553a3cb99380d8b04b89bab8998c7be3501411068f85ec9dbf`,
+  `RWH artifact=RELEASE_NOTES.md sha256=252734876bc4128ed73f2e20ce8b15c2cda2ed73f78260040e0255cc71a45511`,
+  `RWH artifact=rwh-host.exe sha256=da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e`
+  (BYTE-IDENTICAL to the fd0a31d staged exe), `RWH
+  artifact=SECURITY.md sha256=98e8b702f7a83eb491e82a7ff24805cdcf21f97a4d7f82cddcb3c270af5bb680`,
+  `RWH artifact=TROUBLESHOOTING.md sha256=a208d3ba7af41978fdcc9d8f2e3e5038c568829dc0bdbef954518255de1e1e65`,
+  and — exactly one terminal status line, LAST —
+  `RWH status=package_ok` (exit 0). All 4 doc hashes match the fd0a31d
+  manifest. Reasoning note: the docs-only commit that FOLLOWS this code
+  head changes no build inputs and no staged manifest — `STATUS.md` is
+  NOT among the 5 staged artifacts — so the manifest above remains the
+  canonical manifest for this branch. Final `status` →
+  `RWH status=ok` (runner healthy, no orphaned builds).
+- **Local (macOS):** `cmake --build` (ninja: no work to do — script-
+  only change) + `ctest` → **317/317** (9.16 s); canonical protocol
+  sha256 e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+  UNCHANGED. Win32 targets NOT RUN on macOS by design (AGENTS.md).
+
+---
+
 Last updated: 2026-12-03 (RW-H-024, H-FOUND — branch
 `agent/H-FOUND/RW-H-024`, base main @
 `d3900a1ab9498af2b787c8128b0693a18f1cb0e4`;
@@ -1993,8 +2066,12 @@ Remaining work is HUMAN-gated (no automated evidence can substitute for it)
    `package` action + release notes + troubleshooting, verified green
    on the task branch; MERGED (FF) to main @
    `fd0a31d3dbb34ac3a5991eca9c9837fe0bac51f9`, integration re-verified
-   + merged-revision runner green)**; client half (macOS Client .app
-   packaging) pending as a separate task.
+   + merged-revision runner green)**; the RW-H-024 integration-defect
+   fix (RW-H-025 — `package`-action report ordering, entry at the top
+   of this file; runner-verified green at code head
+   `1b0b135716d79d18a0e6d79584b6454c0bf2fd15`) is on branch
+   `agent/H-FOUND/RW-H-025`, NOT MERGED; client half (macOS Client
+   .app packaging) pending as a separate task.
 
 Done:
 
