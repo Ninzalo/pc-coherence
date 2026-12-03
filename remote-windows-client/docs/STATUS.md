@@ -907,7 +907,7 @@ RW-C-005 @ `70b28656`, 905/905, RW-C-004 @ `8e812ae9`, 887/887,
 ## Last successful build (this tree, Mac mini)
 
 Commands (merged main @
-`66ec87a23fd50d2dcf171ec1df4a56673aadf3` == origin/main; the client
+`66ec87a23fd50d2dcf18171ec1df4a56673aadf3` == origin/main; the client
 tree is BYTE-IDENTICAL to the RW-C-017 merged revision — the later
 main commits are host-tree only; this machine 2026-12-03 — the
 evidence below is the RW-C-017 integration re-verify at the merged
