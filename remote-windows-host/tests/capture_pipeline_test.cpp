@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -39,14 +40,25 @@ class FakeSource : public core::ICaptureSurfaceSource {
  public:
   struct StartRec {
     uint32_t width = 0, height = 0, dpi = 100;
+    // HI-BOX-VIDEO-FIX (H-MEDIA): the static-content frame-request
+    // cadence carried in the request (0 = event-driven only).
+    uint32_t frame_req_fps = 0;
+    bool frame_req_live = false;
   };
 
   core::CaptureError startSurface(const core::CaptureSurfaceRequest& req,
                                   core::IFrameConsumer& consumer) override {
     std::lock_guard<std::mutex> lk(mu_);
     starts_[req.window_id]++;
-    start_geos_[req.window_id].push_back({req.width_px, req.height_px,
-                                          req.dpi_scale_percent});
+    start_geos_[req.window_id].push_back(
+        {req.width_px, req.height_px, req.dpi_scale_percent,
+         req.frame_request_fps, req.frame_request_fps_live != nullptr});
+    // A NULL std::function assigned into an optional would still
+    // register as "has a value" — store presence explicitly.
+    if (req.frame_request_fps_live)
+      last_frame_req_live_ = req.frame_request_fps_live;
+    else
+      last_frame_req_live_.reset();
     auto it = fail_next_starts_.find(req.window_id);
     if (it != fail_next_starts_.end() && it->second > 0) {
       it->second--;
@@ -114,6 +126,14 @@ class FakeSource : public core::ICaptureSurfaceSource {
     return it == start_geos_.end() ? std::vector<StartRec>{}
                                    : it->second;
   }
+  // HI-BOX-VIDEO-FIX (H-MEDIA): the LIVE frame-request callback the
+  // adapter re-queries on every cadence tick (captured at the last
+  // startSurface) — the seam through which a client frame_rate_request
+  // re-paces a RUNNING surface without a restart.
+  std::optional<std::function<uint32_t()>> lastFrameReqLive() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return last_frame_req_live_;
+  }
 
  private:
   mutable std::mutex mu_;
@@ -123,6 +143,7 @@ class FakeSource : public core::ICaptureSurfaceSource {
   std::map<std::string, std::vector<StartRec>> start_geos_;
   std::map<std::string, core::IFrameConsumer*> consumers_;
   std::map<std::string, int> fail_next_starts_;
+  std::optional<std::function<uint32_t()>> last_frame_req_live_;
 };
 
 // Per-encoder counters (one stats object per encoder instance; the
@@ -215,6 +236,13 @@ class EncodedSink : public core::IEncodedFrameConsumer {
     std::lock_guard<std::mutex> lk(mu_);
     errors_.emplace_back(window_id, reason);
   }
+  // HI-BOX-VIDEO-FIX (H-MEDIA, Fix 3): the manager's resume-time
+  // surface-start failure (previously metrics-only — invisible).
+  void onSurfaceResumeFailed(const std::string& window_id,
+                             core::CaptureError error) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    resume_failures_.emplace_back(window_id, error);
+  }
   int countFor(const std::string& window_id) const {
     std::lock_guard<std::mutex> lk(mu_);
     int n = 0;
@@ -226,11 +254,26 @@ class EncodedSink : public core::IEncodedFrameConsumer {
     std::lock_guard<std::mutex> lk(mu_);
     return errors_.size();
   }
+  int resumeFailureCount(const std::string& window_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    int n = 0;
+    for (const auto& [id, err] : resume_failures_)
+      if (id == window_id) n++;
+    return n;
+  }
+  core::CaptureError lastResumeFailure(const std::string& window_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = resume_failures_.rbegin(); it != resume_failures_.rend();
+         ++it)
+      if (it->first == window_id) return it->second;
+    return core::CaptureError::None;
+  }
 
  private:
   mutable std::mutex mu_;
   std::vector<core::EncodedFrame> frames_;
   std::vector<std::pair<std::string, std::string>> errors_;
+  std::vector<std::pair<std::string, core::CaptureError>> resume_failures_;
 };
 
 // ---------------------------------------------------------------- helpers
@@ -347,6 +390,81 @@ void destroyWin(core::WindowRegistry& reg, core::CaptureSessionManager& mgr,
   mgr.onRegistryNotifications(
       reg.applyEvent(core::WindowEvent{core::WinEventKind::Destroy,
                                        std::move(i)}));
+}
+
+// ------------------------------------------------- HI-BOX-VIDEO-FIX helpers
+//
+// The app-layer notification loop (app/AppController.cpp
+// ProductionWindowSink::handleNotifications) is a GUI path — NOT
+// unit-testable. These helpers drive the SAME decision seam the app
+// layer uses, so the shared gate (core::explicitShareGate — the single
+// testable decision the fix moved into core/) is exercised exactly as
+// the production loop applies it: forward to the manager, then attempt
+// the explicit share when the gate fires (Update only when the window
+// is not yet shared, so the manager's own Update policy is never
+// shadowed).
+
+void appApply(core::WindowRegistry& reg, core::CaptureSessionManager& mgr,
+              core::WindowEvent ev) {
+  for (const core::RegistryNotification& n : reg.applyEvent(std::move(ev))) {
+    mgr.onRegistryNotification(n);
+    if (core::explicitShareGate(n) &&
+        (n.kind != core::RegistryNotificationKind::Update ||
+         !mgr.isShared(n.record.window_id))) {
+      auto rec = reg.find(n.record.window_id);
+      if (rec) mgr.shareWindow(*rec);
+    }
+  }
+}
+
+// A window created HIDDEN (the UGREEN-NAS pattern: the app creates the
+// window invisible; the Announce fires before it is ever shown).
+std::string createHiddenWin(core::WindowRegistry& reg,
+                            core::CaptureSessionManager& mgr,
+                            const std::string& hwnd, uint32_t pid,
+                            uint32_t w = 100, uint32_t h = 50,
+                            uint32_t dpi = 100) {
+  auto info = makeInfo(hwnd, pid, w, h, dpi);
+  info.visible = false;  // created hidden
+  appApply(reg, mgr, core::WindowEvent{core::WinEventKind::Create,
+                                       std::move(info)});
+  auto rec = reg.findByHwnd(hwnd);
+  EXPECT_TRUE(rec.has_value());
+  return rec ? rec->window_id : std::string();
+}
+
+void appShow(core::WindowRegistry& reg, core::CaptureSessionManager& mgr,
+             const std::string& hwnd) {
+  core::NativeWindowInfo i;
+  i.hwnd = hwnd;
+  i.has_visibility = true;
+  i.visible = true;
+  appApply(reg, mgr, core::WindowEvent{core::WinEventKind::Show,
+                                       std::move(i)});
+}
+
+void appMinimize(core::WindowRegistry& reg, core::CaptureSessionManager& mgr,
+                 const std::string& hwnd) {
+  core::NativeWindowInfo i;
+  i.hwnd = hwnd;
+  i.has_state = true;
+  i.enabled = true;
+  i.minimized = true;
+  i.maximized = false;
+  appApply(reg, mgr, core::WindowEvent{core::WinEventKind::Minimize,
+                                       std::move(i)});
+}
+
+void appRestore(core::WindowRegistry& reg, core::CaptureSessionManager& mgr,
+                const std::string& hwnd) {
+  core::NativeWindowInfo i;
+  i.hwnd = hwnd;
+  i.has_state = true;
+  i.enabled = true;
+  i.minimized = false;
+  i.maximized = false;
+  appApply(reg, mgr, core::WindowEvent{core::WinEventKind::Restore,
+                                       std::move(i)});
 }
 
 // Shared fixture wiring (real registry + fakes). The manager is created
@@ -896,4 +1014,212 @@ TEST(CapturePipeline, SourceClosedExhaustsBoundedAttempts) {
   // Remove still cleans up.
   destroyWin(fx.reg, *fx.mgr, "0x1");
   EXPECT_FALSE(fx.mgr->isShared(id));
+}
+
+// ------------------------------------------------- HI-BOX-VIDEO-FIX
+//
+// Defect 1 (live run, HI-BOX-NOVIDEO-DIAG): the capture-share gate ran
+// ONLY on Announce/Reannounce, so a window created hidden (announced
+// without a capture session) and shown later — the UGREEN-NAS pattern
+// — was never shared: permanently blank video window on the client,
+// ZERO capture events in the host log, no WGC consent prompt ever
+// raised (the consent gate is reached only at surface start).
+//
+// The decision now lives in testable code: core::explicitShareGate
+// (capture_session_manager.hpp) + the app-layer hook
+// (AppController.cpp ProductionWindowSink::handleNotifications — the
+// app loop itself is a GUI path, verified by the human re-run; the
+// tests below drive the same seam the production loop applies).
+
+namespace {
+
+// Build a notification with a controlled record (predicate matrix).
+core::RegistryNotification notif(core::RegistryNotificationKind kind,
+                                 bool visible, bool minimized,
+                                 bool session,
+                                 core::WindowSurfaceKind surface_kind) {
+  core::WindowRecord r;
+  r.hwnd = "0xH";
+  r.window_id = "id-1";
+  r.app_session_id = session ? "sess" : std::string();
+  r.visible = visible;
+  r.minimized = minimized;
+  r.surface_kind = surface_kind;
+  return core::RegistryNotification{kind, r.window_id, r, std::string()};
+}
+
+}  // namespace
+
+// The gate state matrix: the Announce/Reannounce conditions are
+// UNCHANGED; the Update path (visibility transitions, event-driven OR
+// the ~2 s reconciliation scan) is the new surface; Remove never
+// shares.
+TEST(CapturePipeline, ExplicitShareGateStateMatrix) {
+  using core::RegistryNotificationKind;
+  using core::WindowSurfaceKind;
+  const WindowSurfaceKind top = WindowSurfaceKind::IndependentTopLevel;
+  const WindowSurfaceKind child = WindowSurfaceKind::ChildControl;
+  // Announce / Reannounce — the pre-fix conditions, unchanged.
+  EXPECT_TRUE(core::explicitShareGate(
+      notif(RegistryNotificationKind::Announce, true, false, true,
+            top)));
+  EXPECT_TRUE(core::explicitShareGate(
+      notif(RegistryNotificationKind::Reannounce, true, false, true,
+            top)));
+  EXPECT_FALSE(core::explicitShareGate(
+      notif(RegistryNotificationKind::Announce, /*visible=*/false, false,
+            true, top)));  // hidden at creation — NOT shared (no change)
+  EXPECT_FALSE(core::explicitShareGate(
+      notif(RegistryNotificationKind::Announce, true, /*min=*/true, true,
+            top)));
+  EXPECT_FALSE(core::explicitShareGate(
+      notif(RegistryNotificationKind::Announce, true, false,
+            /*session=*/false, top)));  // uncorrelated
+  EXPECT_FALSE(core::explicitShareGate(
+      notif(RegistryNotificationKind::Announce, true, false, true,
+            child)));  // child control — inside the parent surface
+  // Update — the new re-evaluation (hidden→visible / restore).
+  EXPECT_TRUE(core::explicitShareGate(
+      notif(RegistryNotificationKind::Update, true, false, true, top)));
+  EXPECT_FALSE(core::explicitShareGate(
+      notif(RegistryNotificationKind::Update, /*visible=*/false, false, true,
+            top)));  // visible→hidden: nothing to (re)share
+  EXPECT_FALSE(core::explicitShareGate(
+      notif(RegistryNotificationKind::Update, true, true, true, top)));
+  EXPECT_FALSE(core::explicitShareGate(
+      notif(RegistryNotificationKind::Update, true, false, false, top)));
+  EXPECT_FALSE(core::explicitShareGate(
+      notif(RegistryNotificationKind::Update, true, false, true, child)));
+  // Remove never shares.
+  EXPECT_FALSE(core::explicitShareGate(
+      notif(RegistryNotificationKind::Remove, true, false, true, top)));
+}
+
+// Defect 1, end to end at the app seam: hidden creation → no session;
+// the later Show (Update) shares the window; already-shared Updates are
+// NOT re-shared (idempotency; the manager's own Update policy owns the
+// session); minimize/restore go through the manager's pause/resume,
+// not a re-share.
+TEST(CapturePipeline, HiddenThenVisibleWindowIsSharedOnUpdate) {
+  Fixture fx;
+  fx.start();
+  fx.reg.registerSession("sessA", 100);
+  // Created hidden: the Announce fires while invisible — no capture
+  // session (the client still receives the window announce — a video
+  // window with no frames before the fix).
+  const std::string id = createHiddenWin(fx.reg, *fx.mgr, "0x1", 100);
+  EXPECT_FALSE(fx.mgr->isShared(id));
+  EXPECT_EQ(fx.source.startCount(id), 0);
+  // Shown later (a Show event → an Update notification): the gate
+  // re-runs on the Update path and the window finally gets shared.
+  appShow(fx.reg, *fx.mgr, "0x1");
+  EXPECT_TRUE(fx.mgr->isShared(id));
+  EXPECT_EQ(fx.source.startCount(id), 1);
+  EXPECT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Running);
+  // Idempotency: a further state transition on the SHARED window is an
+  // Update the app gate skips (already shared) — the manager's own
+  // policy handles it; no second surface start.
+  appMinimize(fx.reg, *fx.mgr, "0x1");
+  EXPECT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Paused);
+  EXPECT_EQ(fx.source.startCount(id), 1);  // pause stops, does not restart
+  appRestore(fx.reg, *fx.mgr, "0x1");
+  EXPECT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Running);
+  EXPECT_EQ(fx.source.startCount(id), 2);  // the manager's resume, not a
+                                           // re-share
+  // A second hidden window in another session is independent: its
+  // Show shares it without touching the first window's session.
+  fx.reg.registerSession("sessB", 200);
+  const std::string id2 = createHiddenWin(fx.reg, *fx.mgr, "0x2", 200);
+  EXPECT_FALSE(fx.mgr->isShared(id2));
+  appShow(fx.reg, *fx.mgr, "0x2");
+  EXPECT_TRUE(fx.mgr->isShared(id2));
+  EXPECT_EQ(fx.source.startCount(id2), 1);
+  EXPECT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Running);
+}
+
+// Defect 2 (latent, verified read-only): WGC delivers frames only on
+// CONTENT CHANGE — a static window yields ZERO frames. The fix: the
+// manager applies the config's periodic frame-request policy to every
+// surface request (the WGC adapter realizes it as the dedicated-
+// thread forced-redraw cadence; RequestFrameAsync does not exist on
+// this platform generation — verified against the installed SDK 26100
+// projection AND the live 26H2 runtime, 2026-12-04).
+TEST(CapturePipeline, FrameRequestPolicyRidesTheSurfaceRequest) {
+  Fixture fx;
+  std::atomic<uint32_t> fps{30};
+  fx.config.fps_target_resolver = [&fps](const std::string&) {
+    return fps.load();
+  };
+  fx.start();
+  const std::string id = createWin(fx.reg, *fx.mgr, "0x1", 100);
+  EXPECT_EQ(fx.share(id), core::CaptureError::None);
+  auto geos = fx.source.startGeos(id);
+  ASSERT_EQ(geos.size(), 1u);
+  EXPECT_EQ(geos[0].frame_req_fps, 30u);  // the target at start time
+  EXPECT_TRUE(geos[0].frame_req_live);    // + the live re-query seam
+  // The client's frame_rate_request re-paces the RUNNING surface
+  // without a restart: the adapter polls the live callback on every
+  // cadence tick.
+  auto live = fx.source.lastFrameReqLive();
+  ASSERT_TRUE(live.has_value());
+  EXPECT_EQ(live->operator()(), 30u);
+  fps.store(10);
+  EXPECT_EQ(live->operator()(), 10u);  // re-paced, same surface
+  EXPECT_EQ(fx.source.startCount(id), 1);  // no restart
+  // The resumed surface carries the (re-read) policy too.
+  setMinimized(fx.reg, *fx.mgr, "0x1", true);
+  EXPECT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Paused);
+  setMinimized(fx.reg, *fx.mgr, "0x1", false);
+  EXPECT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Running);
+  geos = fx.source.startGeos(id);
+  ASSERT_EQ(geos.size(), 2u);
+  EXPECT_EQ(geos[1].frame_req_fps, 10u);  // the current target
+  EXPECT_TRUE(geos[1].frame_req_live);
+}
+
+// No resolver configured → event-driven only (frame_request_fps 0, no
+// live callback): the pre-HI-BOX-VIDEO-FIX behavior; every existing
+// test fixture (no resolver) exercises this default.
+TEST(CapturePipeline, FrameRequestPolicyAbsentIsEventDriven) {
+  Fixture fx;
+  fx.start();
+  const std::string id = createWin(fx.reg, *fx.mgr, "0x1", 100);
+  EXPECT_EQ(fx.share(id), core::CaptureError::None);
+  auto geos = fx.source.startGeos(id);
+  ASSERT_EQ(geos.size(), 1u);
+  EXPECT_EQ(geos[0].frame_req_fps, 0u);
+  EXPECT_FALSE(geos[0].frame_req_live);
+  EXPECT_FALSE(fx.source.lastFrameReqLive().has_value());
+}
+
+// Defect 3 (latent): resume-time surface-start failures were
+// metrics-only — invisible in the host log; the session stayed Paused
+// until the next transition with no trace. Now the manager reports the
+// failure through the encoded sink (the app layer logs the WARN event
+// capture.resume_failed — window identity + typed error token).
+TEST(CapturePipeline, ResumeSurfaceStartFailureIsReported) {
+  Fixture fx;
+  fx.start();
+  const std::string id = createWin(fx.reg, *fx.mgr, "0x1", 100);
+  EXPECT_EQ(fx.share(id), core::CaptureError::None);
+  EXPECT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Running);
+  EXPECT_EQ(fx.sink.resumeFailureCount(id), 0);
+  // Minimize: the manager pauses the session (default Pause policy).
+  setMinimized(fx.reg, *fx.mgr, "0x1", true);
+  EXPECT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Paused);
+  // The resume-time surface start FAILS (scripted adapter failure).
+  fx.source.scriptSourceClosedOnNextStart(id, 1);
+  setMinimized(fx.reg, *fx.mgr, "0x1", false);  // restore → resume path
+  // The failure is now REPORTED through the sink (previously silent).
+  EXPECT_EQ(fx.sink.resumeFailureCount(id), 1u);
+  EXPECT_EQ(fx.sink.lastResumeFailure(id), core::CaptureError::SourceClosed);
+  // The session stays Paused (the next restore transition retries) and
+  // the metrics count the error (as before).
+  EXPECT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Paused);
+  EXPECT_GE(fx.m(id).error_count, 1u);
+  // A later successful restore recovers — and reports nothing further.
+  setMinimized(fx.reg, *fx.mgr, "0x1", true);
+  setMinimized(fx.reg, *fx.mgr, "0x1", false);
+  EXPECT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Running);
+  EXPECT_EQ(fx.sink.resumeFailureCount(id), 1u);  // no duplicate report
 }

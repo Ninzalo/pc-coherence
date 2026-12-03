@@ -55,6 +55,21 @@ class IEncodedFrameConsumer {
   // released; idempotent. A sink with no per-window state ignores it
   // (default no-op) — existing sinks are unaffected.
   virtual void onWindowReleased(const std::string& window_id) {}
+  // HI-BOX-VIDEO-FIX (H-MEDIA): the manager's minimize-resume path
+  // (capture_session_manager.cpp, need_resume) FAILED to start the
+  // surface. The session stays Paused (the next restore transition
+  // retries); before this hook that failure was metrics-only —
+  // invisible in the host log. A registry notification has no return
+  // channel, so the manager reports it through the encoded sink here
+  // (the same unlock-before-callback channel as onEncoderError). The
+  // app layer surfaces it as the structured WARN event
+  // capture.resume_failed (window identity + typed error token —
+  // capture.share_failed conventions). `error` is the typed start
+  // failure (e.g. ConsentRequired, SourceClosed, InternalError). A
+  // sink without a logging need ignores it (default no-op) — existing
+  // sinks are unaffected (the RW-H-023 onWindowReleased pattern).
+  virtual void onSurfaceResumeFailed(const std::string& window_id,
+                                     CaptureError error) {}
 };
 
 // Portable video encoder seam — ONE INSTANCE PER CAPTURE SESSION

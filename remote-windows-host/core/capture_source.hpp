@@ -3,6 +3,7 @@
 #define RWH_CORE_CAPTURE_SOURCE_HPP
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -75,6 +76,26 @@ struct CaptureSurfaceRequest {
   uint32_t width_px = 0;   // expected client-area size, physical pixels
   uint32_t height_px = 0;
   uint32_t dpi_scale_percent = 100;
+  // HI-BOX-VIDEO-FIX (H-MEDIA): the PERIODIC FRAME-REQUEST CADENCE for
+  // STATIC content (frames/second). WGC delivers frames only on
+  // CONTENT CHANGE — a static/idle window yields ZERO frames even with
+  // a running surface (live evidence: every announced window measured
+  // 0.000000 fps). 0 = event-driven only (no periodic request; the
+  // pre-HI-BOX-VIDEO-FIX behavior). The adapter realizes the periodic
+  // request in its own way (the Win32 WGC adapter: a periodic
+  // client-area invalidation of the captured window at this rate —
+  // the public RequestFrameAsync API was removed in the 2026 SDK/OS
+  // rework, verified 2026-12-04 against the installed SDK 26100
+  // projection, the legacy ABI headers, the WGC interop header, and
+  // the live 26H2 runtime). Content-change delivery is unaffected
+  // (frames on change still arrive on top).
+  uint32_t frame_request_fps = 0;
+  // Optional LIVE cadence: returns the window's current target (0 =
+  // paused; above the adapter cap the adapter clamps). The client's
+  // frame_rate_request re-paces a running surface WITHOUT a restart
+  // (the adapter consults it on every tick). Null = the static value
+  // above is fixed for the surface's lifetime.
+  std::function<uint32_t()> frame_request_fps_live = nullptr;
 };
 
 // Portable capture-source seam (FR-03). One adapter instance may run

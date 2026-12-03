@@ -135,6 +135,10 @@ class WgcCaptureSource : public core::ICaptureSurfaceSource {
     uint64_t copy_failures = 0;       // staging create / copy / map failure
     uint64_t emitted = 0;             // onCapturedFrame() invoked
     uint64_t handler_errors = 0;      // exceptions in the frame handler
+    uint64_t frame_requests = 0;      // HI-BOX-VIDEO-FIX: periodic
+                                      // static-content frame requests
+                                      // fired by the redraw cadence
+                                      // (0 when no cadence configured)
   };
   // Returns false when no (live) surface exists for window_id.
   bool frameStats(const std::string& window_id, FrameStats& out) const;

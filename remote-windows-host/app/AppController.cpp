@@ -346,11 +346,29 @@ class ProductionWindowSink : public win32::WindowSourceSink {
       // RW-H-017: emit the window lifecycle to paired clients (the
       // capture path above is unchanged).
       if (emitter) emitter->onNotification(n);
-      if ((n.kind == core::RegistryNotificationKind::Announce ||
-           n.kind == core::RegistryNotificationKind::Reannounce) &&
-          !n.record.app_session_id.empty() && n.record.visible &&
-          !n.record.minimized &&
-          core::requiresOwnCaptureSurface(n.record)) {
+      // HI-BOX-VIDEO-FIX (H-MEDIA): the explicit share gate (the single
+      // testable decision, core::explicitShareGate) now covers the
+      // UPDATE path too — a window created hidden or minimized is
+      // announced to the client WITHOUT a capture session (the gate
+      // was false at Announce time), and the later hidden→visible /
+      // minimize→restore transition must share it. Before this fix the
+      // gate ran only on Announce/Reannounce and was never re-run on a
+      // visibility transition, so such a window stayed unshared forever
+      // (permanently blank video window on the client, zero capture
+      // events in the log — the UGREEN-NAS pattern). The transition
+      // arrives as an Update notification on BOTH delivery paths:
+      // event-driven (Win32WindowSource SHOW/HIDE/STATECHANGE/
+      // LOCATIONCHANGE state refresh) and the ~2 s reconciliation scan
+      // (Win32WindowSource::Impl::RunScanCadence → registry
+      // reconcile → this same loop), so one hook covers both.
+      // The Announce/Reannounce behavior is unchanged (idempotent
+      // re-assert through the manager's startSession early return);
+      // the Update path additionally requires "not yet shared" so the
+      // manager's own Update policy (pause/resume/recreate, including
+      // its bounded recreation attempts) is never shadowed.
+      if (core::explicitShareGate(n) &&
+          (n.kind != core::RegistryNotificationKind::Update ||
+           !capture_mgr->isShared(n.record.window_id))) {
         // Explicit share of the anchor (and any session-associated
         // independent top-level). Idempotent: re-asserts the session.
         const core::CaptureError ce = capture_mgr->shareWindow(n.record);
@@ -577,10 +595,60 @@ int AppController::runGui(const Options& opts) {
   core::FrameRateService fps_service(&window_registry);
   app::LatestFrameStore frame_store;
   frame_store.setFpsPacer(&fps_service);
+  // HI-BOX-VIDEO-FIX (H-MEDIA, Fix 3): the app-layer encoded sink —
+  // forwards EVERYTHING to the real sink (LatestFrameStore) unchanged,
+  // but surfaces the manager's resume-time surface-start failure
+  // (core::IEncodedFrameConsumer::onSurfaceResumeFailed — the
+  // capture_session_manager.cpp need_resume path, previously
+  // metrics-only and invisible in the host log) as the structured WARN
+  // event capture.resume_failed (window identity + typed error token;
+  // the capture.share_failed conventions). Declared before
+  // capture_mgr so it outlives the manager that references it.
+  struct ResumeFailureSink : core::IEncodedFrameConsumer {
+    core::IEncodedFrameConsumer* inner;
+    app::Logger* log;
+    void onEncodedFrame(const core::EncodedFrame& f) override {
+      inner->onEncodedFrame(f);
+    }
+    void onEncoderError(const std::string& window_id,
+                        const std::string& reason) override {
+      inner->onEncoderError(window_id, reason);
+    }
+    void onWindowReleased(const std::string& window_id) override {
+      inner->onWindowReleased(window_id);
+    }
+    void onSurfaceResumeFailed(const std::string& window_id,
+                               core::CaptureError error) override {
+      if (log) {
+        log->write(app::LogLevel::Warn, "capture.resume_failed",
+                   {{"window", window_id},
+                    {"reason", captureErrorToken(error)}});
+      }
+      inner->onSurfaceResumeFailed(window_id, error);
+    }
+  } resume_log_sink{&frame_store, &log};
   win32::WgcCaptureSource capture_source;
   app::PacedMfH264EncoderFactory encoder_factory;
+  // HI-BOX-VIDEO-FIX (H-MEDIA, Fix 2): the periodic static-content
+  // frame-request cadence (the WGC adapter realizes it as a periodic
+  // client-area invalidation of the captured window — the public
+  // RequestFrameAsync API was removed in the 2026 SDK/OS rework). The
+  // cadence follows the window's frame-rate target (FR-06, RW-H-021):
+  // a client frame_rate_request re-paces a running surface live
+  // (the adapter re-queries this on every tick; the adapter clamps
+  // targets above 60 to 60, the display-refresh ceiling). A window
+  // with NO pacer entry yet — freshly shared, zero delivered frames,
+  // exactly the static-window defect — has targetFps()==0 "no info
+  // yet", mapped here to the default 60 so the cadence actually
+  // starts; an explicit client pause (entry exists, target 0) stays
+  // off (event-driven only).
+  core::CaptureManagerConfig capture_cfg;
+  capture_cfg.fps_target_resolver = [&fps_service](const std::string& id) {
+    if (fps_service.hasPacerEntry(id)) return fps_service.targetFps(id);
+    return 60u;  // default periodic cadence (no policy info yet)
+  };
   core::CaptureSessionManager capture_mgr(capture_source, encoder_factory,
-                                          frame_store);
+                                          resume_log_sink, capture_cfg);
   // RW-H-018 (FR-05 host): paired-client INPUT routing. The portable
   // router (core/input_router.hpp) resolves the event's window_id to
   // the live HWND via the window registry, maps the client-space

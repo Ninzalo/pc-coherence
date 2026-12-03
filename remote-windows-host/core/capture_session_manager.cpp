@@ -96,6 +96,25 @@ bool CaptureSessionManager::geometryChanged(const Session& s,
          rec.dpi_scale_percent != s.dpi;
 }
 
+// HI-BOX-VIDEO-FIX (H-MEDIA): apply the config's periodic frame-request
+// policy to a surface request. No resolver -> event-driven only
+// (frame_request_fps stays 0; pre-fix behavior). With a resolver: the
+// static value is the target at request time, and the LIVE callback
+// re-queries it on every adapter tick so a client frame_rate_request
+// re-paces a running surface without a restart (0 = paused).
+static void applyFrameRequestPolicy(const CaptureManagerConfig& cfg,
+                                    const std::string& window_id,
+                                    CaptureSurfaceRequest& req) {
+  req.frame_request_fps = 0;
+  req.frame_request_fps_live = nullptr;
+  if (!cfg.fps_target_resolver) return;
+  auto res = cfg.fps_target_resolver;
+  req.frame_request_fps = res(window_id);
+  req.frame_request_fps_live = [res, window_id]() -> uint32_t {
+    return res(window_id);
+  };
+}
+
 // Mark the session stopped, signal the worker, clear its queue. Internal
 // state only (no adapter/encoder calls) — the manager lock is held by
 // the caller in every use.
@@ -434,6 +453,11 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
     req.width_px = record.width_px;
     req.height_px = record.height_px;
     req.dpi_scale_percent = record.dpi_scale_percent;
+    // HI-BOX-VIDEO-FIX (H-MEDIA): static-content frame-request cadence
+    // (the adapter requests frames at this rate even when the window
+    // content does not change — a static window must keep producing
+    // frames, not just the initial composite).
+    applyFrameRequestPolicy(impl_->config, record.window_id, req);
     err = impl_->source.startSurface(req, *this);
   }
 
@@ -652,11 +676,17 @@ void CaptureSessionManager::onRegistryNotification(const RegistryNotification& n
         req.width_px = it->second->width_px;
         req.height_px = it->second->height_px;
         req.dpi_scale_percent = it->second->dpi;
+        // HI-BOX-VIDEO-FIX (H-MEDIA): the resumed surface carries the
+        // same static-content frame-request policy (re-read live — the
+        // client's target may have changed while the window was
+        // minimized).
+        applyFrameRequestPolicy(impl_->config, it->second->window_id, req);
       }
     }
     CaptureError err = CaptureError::None;
     if (do_start) err = impl_->source.startSurface(req, *this);
     IVideoEncoder* enc = nullptr;
+    bool resume_failed = false;
     {
       std::lock_guard<std::mutex> mu(impl_->mu);
       auto it = impl_->sessions.find(rec.window_id);
@@ -677,7 +707,20 @@ void CaptureSessionManager::onRegistryNotification(const RegistryNotification& n
         enc = s.encoder.get();
       } else {
         s.metrics.error_count++;  // stays Paused; the next restore retry
+        // HI-BOX-VIDEO-FIX (H-MEDIA): this failure used to be
+        // metrics-only — invisible in the host log. Report it to the
+        // encoded sink (the app layer logs the WARN event
+        // capture.resume_failed with the window identity + typed error
+        // token); the session stays Paused and the next restore
+        // transition retries.
+        resume_failed = true;
       }
+    }
+    if (resume_failed) {
+      // Unlock-before-callback (the sink may take its own locks; it
+      // never re-enters the manager in production — the app-layer
+      // logging sink writes the structured log line only).
+      impl_->encoded_sink.onSurfaceResumeFailed(rec.window_id, err);
     }
     if (enc) enc->requestKeyframe();  // outside the lock
   }

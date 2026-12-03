@@ -144,6 +144,11 @@ uint32_t FrameRateService::targetFps(const std::string& window_id) const {
   return it->second.target_fps;
 }
 
+bool FrameRateService::hasPacerEntry(const std::string& window_id) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return windows_.find(window_id) != windows_.end();
+}
+
 bool FrameRateService::isKnown(const std::string& window_id) const {
   return registry_ && registry_->find(window_id).has_value();
 }

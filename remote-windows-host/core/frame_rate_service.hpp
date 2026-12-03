@@ -154,6 +154,15 @@ class FrameRateService {
   // registered-but-unset window; 0 for an unregistered window).
   uint32_t targetFps(const std::string& window_id) const;
 
+  // HI-BOX-VIDEO-FIX (H-MEDIA): true when a pacer entry exists for
+  // window_id (the window was registered or already produced an AU).
+  // Distinguishes "no policy info yet" (targetFps()==0 for a freshly
+  // shared window that has delivered zero frames — the periodic
+  // frame-request cadence maps this to the default) from an explicit
+  // client pause (an entry exists with target 0 — the cadence stays
+  // off).
+  bool hasPacerEntry(const std::string& window_id) const;
+
   // True when window_id resolves against the live registry (the
   // "known window" check behind the typed not_found).
   bool isKnown(const std::string& window_id) const;

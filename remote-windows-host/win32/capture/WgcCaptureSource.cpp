@@ -62,6 +62,26 @@
 //     → IAsyncOperation<AppCapabilityAccessStatus>; polled via
 //     IAsyncInfo::Status() with a bounded 2 s deadline (the OS prompt
 //     is a USER ACTION — never a hang), then GetResults().
+//   * Static-content frame request (HI-BOX-VIDEO-FIX, verified
+//     2026-12-04): WGC is EVENT-DRIVEN — a window whose content does
+//     not change produces ZERO frames (live run evidence: every
+//     announced window measured 0.000000 fps; the client saw a
+//     permanently blank video window). The public on-demand
+//     frame-request API (RequestFrameAsync) DOES NOT EXIST on this
+//     platform generation: verified absent in SDK 10.0.26100.0's
+//     installed projection (winrt/impl/windows.graphics.capture.1.h,
+//     winrt/impl/windows.graphics.capture.2.h, cppwinrt
+//     winrt/windows.graphics.capture.h, um/
+//     Windows.Graphics.Capture.Interop.h) AND absent from the live OS
+//     (build 26300) WinRT class reflection. The verified mechanism to
+//     make WGC emit a fresh composite for a STATIC window is a
+//     periodic forced redraw of the captured window —
+//     RedrawWindow(hwnd, NULL, NULL, RDW_UPDATENOW|RDW_ERASE) — run
+//     from a DEDICATED cadence thread at the window's target frame
+//     rate (session-0 quirk: SetTimer(NULL,...) on a WinRT hook thread
+//     never ticks; a dedicated thread is required). Content-change
+//     delivery is unaffected (FrameArrived still fires on change; the
+//     cadence only adds frames when the window is static).
 
 #include "win32/capture/WgcCaptureSource.hpp"
 
@@ -71,6 +91,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -206,6 +227,17 @@ struct WgcCaptureSource::Surface {
   std::atomic<uint64_t> copy_failures{0};
   std::atomic<uint64_t> emitted{0};
   std::atomic<uint64_t> handler_errors{0};
+  // HI-BOX-VIDEO-FIX (H-MEDIA): static-content frame-request cadence.
+  // The periodic forced-redraw tick (see the file-header note):
+  // fps_live returns the window's CURRENT target frame rate (0 =
+  // paused / event-driven only; the manager wires the frame-rate
+  // service, so a client frame_rate_request re-paces the running
+  // surface live). Null = no cadence (event-driven only — the
+  // pre-HI-BOX-VIDEO-FIX behavior). frame_requests counts the ticks
+  // fired (diagnostics; 0 when no cadence is configured).
+  std::function<uint32_t()> fps_live = nullptr;
+  std::thread cadence;
+  std::atomic<uint64_t> frame_requests{0};
   std::atomic<bool> stopping{false};
   std::atomic<bool> reported{false};
   std::atomic<bool> start_done{false};
@@ -582,13 +614,59 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
   diagLog("start", s.window_id.c_str(), extra.c_str(), monotonicUs());
 
   if (err == core::CaptureError::None && !s.stopping.load()) {
+    // HI-BOX-VIDEO-FIX (H-MEDIA): the static-content frame-request
+    // cadence. WGC delivers frames only on CONTENT CHANGE — a static
+    // window would otherwise yield zero frames. The dedicated thread
+    // (session-0: SetTimer(NULL,...) on a WinRT thread never ticks)
+    // forces a synchronous client-area redraw of the captured window
+    // at the target rate; WGC then emits a fresh composite per redraw
+    // (FrameArrived — the normal path). fps_live is re-queried every
+    // tick, so a client frame_rate_request re-paces the RUNNING
+    // surface without a restart (0 = paused: the thread stays alive,
+    // re-checking at 100 Hz, until stop).
+    if (!s.stopping.load()) {
+      s.cadence = std::thread([&s] {
+        for (;;) {
+          uint32_t fps = 0;
+          if (s.fps_live) {
+            try {
+              fps = s.fps_live();
+            } catch (...) {
+              fps = 0;  // resolver fault → event-driven this tick
+            }
+          }
+          if (fps == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (s.stopping.load()) break;
+            continue;
+          }
+          if (fps > 60u) fps = 60u;  // display-refresh ceiling
+          const auto step = std::chrono::microseconds(1000000u / fps);
+          const auto t0 = std::chrono::steady_clock::now();
+          s.frame_requests.fetch_add(1);
+          // RDW_UPDATENOW|RDW_ERASE: synchronous invalidate + redraw
+          // without waiting for the message queue; a no-op (FALSE) on
+          // a hidden/vanished window — harmless, the surface dies via
+          // the null-frame threshold / registry destroy news.
+          RedrawWindow(s.hwnd, nullptr, nullptr,
+                       RDW_UPDATENOW | RDW_ERASE);
+          const auto elapsed = std::chrono::steady_clock::now() - t0;
+          if (elapsed >= step) continue;  // the redraw ate the budget
+          std::this_thread::sleep_for(step - elapsed);
+          if (s.stopping.load()) break;
+        }
+      });
+    }
     std::unique_lock<std::mutex> lk(s.stop_mu);
     s.stop_cv.wait(lk, [&s] { return s.stopping.load(); });
   }
 
-  // Teardown — see the Surface declaration-order contract. Wait for an
-  // in-flight frame copy (frame_mu), then revoke the frame event, then
-  // close session + pool in order, then release the COM objects.
+  // Teardown — see the Surface declaration-order contract. Join the
+  // cadence thread FIRST (its RedrawWindow calls must not race session
+  // teardown or window destruction), wait for an in-flight frame copy
+  // (frame_mu), then revoke the frame event, then close session + pool
+  // in order, then release the COM objects.
+  if (s.cadence.joinable()) s.cadence.join();
   {
     std::lock_guard<std::mutex> lk(s.frame_mu);
   }
@@ -621,11 +699,11 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
   // Structured stop line: the full per-stage counter table (counts only
   // — the first zero-count stage locates where frame flow stopped).
   {
-    char line[256];
+    char line[352];
     std::snprintf(line, sizeof(line),
                   "err=%s size=%lux%lu arrived=%llu wait_ok=%llu null=%lu "
                   "size_skip=%llu qi_fail=%llu copy_fail=%llu emitted=%llu "
-                  "handler_err=%llu",
+                  "handler_err=%llu frame_req=%llu",
                   errorToken(s.start_err),
                   static_cast<unsigned long>(s.max_w),
                   static_cast<unsigned long>(s.max_h),
@@ -636,7 +714,8 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
                   static_cast<unsigned long long>(s.qi_failures.load()),
                   static_cast<unsigned long long>(s.copy_failures.load()),
                   static_cast<unsigned long long>(s.emitted.load()),
-                  static_cast<unsigned long long>(s.handler_errors.load()));
+                  static_cast<unsigned long long>(s.handler_errors.load()),
+                  static_cast<unsigned long long>(s.frame_requests.load()));
     diagLog("stop", s.window_id.c_str(), line, monotonicUs());
   }
   ::CoUninitialize();
@@ -668,6 +747,19 @@ core::CaptureError WgcCaptureSource::startSurface(
   surface->max_w = req.width_px;
   surface->max_h = req.height_px;
   surface->consumer = &consumer;
+  // HI-BOX-VIDEO-FIX (H-MEDIA): the static-content frame-request
+  // cadence (the dedicated-thread forced-redraw tick). The live
+  // callback re-queries the frame-rate service every tick; a request
+  // that carries only the static value (no live callback) gets a
+  // fixed-rate fallback.
+  {
+    std::function<uint32_t()> fps_fn = req.frame_request_fps_live;
+    if (!fps_fn && req.frame_request_fps > 0) {
+      const uint32_t fixed = req.frame_request_fps;
+      fps_fn = [fixed]() -> uint32_t { return fixed; };
+    }
+    surface->fps_live = std::move(fps_fn);
+  }
   Surface* raw = surface.get();
 
   std::unique_ptr<Surface> retired;
@@ -758,6 +850,7 @@ bool WgcCaptureSource::frameStats(const std::string& window_id,
   out.copy_failures = s.copy_failures.load();
   out.emitted = s.emitted.load();
   out.handler_errors = s.handler_errors.load();
+  out.frame_requests = s.frame_requests.load();
   return true;
 }
 

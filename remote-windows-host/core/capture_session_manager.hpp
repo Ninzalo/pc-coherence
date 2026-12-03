@@ -5,6 +5,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -125,7 +126,47 @@ struct CaptureManagerConfig {
   // Max adapter-surface recreation attempts after a SourceClosed before
   // the session stays Ended (a later registry notification can retry).
   uint32_t max_recreate_attempts = 3;
+  // HI-BOX-VIDEO-FIX (H-MEDIA): optional per-window periodic frame-
+  // REQUEST target resolver (the app wires the FrameRateService).
+  // Returns the window's active frame-rate target for the static-
+  // content frame-request cadence carried in
+  // CaptureSurfaceRequest::frame_request_fps (0 = paused / event-
+  // driven only). Null = no resolver (static event-driven capture —
+  // the pre-HI-BOX-VIDEO-FIX behavior; test fakes are unaffected).
+  std::function<uint32_t(const std::string&)> fps_target_resolver = nullptr;
 };
+
+// HI-BOX-VIDEO-FIX (H-MEDIA): the EXPLICIT-SHARE GATE — the single
+// testable decision behind the app layer's shareWindow() attempts
+// (app/AppController.cpp ProductionWindowSink). True for the registry
+// notifications that should trigger an explicit share attempt:
+//   * Announce / Reannounce — the first-sight path (unchanged from the
+//     pre-HI-BOX-VIDEO-FIX gate: session-correlated, visible, not
+//     minimized, independently rendered);
+//   * Update — visibility/state transitions. A window created hidden
+//     or minimized is announced to the client WITHOUT a capture
+//     session (the gate was false at Announce time — the announce
+//     carries no visibility gate, so the client creates a video window
+//     for it); the later hidden→visible or minimize→restore transition
+//     (event-driven, or a ~2 s reconciliation scan correcting a missed
+//     event) must re-run the gate so the window finally gets shared
+//     (the UGREEN-NAS pattern: announced hidden, shown later,
+//     permanently blank on the client, zero capture events in the log).
+// The manager's own Update policy (pause/resume/recreate, including
+// its bounded recreation) is untouched: the app layer additionally
+// skips the Update share for windows that already have a session
+// (isShared), so this gate never shadows it. shareWindow() itself
+// stays idempotent for already-shared windows (startSession early
+// return on unchanged geometry).
+inline bool explicitShareGate(const RegistryNotification& n) {
+  if (n.kind != RegistryNotificationKind::Announce &&
+      n.kind != RegistryNotificationKind::Reannounce &&
+      n.kind != RegistryNotificationKind::Update)
+    return false;
+  const WindowRecord& r = n.record;
+  return !r.app_session_id.empty() && r.visible && !r.minimized &&
+         requiresOwnCaptureSurface(r);
+}
 
 class CaptureSessionManager : public IFrameConsumer {
  public:
