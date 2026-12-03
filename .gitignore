@@ -3,6 +3,7 @@
 
 # Builds
 build/
+build-release/
 out/
 *.build/
 .build/

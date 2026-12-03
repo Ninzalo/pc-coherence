@@ -2,7 +2,7 @@
 # Allow-listed actions only; exact-SHA builds; machine-readable report lines
 # "RWH key=value". No arbitrary command execution.
 param(
-  [Parameter(Mandatory)][ValidateSet('status','prepare','build','unit-tests','selftest','probe-tray','clean')][string]$Action,
+  [Parameter(Mandatory)][ValidateSet('status','prepare','build','unit-tests','selftest','probe-tray','package','clean')][string]$Action,
   [string]$Sha
 )
 $ErrorActionPreference = 'Stop'
@@ -52,7 +52,7 @@ function load-vs-env {
 }
 
 if ($Sha -ne '' -and $Sha -notmatch '^[0-9a-f]{40}$') { die 'sha_rejected' }
-if (($Action -eq 'build' -or $Action -eq 'unit-tests' -or $Action -eq 'selftest' -or $Action -eq 'probe-tray') -and -not (Test-Path $proj)) { die 'not_prepared' }
+if (($Action -eq 'build' -or $Action -eq 'unit-tests' -or $Action -eq 'selftest' -or $Action -eq 'probe-tray' -or $Action -eq 'package') -and -not (Test-Path $proj)) { die 'not_prepared' }
 
 # --- Global action watchdog (added 2026-11-25 after a live hang) --------
 # A step that blocks indefinitely (observed: a test whose ShellExecuteExW
@@ -154,6 +154,50 @@ switch ($Action) {
     emit 'selftest_exit' $rc
     if ($rc -eq 0) { emit 'status' 'selftest_ok'; exit 0 }
     else { emit 'status' 'selftest_failed'; exit $rc }
+  }
+  'package' {
+    # Deterministic release staging (plan 18.4/18.5, T15 Stage-11):
+    # stage the built rwh-host.exe + the checkout docs into
+    # C:\rwh\release\<sha>\ and emit a SHA256 manifest. Fixed paths
+    # only (derived from the prepared checkout + its 40-hex SHA,
+    # already validated above) — no user-supplied string reaches any
+    # command. No package_ok line is ever emitted unless every staged
+    # file is present and hashed.
+    $actual = git -C $src rev-parse HEAD
+    emit 'sha' $actual
+    $stage = "$root\release\$actual"
+    try {
+      # (1) staging dir: exactly this path, removed if it exists.
+      if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+      New-Item -ItemType Directory -Force -Path $stage | Out-Null
+      # (2) the built exe (fixed path under the runner build dir —
+      # the single-config Ninja generator emits it at the build root,
+      # the same path the selftest action executes) + the checkout docs.
+      $sources = @(
+        @((Join-Path $build 'rwh-host.exe'), 'rwh-host.exe'),
+        @("$proj\README.md", 'README.md'),
+        @("$proj\docs\SECURITY.md", 'SECURITY.md'),
+        @("$proj\docs\TROUBLESHOOTING.md", 'TROUBLESHOOTING.md'),
+        @("$proj\docs\RELEASE_NOTES.md", 'RELEASE_NOTES.md')
+      )
+      foreach ($s in $sources) {
+        if (-not (Test-Path $s[0])) { throw "missing source file: $($s[0])" }
+        Copy-Item $s[0] (Join-Path $stage $s[1]) -Force
+      }
+      # (3)+(4) SHA256 of every staged file, one line per file sorted
+      # by filename.
+      emit 'status' 'package_ok'
+      emit 'artifact_dir' $stage
+      Get-ChildItem $stage -File | Sort-Object Name | ForEach-Object {
+        $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+        emit 'artifact' ("{0} sha256={1}" -f $_.Name, $h)
+      }
+    } catch {
+      emit 'status' 'package_failed'
+      emit 'reason' $_.Exception.Message
+      exit 2
+    }
+    exit 0
   }
   'probe-tray' {
     # Window-creation diagnostic (tools/probe/probe-tray.cpp from the
