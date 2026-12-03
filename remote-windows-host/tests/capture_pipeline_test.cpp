@@ -829,6 +829,16 @@ TEST(CapturePipeline, SourceClosedIsolatesSessionsAndRecreates) {
             static_cast<int>(b_before));  // B's encoder untouched
 
   // A delivers again after the recreation.
+  // FLAKE-CAP regression pin: this bounded wait is the assertion that
+  // caught the session-worker LOST-WAKEUP race (a worker_cv notify
+  // issued without holding worker_mu could land in the waiter's
+  // predicate-check -> futex-block window and leave A's recreated
+  // worker asleep forever with the frame already queued — the 5 s
+  // timeout below is the hang/failure detector, not a sleep). Fixed
+  // in production (CaptureSessionManager::notifyWorker,
+  // core/capture_session_manager.cpp) — the test itself needed no
+  // change: the persistent fact (A delivers again) is asserted
+  // exactly as before.
   fx.source.emit(frame(idA, 2, 2));
   ASSERT_TRUE(waitFor([&] {
     return fx.mgr->metrics(idA).frames_delivered >= 2;

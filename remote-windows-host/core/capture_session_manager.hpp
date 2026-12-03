@@ -190,6 +190,14 @@ class CaptureSessionManager : public IFrameConsumer {
   // Join the worker and release the encoder. teardown_mu held; the
   // manager lock is NOT held (the worker's last callbacks take it).
   static void joinAndRelease(Session& s);
+  // Wake the session's worker. worker_cv is waited on with worker_mu
+  // held, so the notify must hold worker_mu as well: a notify issued
+  // without it can land in the waiter's predicate-check -> futex-block
+  // window (a lost wakeup) and leave the worker asleep forever with
+  // frames already queued (FLAKE-CAP root cause). Fixed lock order:
+  // impl_->mu -> worker_mu -> gate.mu_ (no path may hold worker_mu
+  // while acquiring impl_->mu).
+  static void notifyWorker(Session& s);
   // True when `rec`'s geometry differs from the session's (size or dpi
   // scale — position is not part of the capture surface).
   static bool geometryChanged(const Session& s, const WindowRecord& rec);

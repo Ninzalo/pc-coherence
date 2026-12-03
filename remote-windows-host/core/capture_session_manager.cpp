@@ -107,17 +107,17 @@ void CaptureSessionManager::stopSessionLocked(Session& s,
     s.metrics.state = next;
     s.stop_worker.store(true);
     s.gate.discard();
-    s.worker_cv.notify_all();
+    notifyWorker(s);
   } else if (s.state == CaptureSessionState::Ended && !s.worker_joined) {
     // Worker may still be draining after a SourceClosed; stop it.
     s.stop_worker.store(true);
     s.gate.discard();
-    s.worker_cv.notify_all();
+    notifyWorker(s);
   }
 }
 
-// Join the worker and release the encoder. teardown_mu held; the manager
-// lock is NOT held (the worker's last callbacks take it).
+// Join the worker and release the encoder. teardown_mu held; the
+// manager lock is NOT held (the worker's last callbacks take it).
 void CaptureSessionManager::joinAndRelease(Session& s) {
   if (s.worker.joinable() && !s.worker_joined) s.worker.join();
   s.worker_joined = true;
@@ -125,6 +125,21 @@ void CaptureSessionManager::joinAndRelease(Session& s) {
     s.encoder->stop();
     s.encoder.reset();
   }
+}
+
+// FLAKE-CAP: the worker waits on worker_cv with worker_mu held
+// (predicate: stop_worker || gate.depth() > 0). A condition-variable
+// wakeup can be lost only in the window between the waiter's
+// predicate evaluation and its actual futex block; holding worker_mu
+// across the notify makes that window unreachable — the producer either
+// changes the state before the predicate runs (predicate sees it and
+// does not block) or the notify waits for worker_mu until the waiter
+// atomically blocks. The state change itself (stop_worker / gate)
+// stays under the manager lock; only the notify moves under worker_mu.
+// See the class comment for the fixed lock order.
+void CaptureSessionManager::notifyWorker(Session& s) {
+  std::lock_guard<std::mutex> lk(s.worker_mu);
+  s.worker_cv.notify_all();
 }
 
 // ---------------------------------------------------------------- queries
@@ -200,7 +215,7 @@ CaptureError CaptureSessionManager::unshareWindow(const std::string& window_id) 
     it->second->metrics.state = CaptureSessionState::Inactive;
     it->second->stop_worker.store(true);
     it->second->gate.discard();
-    it->second->worker_cv.notify_all();
+    notifyWorker(*it->second);
   }
   // Adapter call outside the manager lock (the adapter's stop path may
   // fire onSourceError, which takes the lock). Idempotent by contract
@@ -270,7 +285,7 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
       // worker still running.
       s->stop_worker.store(true);
       s->gate.discard();
-      s->worker_cv.notify_all();
+      notifyWorker(*s);
     }
   }
 
@@ -379,8 +394,13 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
         if (s->stop_worker.load()) break;
         if (s->fps_active.load()) {
           bool pass;
-          std::lock_guard<std::mutex> lk(s->worker_mu);
-          pass = s->fps_gate.mayCapture(monotonicUs());
+          // FLAKE-CAP lock order: release worker_mu BEFORE taking the
+          // manager lock (the notify paths take impl_->mu -> worker_mu;
+          // nesting the other way would invert the order).
+          {
+            std::lock_guard<std::mutex> lk(s->worker_mu);
+            pass = s->fps_gate.mayCapture(monotonicUs());
+          }
           if (!pass) {
             std::lock_guard<std::mutex> mu(impl_->mu);
             auto it = impl_->sessions.find(s->window_id);
@@ -436,7 +456,7 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
         s->metrics.state = CaptureSessionState::Inactive;
         s->stop_worker.store(true);
         s->gate.discard();
-        s->worker_cv.notify_all();
+        notifyWorker(*s);
         failed_hard = true;
       }
     } else if (start_surface) {
@@ -677,7 +697,7 @@ void CaptureSessionManager::onCapturedFrame(const CapturedFrame& frame) {
   const uint64_t drops_before = s.gate.droppedCount();
   s.gate.submit(frame);
   s.metrics.frames_dropped += s.gate.droppedCount() - drops_before;
-  s.worker_cv.notify_all();
+  notifyWorker(s);
 }
 
 void CaptureSessionManager::onSourceError(const std::string& window_id,
@@ -704,7 +724,7 @@ void CaptureSessionManager::onSourceError(const std::string& window_id,
       s.metrics.state = CaptureSessionState::Ended;
       s.stop_worker.store(true);
       s.gate.discard();
-      s.worker_cv.notify_all();
+      notifyWorker(s);
       if (s.recreate_attempts < cfg.max_recreate_attempts) {
         s.recreate_attempts++;
         restart = true;
@@ -730,7 +750,7 @@ void CaptureSessionManager::onSourceError(const std::string& window_id,
       s.metrics.state = CaptureSessionState::Ended;
       s.stop_worker.store(true);
       s.gate.discard();
-      s.worker_cv.notify_all();
+      notifyWorker(s);
     }
   }
   if (restart) startSession(restart_rec, auto_shared, nowUs());
