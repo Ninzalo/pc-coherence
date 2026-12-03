@@ -7,9 +7,11 @@ tree); docs-only — no code, protocol, or build change: protocol sha256
 `e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`
 UNCHANGED in both trees (canonical + this tree's pinned snapshot);
 **MERGED (FF) to main — docs-only, same change as this record** (same
-branch / integration flow as the host entry; the verbatim
-record-commit SHA is cited in the follow-up SHA-citation commit, and
-the integration merge record quotes the final main head; the merged
+branch / integration flow as the host entry; record commit @
+`04e320656f8bcf4200dba32c2cd3833cc9063a42` — this entry +
+`USER-ACTIONS.md` + the minor reconciles; the follow-up commit is the
+SHA-citation commit, the branch head the FF-merge lands on main; the
+integration merge record quotes the final main head; the merged
 revision changes no build input, so every baseline below stands at the
 merged revision)):
 **T15 Stage-11 release — v0.1.0 FINAL RELEASE-ACCEPTANCE (agent

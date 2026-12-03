@@ -9,10 +9,13 @@ e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
 UNCHANGED in both trees (the client pinned snapshot matches
 byte-for-byte); **MERGED (FF) to main — docs-only, same change as this
 record** (the separate integration child reviews + FF-merges branch
-`agent/ORCH/T15-final-acceptance`; the verbatim record-commit SHA is
-cited in the follow-up SHA-citation commit, and the integration merge
-record quotes the final main head; the merged revision changes no
-build input, so every baseline below stands at the merged revision)):
+`agent/ORCH/T15-final-acceptance`; record commit @
+`04e320656f8bcf4200dba32c2cd3833cc9063a42` — this entry +
+`USER-ACTIONS.md` + the minor reconciles; the follow-up commit is the
+SHA-citation commit, the branch head the FF-merge lands on main; the
+integration merge record quotes the final main head; the merged
+revision changes no build input, so every baseline below stands at the
+merged revision)):
 **T15 Stage-11 release — v0.1.0 FINAL RELEASE-ACCEPTANCE (agent
 portion COMPLETE).** The agent-executable portion of the v0.1.0
 release program is complete, merged, and verified at main
