@@ -3,8 +3,11 @@
 Last updated: 2026-12-03 (FLAKE-CAP, H-MEDIA — branch
 `agent/H-MEDIA/FLAKE-CAP`, base main @
 `0f3ce82f4cbfd2f1fe68bcaacb7b89dc1b768681`;
-**NOT MERGED** — the integration step re-verifies (incl. the Windows
-runner's shared unit-test re-run)):
+**MERGED (FF) to main @ `9364cf3a55381a3fe349092bfdb5bb81b99ed780`**
+(branch head verified at the EXACT sha via `git rev-parse` + clean
+tree; fast-forward, 2 commits — code @ `2d27b1b` + this entry @
+`9364cf3`; the INTEGRATION task independently re-verified at the
+branch head BEFORE merging AND at the merged revision — see below):
 **FLAKE-CAP / `CapturePipeline.SourceClosedIsolatesSessionsAndRecreates`
 flake class — RESOLVED at the root: a PRODUCTION race (session-worker
 LOST WAKEUP in the capture pipeline), fixed in
@@ -76,7 +79,11 @@ while holding `worker_mu`, pairing the notify with the wait's lock —
 the lost-wakeup window is then UNREACHABLE: either the state change
 happened before the waiter's predicate (predicate sees it, no block)
 or the notify waits for `worker_mu` until the waiter atomically
-blocks. All 7 notify sites now route through it; the state changes
+blocks. All 8 notify sites now route through it (INTEGRATION-audited
+count: frame path `onCapturedFrame` + 2 `stopSessionLocked` + 2
+`startSession` + `unshareWindow` + 2 `onSourceError`; 0 raw
+`worker_cv.notify_all` calls remain outside `notifyWorker`); the
+state changes
 (stop_worker / gate discard) stay under the manager lock — only the
 notify moves.
 (2) The worker's throttle-drop path no longer nests `worker_mu` →
@@ -102,16 +109,83 @@ Verification (branch head; standard build dir, RelWithDebInfo):
   e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
   UNCHANGED.
 
-Windows side (for integration): the fix is in the SHARED media
-pipeline (`core/capture_session_manager.*`) — the integration step
-re-verifies the runner's unit-test suite there; this task is
-macOS-local only (no Windows runner work performed).
+INTEGRATION re-verification (independent, at the EXACT branch head
+`9364cf3`, clean tree, `git rev-parse` confirmed — BEFORE merging):
+- Scope (diff vs base `0f3ce82`): EXACTLY 4 files —
+  `core/capture_session_manager.cpp`, `core/capture_session_manager.hpp`,
+  `tests/capture_pipeline_test.cpp` (a documentation comment ONLY at
+  the regression-pin site — no logic/assertion change), and
+  `docs/STATUS.md` (this entry). No secrets.
+- Lock-order audit (INTEGRATION, full post-fix file re-read):
+  `notifyWorker()` pairs the `notify_all` with the wait's lock
+  (`worker_mu`); the state changes (atomic `stop_worker` /
+  `gate.discard()`) precede the notify in program order and the
+  predicate reads them via the atomic + `gate.mu_`, so the
+  lost-wakeup window is unreachable. The fixed lock order
+  `impl_->mu -> worker_mu -> gate.mu_` (under the consistent
+  `teardown_mu -> impl_->mu`) holds at EVERY acquirer — no path
+  acquires `impl_->mu` while holding `worker_mu` (the pre-fix
+  throttle-drop inversion `worker_mu -> impl_->mu` is removed; it
+  would have been an ABBA deadlock with the new notify order), and
+  `FrameGate` is self-contained (its `mu_` never nests outward).
+  NO behavior change beyond wakeup correctness: no counter/state
+  semantics altered, nothing weakened, no fixed sleep.
+- macOS at the branch head (standard build dir, current at
+  `9364cf3` — ninja: no work to do): **317/317 ctest no-load**;
+  under the 18-core peg (18× `yes > /dev/null`, PIDs recorded):
+  targeted `-R '.*SourceClosed.*' --repeat until-fail:25` =
+  **25/25 `CapturePipeline.SourceClosedIsolatesSessionsAndRecreates`
+  + 25/25 `CapturePipeline.SourceClosedExhaustsBoundedAttempts`
+  (50/50 iterations, 0 failures)**; ONE full suite under the same
+  load = **317/317**. Spinner audit: `pgrep -x yes` = 0 remaining
+  after every campaign.
+- Protocol: canonical remote_windows.proto sha256
+  e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+  UNCHANGED; the client pinned snapshot matches it byte-for-byte.
+
+OWNERSHIP ADJUDICATION (INTEGRATION): the root AGENTS.md directory
+table lists `core/` under H-FOUND/H-NET, but the file's COMPLETE
+history is exclusively the media/capture pipeline: `078ea4c`
+(RW-H-011 Stage 1 — CREATED the file), `4d139a7` (RW-H-011 Stage 2,
+WGC adapter), `90302cc` (RW-H-023 — the H-MEDIA `onWindowReleased`
+release call at every session-release site), + this fix (H-MEDIA
+FLAKE-CAP task). VERDICT: `core/capture_session_manager.*` is
+H-MEDIA-owned (module-level ownership of the capture-session/media
+pipeline; the directory table is coarse). The implementer's
+attribution is CONFIRMED. No AGENTS.md edit (a house-rules change is
+an ORCH matter, out of scope here).
+
+Windows runner (DESKTOP-PC, at the MERGED revision — `prepare
+9364cf3` fetched from origin/main): `RWH status=prepared` +
+`RWH sha=9364cf3a55381a3fe349092bfdb5bb81b99ed780`; `build` ->
+`RWH status=build_ok`; `unit-tests` -> **`100% tests passed out of
+363`** (`RWH ctest_exit=0`, `RWH status=tests_ok` — the SHARED
+CapturePipeline tests run here too; test 363
+`MediaE2E.RealWindowToH264OverMediaChannel` honest-skip in session 0,
+WGC consent-gated by design); `selftest` -> JSON `"passed":true`
+(`pairing:accepted`, `media_handshake:accepted`,
+`media_handshake_reject:rejected`, `media_keyframe:received`,
+`media_packets:3`), `RWH selftest_exit=0`, `RWH status=selftest_ok`
+(the pipeline-behavior canary: pairing/launch/media-handshake);
+runner healthy: `RWH status=ok` (`RWH host=DESKTOP-PC`, no orphans).
+Post-merge macOS re-run at main @ `9364cf3`: **317/317 ctest**
+(standard build dir).
 
 Flake class status: the `CapturePipeline.SourceClosedIsolatesSessionsAndRecreates`
 flake class is RESOLVED at the root (production lost-wakeup; notify
 now paired with the wait's lock). No other flake member was observed
 during any FLAKE-CAP campaign (all other tests green in every
 full-suite run, loaded or not).
+
+Residual (honest): the race is LOW-RATE (pre-fix exposure ≈1.4e-4/
+iteration under the 18-core peg; the standard campaigns MASKED it —
+300/300 targeted + 10×317/317 full green pre-fix). The post-fix
+campaigns (implementer 50/50 targeted under load + 24,537/24,537
+same-condition longrun + 3×317 no-load + 3×317 under load;
+INTEGRATION 50/50 targeted + 317/317 full under load) BOUND the
+residual — they do not eliminate it. Any future hit of this member
+should be treated as a REGRESSION signal for the notify pairing, not
+re-classified as pre-existing.
 
 ---
 
