@@ -3,7 +3,12 @@
 Last updated: 2026-12-03 (RW-H-024, H-FOUND — branch
 `agent/H-FOUND/RW-H-024`, base main @
 `d3900a1ab9498af2b787c8128b0693a18f1cb0e4`;
-**NOT MERGED** — the separate integration task records the merge):
+**MERGED (FF) to main @
+`fd0a31d3dbb34ac3a5991eca9c9837fe0bac51f9`** (branch head verified at
+the EXACT result_sha via `git rev-parse` + clean tree; fast-forward, 2
+commits — the 2nd docs-only; the INTEGRATION task independently
+re-verified at the branch head BEFORE merging and at the MERGED
+revision — merge record in the INTEGRATION bullet below):
 **T15 Stage-11 release — HOST half: reproducible Windows Host release
 packaging — IMPLEMENTED + VERIFIED (host tree only; the canonical
 protocol is UNCHANGED, sha256
@@ -107,6 +112,59 @@ RW-H-024 (H-FOUND) — release-packaging runner action + release docs:
     `RWH artifact=RELEASE_NOTES.md sha256=252734876bc4128ed73f2e20ce8b15c2cda2ed73f78260040e0255cc71a45511`
     is the final file's hash). Runner healthy (`RWH status=ok`) at the
     end; no orphaned processes.
+- **INTEGRATION (independent re-verification, 2026-12-03; separate
+  INTEGRATION-role task, no candidate edits):** at the EXACT branch
+  head `fd0a31d3dbb34ac3a5991eca9c9837fe0bac51f9` (`git rev-parse`,
+  clean tree): diff scope re-confirmed — exactly the 6 files listed
+  above (2 commits; the 2nd docs-only); the runner change is
+  ADDITIVE (new `package` switch case + the two allow-list entries +
+  the prepared-checkout guard — existing actions' code paths
+  untouched); `package` derives every path from the prepared checkout
+  + the validated 40-hex SHA (no user-supplied string reaches any
+  command; no arbitrary command execution); PS 5.1 rules respected
+  (top-level `exit` codes, no `exit { scriptblock }`). Canonical
+  protocol sha256
+  e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+  UNCHANGED (the Client pinned snapshot matches); the new docs were
+  scanned — no pairing codes, no keys, no tokens, no credentials, no
+  hostnames beyond DESKTOP-PC, no IPs beyond the documented LAN
+  ranges + the runner host. Local (macOS) at the EXACT branch head:
+  build exit 0 + **317/317** (9.62 s). FF-merged to main @
+  `fd0a31d3dbb34ac3a5991eca9c9837fe0bac51f9`, pushed to origin/main
+  (main == origin/main == fd0a31d before the docs merge-record
+  commit). MERGED-revision verification on DESKTOP-PC (the PC runner
+  copy `C:\rwh\rwh-runner.ps1` sha256
+  `996d244d3560495524da1326c96dc1e98b24f6a4bb71d96f35616cd498db98b4`
+  == the repo `windows_runner.ps1` at the merged head, verified
+  BEFORE any action): `prepare` → `RWH status=prepared` + `RWH
+  sha=fd0a31d3dbb34ac3a5991eca9c9837fe0bac51f9`; `build` → `RWH
+  status=build_ok`; `unit-tests` → **`100% tests passed out of 363`**
+  (58.02 s; the session-0 consent-gated
+  `MediaE2E.RealWindowToH264OverMediaChannel` honest-SKIPs by design),
+  `RWH ctest_exit=0`, `RWH status=tests_ok`; `selftest` → JSON
+  `"passed":true` (pairing:accepted, launch:started,
+  launch_unknown:rejected, media_handshake:accepted,
+  media_handshake_reject:rejected, media_keyframe:received,
+  media_packets:3), `RWH selftest_exit=0`, `RWH status=selftest_ok`;
+  `package` → `RWH status=package_ok`, `RWH
+  artifact_dir=C:\rwh\release\fd0a31d3dbb34ac3a5991eca9c9837fe0bac51f9`
+  + the 5 artifact lines (sorted by filename): README.md
+  `29088ef8d50dd7553a3cb99380d8b04b89bab8998c7be3501411068f85ec9dbf`,
+  RELEASE_NOTES.md
+  `252734876bc4128ed73f2e20ce8b15c2cda2ed73f78260040e0255cc71a45511`,
+  rwh-host.exe
+  `da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e`
+  (BYTE-IDENTICAL to the branch-head staged exe), SECURITY.md
+  `98e8b702f7a83eb491e82a7ff24805cdcf21f97a4d7f82cddcb3c270af5bb680`,
+  TROUBLESHOOTING.md
+  `a208d3ba7af41978fdcc9d8f2e3e5038c568829dc0bdbef954518255de1e1e65`;
+  final `status` → `RWH status=ok` (runner healthy, no orphaned
+  builds). Local re-check after the merge (main @ fd0a31d):
+  **317/317** (9.56 s). Reasoning note: the docs-only merge-record
+  commit that FOLLOWS this revision changes no build inputs and no
+  staged manifest — `STATUS.md` is NOT among the 5 staged artifacts,
+  so the `C:\rwh\release\fd0a31d…\` manifest above remains the
+  canonical release manifest for this revision.
 - HUMAN-gated acceptance items (real WGC-capture E2E, display
   verification, real sleep/shutdown, named-app launch acceptance,
   MacBook Client smoke) are NOT run by this task — see the release
@@ -1933,7 +1991,9 @@ Remaining work is HUMAN-gated (no automated evidence can substitute for it)
 6. T15 — the Stage-11 release (packaging + final acceptance): **host
    half DONE (RW-H-024, entry at the top of this file — runner
    `package` action + release notes + troubleshooting, verified green
-   on the task branch; NOT merged)**; client half (macOS Client .app
+   on the task branch; MERGED (FF) to main @
+   `fd0a31d3dbb34ac3a5991eca9c9837fe0bac51f9`, integration re-verified
+   + merged-revision runner green)**; client half (macOS Client .app
    packaging) pending as a separate task.
 
 Done:
