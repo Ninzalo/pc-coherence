@@ -1,5 +1,214 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-04 (HI-BOX-VIDEO-FIX — H-MEDIA — branch
+`agent/H-MEDIA/HI-BOX-VIDEO-FIX`, base main @
+`1ffe88ef2e8873db8b40a5bb2ed94bb55f671e3a` (== origin/main, clean
+tree); code + tests + this entry — no protocol change: canonical
+`remote_windows.proto` sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+UNCHANGED in both trees, re-verified at branch head (the client
+pinned snapshot matches byte-for-byte):
+**Fixed the live-run "0 live frames / frozen screen on static
+content" defect — the three root causes verified read-only by
+HI-BOX-NOVIDEO-DIAG (live human run; host.log run window
+2026-12-03 21:38–21:47Z).**
+
+**Defect 1 (BLOCKING, live evidence): the capture-share gate was
+evaluated only on the first Announce and never re-evaluated on
+visibility transitions.** The gate ran only on the
+Announce/Reannounce path (app/AppController.cpp:349-356 at the
+base), requiring visible && !minimized at notification time — and
+the announce itself carries NO visibility gate (app/
+window_emitter.cpp:28-32 at the base: non-empty session id +
+non-zero dims + dpi 25..400), so a window created hidden or
+minimized IS announced to the client (the Mac creates a video
+window) WITHOUT a capture session. The later hidden→visible /
+minimize→restore transitions emit Update only (win32/windows/
+Win32WindowSource.cpp:231-237, :196-213 at the base) and the gate
+was NEVER re-run; the manager is a no-op for unshared windows
+(core/capture_session_manager.cpp:556-557 at the base) — so such a
+window stayed unshared forever: permanently blank video window,
+zero frames, no WGC consent prompt (the consent gate is reached
+only at surface start — win32/capture/WgcCaptureSource.cpp:252-295
+at the base; the registry key
+HKCU\...\CapabilityAccessManager\ConsentStore\appCapture did not
+exist on the PC after the run), and — decisive — ZERO
+capture/consent/encode/share_failed events anywhere in host.log
+for the entire run window: the gate's `capture.share_failed` log
+on EVERY failed attempt (app/AppController.cpp:357-363 at the
+base) was simply never reached, i.e. the share was never even
+attempted. Live matches: the UGREEN NAS window (video window on
+the Mac, permanently BLANK, input forwarding worked) and one app
+(app-9f9a0f17852b0ed6) whose window never appeared at all.
+
+**Defect 2 (BLOCKING latent, verified read-only): no periodic frame
+request — WGC delivers frames only on content change.** No
+RequestFrameAsync anywhere in the host tree; WgcCaptureSource
+relies on the change-driven FrameArrived delivery only, so a
+static/idle window yields ZERO frames even with a Running surface
+(all 10 announced windows report measured="0.000000" in the run —
+actual emitted frames/span; "running" means registry membership
+only, core/frame_rate_service.cpp:43-72 at the base). The on-demand
+request API DOES NOT EXIST on this platform generation: verified
+2026-12-04 against the installed SDK 10.0.26100.0 projection
+(winrt/impl/windows.graphics.capture.1.h, winrt/impl/
+windows.graphics.capture.2.h, cppwinrt v2.0.250303.5
+winrt/windows.graphics.capture.h, um/
+Windows.Graphics.Capture.Interop.h — no RequestFrame in any) AND
+the live OS (build 26300) WinRT class reflection (StartCapture,
+IsCursorCaptureEnabled, IsBorderRequired, DirtyRegionMode,
+MinUpdateInterval, IncludeSecondaryWindows, ConfigurationIteration,
+Dispose, IsSupported — no RequestFrame at runtime either).
+
+**Defect 3 (MEDIUM latent, verified read-only): silent resume-time
+surface-start failures.** The manager's minimize-resume path
+counted the start failure in metrics only (core/
+capture_session_manager.cpp:637-683, esp. :678-680 at the base) —
+no log, no callback; the session stayed Paused until the next
+minimize/restore transition, unobservable in host.log.
+
+**Fixes as applied (branch head `94a9d97`):**
+- **Fix 1** — the share decision moved into testable code:
+  `core::explicitShareGate` (core/capture_session_manager.hpp:161 —
+  the Announce/Reannounce conditions unchanged; Update added;
+  Remove never shares). The app notification loop re-runs it on
+  EVERY notification with the Update path additionally gated on
+  "not yet shared" (app/AppController.cpp:369-371, in
+  ProductionWindowSink::handleNotifications — the hook point; one
+  hook covers BOTH delivery paths: the event-driven Update from
+  SHOW/HIDE/STATECHANGE/LOCATIONCHANGE state refresh AND the ~2 s
+  reconciliation scan (Win32WindowSource::Impl::RunScanCadence →
+  registry reconcile → the same loop)). Already-shared windows are
+  never re-shared on Update (the manager's own policy — pause/
+  resume/geometry recreation — stays authoritative; startSession's
+  unchanged-geometry early return keeps Announce re-asserts
+  idempotent). The `capture.share_failed` logging is preserved
+  verbatim (app/AppController.cpp:379).
+- **Fix 2** — `CaptureSurfaceRequest` now carries the periodic
+  frame-request cadence: `frame_request_fps` (static) +
+  `frame_request_fps_live` (live re-query; core/capture_source.
+  hpp:92,98). `CaptureManagerConfig::fps_target_resolver` (core/
+  capture_session_manager.hpp:136) is applied at EVERY surface
+  start and resume via `applyFrameRequestPolicy` (core/
+  capture_session_manager.cpp:105; call sites :460 first start,
+  :683 resume). The app wires the FrameRateService (app/
+  AppController.cpp:650-653): the window's current target; a
+  window with NO pacer entry yet (freshly shared, zero delivered
+  frames — exactly the static-window defect) maps to the default
+  60 so the cadence actually starts; an explicit client pause
+  (entry exists, target 0) stays off (event-driven only). The WGC
+  adapter realizes the cadence as a DEDICATED-thread forced-
+  redraw tick — RedrawWindow(hwnd, NULL, NULL,
+  RDW_UPDATENOW|RDW_ERASE) (win32/capture/WgcCaptureSource.cpp:
+  628-659, the RedrawWindow call at :651) — re-queried live each
+  tick, so a client frame_rate_request re-paces a RUNNING surface
+  WITHOUT a restart (the adapter clamps targets above 60, the
+  display-refresh ceiling); 0 = paused (the thread stays alive,
+  re-checking at 100 Hz, until stop); a static-only request (no
+  live callback) gets a fixed-rate fallback (:755-762). The
+  dedicated thread is required by the session-0 SetTimer-
+  never-ticks quirk. `frame_requests` added to the per-surface
+  diagnostics (win32/capture/WgcCaptureSource.hpp:138; the stop
+  line gains frame_req=). Content-change delivery is untouched
+  (FrameArrived still fires on change — the cadence only adds
+  frames when the window is static), and the FR-06 push-path
+  pacer is unchanged.
+- **Fix 3** — the manager's resume-time surface-start failure is
+  now reported through the encoded sink: `onSurfaceResumeFailed`
+  (core/capture_encoder.hpp:71, default no-op — existing sinks
+  unaffected), fired unlock-before-callback (core/
+  capture_session_manager.cpp:716-723); the session stays Paused
+  and the next restore transition retries, exactly as before. The
+  app surfaces it as the structured WARN event
+  `capture.resume_failed` (window id + typed error token; the
+  capture.share_failed conventions) via a delegating
+  `ResumeFailureSink` (app/AppController.cpp:607-630, the log line
+  at :627).
+
+**Verification (runner verified at branch head `94a9d97` = the
+code head; this docs-only follow-up commit changes no build
+input, so every baseline stands at the branch head too):**
+- macOS host: `cmake --build` clean + `ctest --output-on-failure`
+  **322/322** (317 baseline + 5 new). Win32 app/capture targets
+  are NOT RUN on macOS by definition — the runner build is the
+  only compile check for them (a first runner round caught exactly
+  one such gap: MSVC C2440 on the brace-initialized
+  ResumeFailureSink — a class with virtual members is not an
+  aggregate — fixed in `94a9d97`).
+- Windows runner (DESKTOP-PC; pre-merge exception per the
+  pc-coherence flow: branch pushed to origin, then over ssh at
+  C:\rwh\pc-coherence `git fetch origin agent/H-MEDIA/HI-BOX-
+  VIDEO-FIX` + `git checkout 94a9d97…` + `git rev-parse HEAD`
+  confirmed): `build` → **RWH status=build_ok**; `unit-tests` →
+  **RWH status=tests_ok** (ctest_exit=0; **100% tests passed out
+  of 368** — 363 baseline + 5 new); `selftest` → **RWH
+  status=selftest_ok** (selftest_exit=0; stable keys
+  `{"selftest":true,"passed":true,"stage":"","port":47987,
+  "reply_kind":"launch_result","envelopes":5,"pairing":"accepted",
+  "reply_kinds":"hello;pairing_challenge;pairing_result;
+  app_catalog;launch_result;launch_result","error":"","
+  catalog_entries":3,"launch":"started","launch_unknown":
+  "rejected","media_handshake":"accepted",
+  "media_handshake_reject":"rejected","media_keyframe":"received",
+  "media_packets":3}`); `package` → **RWH status=package_ok**
+  (artifact_dir
+  `C:\rwh\release\94a9d979baae99e6a7412125205541a1b1a0b199`):
+  README.md sha256=29088ef8d50dd7553a3cb99380d8b04b89bab8998c7be3501411068f85ec9dbf,
+  RELEASE_NOTES.md sha256=01ee86ac9644de0828aed00ee006b6a84d90d1b035484ff6e1d755aeb7f5f4fe,
+  **rwh-host.exe sha256=66f6aecab21bfcff27a889ed88494aad2f1f41918926fbe090e66ff8127d34be**
+  (ROTATED from
+  dec3167d921ef29ff9d5df5213133564e0ca542f67b6aa5a70a32636e43778d6
+  — production C++ changed, as expected), SECURITY.md
+  sha256=98e8b702f7a83eb491e82a7ff24805cdcf21f97a4d7f82cddcb3c270af5bb680,
+  TROUBLESHOOTING.md
+  sha256=a208d3ba7af41978fdcc9d8f2e3e5038c568829dc0bdbef954518255de1e1e65.
+  The running rwh-host.exe (PID 13856, the old `dec3167d…` image)
+  was NOT stopped for any step (package staged to the fresh
+  per-SHA release dir); verified still running after the package.
+- New tests (tests/capture_pipeline_test.cpp — 5, all in the
+  portable suite, so they ran on BOTH macOS and the runner):
+  `ExplicitShareGateStateMatrix` (the full gate matrix —
+  Announce/Reannounce conditions unchanged: hidden/minimized/
+  uncorrelated/child-control all false; Update: visible+session+
+  top-level true, hidden/minimized/uncorrelated/child false;
+  Remove never); `HiddenThenVisibleWindowIsSharedOnUpdate` (the
+  UGREEN-NAS pattern end-to-end at the app seam — hidden create →
+  unshared + zero surface starts, Show → shared + Running + one
+  start, idempotency: further Updates on the shared window go
+  through the manager's policy (minimize → Paused with no restart,
+  restore → Running via the manager's resume start #2), plus a
+  second hidden window in another session shared independently);
+  `FrameRequestPolicyRidesTheSurfaceRequest` (target 30 on start,
+  the LIVE callback re-paces to 10 without a restart, the resumed
+  surface re-reads the current target); `FrameRequestPolicyAbsent
+  IsEventDriven` (no resolver → frame_request_fps 0 + no callback
+  — the pre-fix behavior every existing fixture relies on);
+  `ResumeSurfaceStartFailureIsReported` (scripted start failure on
+  the resume path → reported exactly once with the typed error
+  (SourceClosed), session stays Paused + error metric counted, a
+  later successful restore recovers with no duplicate report).
+
+**NOT RUN (honest) — HUMAN re-run pending:** (a) the app-layer GUI
+loop itself (ProductionWindowSink — a GUI path; the tests drive
+the same decision seam, core::explicitShareGate + the manager);
+(b) WGC live-frame behavior in the interactive session — session-
+0 ctest cannot grant WGC consent, and consent is PER-IMAGE: the
+NEW image `66f6aeca…` needs its own one-time consent grant (USER
+ACTION) on first run in the user's session. The human re-run is
+the UI verification: launch a hidden-then-shown app (e.g. UGREEN
+NAS) → the video window must get live frames (no more permanent
+blank); a static window must keep producing frames at the target
+rate (evidence: the WGC stop-line frame_req= counter > 0 + the
+client media_packets continuing); frame_rate_request still
+re-paces a running window (the pacer governs the push path as
+before); a forced resume failure (e.g. consent revoked mid-run)
+now leaves a `capture.resume_failed` WARN in host.log.
+
+**NOT MERGED** — this is the implementer's task branch (2 code
+commits + this docs commit); the INTEGRATION child reviews, FF-
+merges, and re-verifies the merged revision through `prepare`.
+HUMAN re-run pending (see NOT RUN above).
+
 Last updated: 2026-12-03 (HI-BOX-PREP + HI-BOX-DOCS-RECONCILE — docs
 reconcile, ORCH — branch `agent/ORCH/HI-BOX-docs-reconcile`, base
 main @ `29a7a07b06fb9d0adda6938672de5dc32a9c4446` (== origin/main,
