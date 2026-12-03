@@ -184,14 +184,21 @@ switch ($Action) {
         if (-not (Test-Path $s[0])) { throw "missing source file: $($s[0])" }
         Copy-Item $s[0] (Join-Path $stage $s[1]) -Force
       }
-      # (3)+(4) SHA256 of every staged file, one line per file sorted
-      # by filename.
-      emit 'status' 'package_ok'
-      emit 'artifact_dir' $stage
-      Get-ChildItem $stage -File | Sort-Object Name | ForEach-Object {
-        $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-        emit 'artifact' ("{0} sha256={1}" -f $_.Name, $h)
+      # (3) SHA256 of every staged file, ACCUMULATED before any manifest
+      # line is emitted (integration finding on RW-H-024: the ok status
+      # was emitted BEFORE this loop, so a late hash failure would have
+      # appended package_failed to a report that already contained
+      # package_ok — a machine-readable report must contain exactly one
+      # terminal status line).
+      $artifactLines = foreach ($f in (Get-ChildItem $stage -File | Sort-Object Name)) {
+        $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+        emit 'artifact' ("{0} sha256={1}" -f $f.Name, $h)
       }
+      # (4) Emit the manifest only on full success (every file copied +
+      # every hash computed), terminal status line LAST.
+      emit 'artifact_dir' $stage
+      foreach ($l in $artifactLines) { Write-Output $l }
+      emit 'status' 'package_ok'
     } catch {
       emit 'status' 'package_failed'
       emit 'reason' $_.Exception.Message
