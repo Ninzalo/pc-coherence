@@ -1,5 +1,73 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-04 (HI-BOX-CLOSEOUT — ORCH — branch
+`agent/ORCH/HI-BOX-closeout`, base main @
+`82c450cd98e605a8ec99f8d8a80c755cd0bf017e` (== origin/main, clean
+tree); docs-only closeout — no code, protocol, or runner change:
+canonical `remote_windows.proto` sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+UNCHANGED in both trees):
+
+**Closeout state.** The video fix (HI-BOX-VIDEO-FIX) is MERGED — code
+head `94a9d97…` (share-gate re-evaluation on visibility transitions +
+WGC periodic frame request via the RedrawWindow cadence thread +
+resume-failure logging), branch-closing commit
+`6b9e7dba0276f3de8edeced6f495a30ff389ad2f`, FF-merged to main, with
+the independent integration re-verify at the merged SHA (local ctest
+322/322 = 317 + 5 video-fix tests; full runner 368/368 + selftest
+passed — verbatim `RWH` lines in the entry below). The CURRENT
+production image is staged at
+`C:\rwh\release\6b9e7dba0276f3de8edeced6f495a30ff389ad2f\rwh-host.exe`,
+sha256
+`66f6aecab21bfcff27a889ed88494aad2f1f41918926fbe090e66ff8127d34be` —
+re-verified on disk 2026-12-04 04:1x MSK via `Get-FileHash` (verbatim
+output + the dir listing in the closeout record; the 94a9d97-dir
+staging holds a code-identical image — docs-only delta between the
+two SHAs). The OLD image `dec3167d…` (staged under
+`C:\rwh\release\29a7a07…`) is what rwh-host.exe PID 13856 (interactive
+session 3) was running until the shutdown below.
+
+**PC shutdown (explicit user request: "turn off the pc").**
+DESKTOP-PC was shut down on 2026-12-04: `shutdown /s /t 15` issued
+via the approved SSH session at ~04:22 MSK (exit 0, no output —
+normal); the machine went unreachable during session teardown
+(ping 30% loss at 04:22:33, mid-shutdown) and is CONFIRMED DOWN:
+ssh → `connect to host 192.168.100.139 port 22: Operation timed out`
+(rc=255) + ping → `10 packets transmitted, 0 packets received,
+100.0% packet loss` (04:23:09–04:23:30 MSK). The old-image process
+(PID 13856) died with the shutdown — it was never stopped
+separately. No host auto-start mechanism exists (verified read-only
+2026-12-04: HKCU + HKLM `...\CurrentVersion\Run` contain only
+ZeroTier/StealthSurf/Edge/Windows entries; HKLM WOW6432Node Run is
+empty; `Get-ScheduledTask | Where-Object { TaskName -match
+'rwh|RemoteWindows' }` → none) — the host is therefore started
+MANUALLY at the PC's console (WoL is not configured for this PC —
+physical power-on is required).
+
+**HUMAN re-run PENDING (the only open item).** The one-time WGC
+consent for the NEW image `66f6aeca…` is still outstanding (the
+registry key
+HKCU\...\CapabilityAccessManager\ConsentStore\appCapture does NOT
+exist on the PC — consent was never granted for ANY image), and the
+consent prompt can only be answered in the INTERACTIVE session — so
+the re-run procedure (power on the PC → start the new image AT THE
+PC CONSOLE, not over SSH → re-pair with a fresh 6-digit code →
+launch an app (UGREEN NAS recommended) → answer the WGC consent
+prompt → video + input round-trip) is recorded step by step in
+`USER-ACTIONS.md` (repo root, "Re-run procedure" section).
+
+**Docs fixed in this closeout.** The pairing.json doc bug:
+`docs/TROUBLESHOOTING.md` §3.5 + §5 and `docs/SECURITY.md` described
+a `%LOCALAPPDATA%\RemoteWindows\pairing.json` file the code NEVER
+writes — pairing state is in-memory per process (derived session key
+`core/pairing.cpp:76-84` → `app/SessionAuth.hpp:200`
+`session_key_` → the in-memory refcounted `PairedKeyStore`,
+`app/SessionAuth.cpp:586-594`, `app/PairedKeyStore.hpp:9-12`: "nothing
+here writes keys to disk or to a log"); a host restart clears all
+pairing state (fresh epoch/code). SECURITY.md's stale derivation
+wording (`"rwpair1|" + code + "|" + nonce`) was corrected to the real
+formula at the same time.
+
 Last updated: 2026-12-04 (HI-BOX-VIDEO-FIX — H-MEDIA — branch
 `agent/H-MEDIA/HI-BOX-VIDEO-FIX`, base main @
 `1ffe88ef2e8873db8b40a5bb2ed94bb55f671e3a` (== origin/main, clean

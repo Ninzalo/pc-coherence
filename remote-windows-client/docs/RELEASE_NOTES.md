@@ -199,6 +199,42 @@ ARTIFACT name=RemoteWindows-4047ac68df12e0fef8d442559f739f63ac9bdb88.app.zip sha
 STATUS package_ok
 ```
 
+**Current-state manifest (main
+`82c450cd98e605a8ec99f8d8a80c755cd0bf017e`, 2026-12-04).** The on-disk
+`dist/RemoteWindows.app` (produced by `tools/package_app.sh` at that
+checkout — ad-hoc signed, `codesign --verify --strict` "valid on disk"
+/ "satisfies its Designated Requirement") now carries the post-v0.1.0
+fixes (UI fix + favorites). Per-file sha256 recomputed from the
+on-disk bundle on 2026-12-04 (same layout and `LC_ALL=C` order as the
+script's output):
+
+```
+BASE_SHA=82c450cd98e605a8ec99f8d8a80c755cd0bf017e
+DIST=/Users/nnzlgg/pc-coherence/remote-windows-client/dist
+ARTIFACT name=Contents/Info.plist sha256=57ad63eaf9ff3ea185333030c14352e577d2b27d2b5060146db7e295fdb718f2
+ARTIFACT name=Contents/MacOS/RemoteWindowsApp sha256=0b921911d7952538ffbf160becb485c72e141383ef44ae62feeda96be24ba80b
+ARTIFACT name=Contents/MacOS/RemoteWindows_RemoteWindowsCore.bundle/Contents/Info.plist sha256=643b37d000b45eeca6a4654ad23a0850b227812994c8f158043ff1172b0e9b12
+ARTIFACT name=Contents/MacOS/RemoteWindows_RemoteWindowsCore.bundle/Contents/Resources/Localizable.en.json sha256=635c8f1ec2e304d06d44d45e831fa3449f6d268fd1e9d06467afc52a0637d068
+ARTIFACT name=Contents/MacOS/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeDirectory sha256=44b35e5fe37f177d88fc5c2d9021b8bf538e9c39ac3fecfb4f20ad23d28e1efd
+ARTIFACT name=Contents/MacOS/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeRequirements sha256=987920904eab650e75788c054aa0b0524e6a80bfc71aa32df8d237a61743f986
+ARTIFACT name=Contents/MacOS/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeResources sha256=bc64959cb7a2bcca40306ea95a626d35b23cdfcfc49cfff31e9dde7301c846f7
+ARTIFACT name=Contents/MacOS/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeSignature sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+ARTIFACT name=Contents/Resources/RemoteWindows_RemoteWindowsCore.bundle/Contents/Info.plist sha256=643b37d000b45eeca6a4654ad23a0850b227812994c8f158043ff1172b0e9b12
+ARTIFACT name=Contents/Resources/RemoteWindows_RemoteWindowsCore.bundle/Contents/Resources/Localizable.en.json sha256=635c8f1ec2e304d06d44d45e831fa3449f6d268fd1e9d06467afc52a0637d068
+ARTIFACT name=Contents/Resources/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeDirectory sha256=44b35e5fe37f177d88fc5c2d9021b8bf538e9c39ac3fecfb4f20ad23d28e1efd
+ARTIFACT name=Contents/Resources/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeRequirements sha256=987920904eab650e75788c054aa0b0524e6a80bfc71aa32df8d237a61743f986
+ARTIFACT name=Contents/Resources/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeResources sha256=bc64959cb7a2bcca40306ea95a626d35b23cdfcfc49cfff31e9dde7301c846f7
+ARTIFACT name=Contents/Resources/RemoteWindows_RemoteWindowsCore.bundle/Contents/_CodeSignature/CodeSignature sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+ARTIFACT name=Contents/_CodeSignature/CodeResources sha256=f7f86349097cbd157d802647160963bca3f8029ebbc4c6a4899be19324039f84
+ARTIFACT name=RemoteWindows-82c450cd98e605a8ec99f8d8a80c755cd0bf017e.app.zip sha256=91e4954ece457fee307da0d8bc0737a3b9e4460a241ccc120c6a4f24f3c711cf
+```
+
+(The zip line is the ON-DISK value; per the mtime caveat above the zip
+hash is not reproducible — the archive was re-created after the
+82c450c commit, and its CONTENT is verified: the
+`Contents/MacOS/RemoteWindowsApp` inside hashes to `0b921911…` above.
+The per-file lines are the canonical record.)
+
 **Ports / network posture.** LAN-only. TCP **47987** = signaling +
 control (pairing-gated), TCP **47988** = encrypted media
 (AES-256-GCM). The Client is a pure TCP client: it dials only the
@@ -245,3 +281,43 @@ this MVP.**
 - **The app writes no long-term log** — structured state is visible in
   the UI status lines (see `TROUBLESHOOTING.md` §7); crash triage is
   via Console.app / crash reports.
+
+## Post-v0.1.0 — human-in-the-box fixes (2026-12-03/04, MERGED to main)
+
+The first real-hardware run (2026-12-03/04, DESKTOP-PC ↔ Mac mini)
+surfaced three in-box defects; all three are fixed and MERGED (full
+evidence in each tree's `docs/STATUS.md`):
+
+- **HI-BOX-UI-FIX @ `b2ef690a38c07829d7059487bffcdf0dd146a46f`**
+  (Client): main-window content now scrolls in an `NSScrollView`
+  (the Applications catalog was below the fold, unreachable) + the
+  media status label refreshes when the media channel opens.
+- **HI-BOX-VIDEO-FIX @ `6b9e7dba0276f3de8edeced6f495a30ff389ad2f`**
+  (Host): the capture share-gate is re-evaluated on EVERY visibility
+  transition (hidden→visible windows are now shared — before the fix
+  they stayed permanently blank, zero frames, no WGC consent prompt);
+  a WGC periodic frame request (dedicated RedrawWindow-cadence thread)
+  makes static windows emit frames at the target rate (WGC delivers
+  frames on content change only); resume-time surface-start failures
+  are now logged (`capture.resume_failed`). This ROTATED the
+  production host image — the NEW image needs its own one-time WGC
+  consent grant (per-image) in the interactive session.
+- **HI-BOX-FAV-01 @ `a0bdc1dbcb14603eb0cdbc40a3703849b34f24c4`**
+  (Client): per-host Favorites filter + per-row star toggle in the
+  Applications catalog (client-local, per-host persistence, +49 test
+  checks → 2366/0).
+
+**Current-state artifacts (2026-12-04, main
+`82c450cd98e605a8ec99f8d8a80c755cd0bf017e`):** Client —
+`dist/RemoteWindows.app/Contents/MacOS/RemoteWindowsApp` sha256
+`0b921911d7952538ffbf160becb485c72e141383ef44ae62feeda96be24ba80b` +
+`dist/RemoteWindows-82c450cd98e605a8ec99f8d8a80c755cd0bf017e.app.zip`
+sha256
+`91e4954ece457fee307da0d8bc0737a3b9e4460a241ccc120c6a4f24f3c711cf`
+(current-state manifest above); Host —
+`C:\rwh\release\6b9e7dba0276f3de8edeced6f495a30ff389ad2f\rwh-host.exe`
+sha256
+`66f6aecab21bfcff27a889ed88494aad2f1f41918926fbe090e66ff8127d34be`.
+DESKTOP-PC was shut down on 2026-12-04 (explicit user request); the
+human re-run (the last open acceptance item) is PENDING — the
+step-by-step procedure is in `USER-ACTIONS.md` at the repo root.

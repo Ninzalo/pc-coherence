@@ -1,5 +1,60 @@
 # macOS Client — STATUS
 
+Last updated: 2026-12-04 (HI-BOX-CLOSEOUT — ORCH — branch
+`agent/ORCH/HI-BOX-closeout`, base main @
+`82c450cd98e605a8ec99f8d8a80c755cd0bf017e` (== origin/main, clean
+tree); docs-only closeout — no code, protocol, or runner change:
+canonical `remote_windows.proto` sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+UNCHANGED in both trees):
+
+**Closeout state.** This session's client chain is fully MERGED:
+`1ffe88ef2e8873db8b40a5bb2ed94bb55f671e3a` (integration record for
+HI-BOX-UI-FIX @ `b2ef690a38c07829d7059487bffcdf0dd146a46f` — the main
+window content now scrolls in `NSScrollView` + the media label refreshes
+on channel open) → `45755796c772914ea1bcc61857d8fdd4c7d68237` (host
+integration record for HI-BOX-VIDEO-FIX @
+`6b9e7dba0276f3de8edeced6f495a30ff389ad2f`) →
+`82c450cd98e605a8ec99f8d8a80c755cd0bf017e` (integration record for
+HI-BOX-FAV-01 @ `a0bdc1dbcb14603eb0cdbc40a3703849b34f24c4` —
+per-host favorites filter + star column; full evidence in the entry
+below). Verified baselines at current main: `swift build` exit 0 +
+`swift run RemoteWindowsAppTests` → EXACTLY `TOTAL: 2366 checks across
+26 suites, 0 failure(s)` (2317 + 49 favorites) + full clean `swift
+build -c release` exit 0 + loopback probe 60/0/0. The current
+`dist/RemoteWindows.app` product binary
+`Contents/MacOS/RemoteWindowsApp` sha256
+`0b921911d7952538ffbf160becb485c72e141383ef44ae62feeda96be24ba80b`
+(re-verified on disk 2026-12-04 04:1x MSK; supersedes the
+`b59552d2…` / `b99a9f51…` records, which are historical);
+`dist/RemoteWindows-82c450cd98e605a8ec99f8d8a80c755cd0bf017e.app.zip`
+sha256 `91e4954ece457fee307da0d8bc0737a3b9e4460a241ccc120c6a4f24f3c711cf`
+(on-disk value; the zip was re-archived at 04:01 after the
+82c450c commit — its CONTENT is verified: the binary inside hashes to
+`0b921911…` above; the zip hash is not reproducible across
+archive-metadata changes, the per-file manifest in
+`docs/RELEASE_NOTES.md` is canonical).
+
+**PC shutdown (explicit user request).** DESKTOP-PC was shut down on
+2026-12-04 (~04:22 MSK, `shutdown /s /t 15` via the approved SSH
+session; CONFIRMED DOWN — ssh connect timeout + ping 100% loss,
+04:23 MSK). Evidence + the auto-start finding (none — the host is
+started manually at the PC's console) are recorded in
+`remote-windows-host/docs/STATUS.md` (the closeout entry above the
+video-fix entry).
+
+**HUMAN re-run PENDING (the only open item).** The client's part is
+READY: the two prior blockers (Applications catalog below the fold /
+unscrollable; media label stuck until channel open) are fixed and
+merged (UI fix @ `b2ef690…`), the favorites UI is in (filter + star),
+and the host side that produced 0 live frames in the 2026-12-03/04 run
+is fixed and merged (video fix @ `6b9e7db…`). The full step-by-step
+procedure (power on the PC → start the NEW host image at the PC
+CONSOLE → re-pair → launch app → answer the one-time WGC consent
+prompt → video + input) is in `USER-ACTIONS.md` (repo root, "Re-run
+procedure" section). The favorites UI (client-local; first use = star
+an app) is exercised in the same re-run.
+
 Last updated: 2026-12-04 (HI-BOX-FAV-01 C-FOUND — user-requested feature:
 "make a 'favorites' filter to the applications list (and add a button to
 add the app to that list)"; macOS Client tree only, NO protocol change,

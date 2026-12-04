@@ -83,20 +83,26 @@ machine-readable manifest (plan §18.5).
 
 | File | SHA256 (staged, per runner `package` report) |
 |---|---|
-| rwh-host.exe | dec3167d921ef29ff9d5df5213133564e0ca542f67b6aa5a70a32636e43778d6 |
+| rwh-host.exe | 66f6aecab21bfcff27a889ed88494aad2f1f41918926fbe090e66ff8127d34be |
 | README.md | 29088ef8d50dd7553a3cb99380d8b04b89bab8998c7be3501411068f85ec9dbf |
 | SECURITY.md | 98e8b702f7a83eb491e82a7ff24805cdcf21f97a4d7f82cddcb3c270af5bb680 |
 | TROUBLESHOOTING.md | a208d3ba7af41978fdcc9d8f2e3e5038c568829dc0bdbef954518255de1e1e65 |
-| RELEASE_NOTES.md | (this file — self-hash is not embeddable; see the runner `RWH artifact=RELEASE_NOTES.md sha256=…` line in `docs/STATUS.md`) |
+| RELEASE_NOTES.md | 01ee86ac9644de0828aed00ee006b6a84d90d1b035484ff6e1d755aeb7f5f4fe (the staged `6b9e7db` snapshot of this file; this file was further updated by the 2026-12-04 closeout — see the addendum below) |
 
 Note: the exe image rotated at the FLAKE-CAP merge (`9364cf3`,
 production C++ change in `core/capture_session_manager.*`) — the
 `14a58c8`-era staged builds were byte-identical
 `da06e4987551dab86bdf54cfa091304b931e8f1dbdcd188c193db99b2de0e60e`,
-recorded in `docs/STATUS.md` (RW-H-024/025); the final staged
-artifact is the `29a7a07` package (verified on disk, Get-FileHash),
-and the staged docs above are unchanged across the rotation (their
-hashes hold at the `29a7a07` staging too).
+recorded in `docs/STATUS.md` (RW-H-024/025) — and AGAIN at the
+HI-BOX-VIDEO-FIX merge (production C++ change in
+`core/capture_session_manager.*` + `win32/capture/WgcCaptureSource.*`):
+the `29a7a07`-staged image was `dec3167d…` (historical record), the
+CURRENT (2026-12-04) staged artifact is the
+`C:\rwh\release\6b9e7dba0276f3de8edeced6f495a30ff389ad2f` package —
+exe sha256 `66f6aeca…` above, re-verified on disk via `Get-FileHash`
+on 2026-12-04 (evidence in `docs/STATUS.md`, the closeout entry).
+The doc-file hashes above hold at BOTH the `29a7a07` and `6b9e7db`
+stagings (only the exe rotated between them).
 
 Release-verification SHA: `14a58c8fbc9d6556fa22101c230cf44f16cb5caa`
 (branch `agent/H-FOUND/RW-H-024`, checked out on the runner with
@@ -138,3 +144,44 @@ elsewhere — see `SECURITY.md`.
   handshake HMAC-authenticated, media AES-256-GCM; TLS upgrade of 47987
   is the documented next hardening step — `SECURITY.md`, ADR-0001).
 - No code signing / notarization in this MVP release.
+
+## Post-v0.1.0 — human-in-the-box fixes (2026-12-03/04, MERGED to main)
+
+The first real-hardware run (2026-12-03/04, DESKTOP-PC ↔ Mac mini)
+surfaced three in-box defects; all three are fixed and MERGED (full
+evidence in each tree's `docs/STATUS.md`):
+
+- **HI-BOX-UI-FIX @ `b2ef690a38c07829d7059487bffcdf0dd146a46f`**
+  (Client): main-window content now scrolls in an `NSScrollView`
+  (the Applications catalog was below the fold, unreachable) + the
+  media status label refreshes when the media channel opens.
+- **HI-BOX-VIDEO-FIX @ `6b9e7dba0276f3de8edeced6f495a30ff389ad2f`**
+  (Host): the capture share-gate is re-evaluated on EVERY visibility
+  transition (hidden→visible windows are now shared — before the fix
+  they stayed permanently blank, zero frames, no WGC consent prompt);
+  a WGC periodic frame request (dedicated RedrawWindow-cadence thread)
+  makes static windows emit frames at the target rate (WGC delivers
+  frames on content change only); resume-time surface-start failures
+  are now logged (`capture.resume_failed`). This ROTATED the
+  production image: the current staged `rwh-host.exe` is `66f6aeca…`
+  (manifest above) — its one-time WGC consent grant (per-image) is a
+  PENDING HUMAN action.
+- **HI-BOX-FAV-01 @ `a0bdc1dbcb14603eb0cdbc40a3703849b34f24c4`**
+  (Client): per-host Favorites filter + per-row star toggle in the
+  Applications catalog (client-local, per-host persistence, +49 test
+  checks → 2366/0).
+
+**Current-state artifacts (2026-12-04, main
+`82c450cd98e605a8ec99f8d8a80c755cd0bf017e`):** Host —
+`C:\rwh\release\6b9e7dba0276f3de8edeced6f495a30ff389ad2f\rwh-host.exe`
+sha256
+`66f6aecab21bfcff27a889ed88494aad2f1f41918926fbe090e66ff8127d34be`;
+Client — `dist/RemoteWindows.app/Contents/MacOS/RemoteWindowsApp`
+sha256
+`0b921911d7952538ffbf160becb485c72e141383ef44ae62feeda96be24ba80b` +
+`dist/RemoteWindows-82c450cd98e605a8ec99f8d8a80c755cd0bf017e.app.zip`
+sha256
+`91e4954ece457fee307da0d8bc0737a3b9e4460a241ccc120c6a4f24f3c711cf`.
+DESKTOP-PC was shut down on 2026-12-04 (explicit user request); the
+human re-run (the last open acceptance item) is PENDING — the
+step-by-step procedure is in `USER-ACTIONS.md` at the repo root.

@@ -9,9 +9,14 @@ shared segment; malformed/hostile protocol frames.
 
 1. **Pairing.** One-time 6-digit code displayed on the Host screen +
    nonce; 3 failed attempts → 60 s lockout; derived key
-   `sha256("rwpair1|"+code+"|"+nonce)` stored on the Host in
-   `%LOCALAPPDATA%\RemoteWindows\pairing.json` with 0600-equivalent ACLs
-   (current user only). No plaintext secrets in logs.
+   `sha256("rwh-pairing-v1|" + code + "|" + host_name)`
+   (`core/pairing.cpp:76-84`) held on the Host **in memory only** —
+   per-session `session_key_` (`app/SessionAuth.hpp:200`) + the
+   in-memory refcounted `PairedKeyStore` (`app/SessionAuth.cpp:586-594`,
+   `app/PairedKeyStore.hpp:9-12`: no disk writes of any kind). Pairing
+   state is per-process: a host restart clears it (fresh epoch/code).
+   No pairing material is ever written to disk; no plaintext secrets in
+   logs.
 2. **Authorization gates.** Pre-pairing only hello/pairing/catalog/
    heartbeat are accepted (PROTOCOL §6). Power requires pairing +
    explicit power authorization.
@@ -59,8 +64,10 @@ shared segment; malformed/hostile protocol frames.
 6. **Power.** Typed SLEEP/SHUTDOWN only; `SE_SHUTDOWN_NAME` checked
    explicitly; no service install, no auto-elevation; no force-close by
    default; no auto-retry.
-7. **Secrets.** Nothing secret is committed; pairing files are in
-   `.gitignore`; tests use synthetic codes.
+7. **Secrets.** Nothing secret is committed; the host writes no pairing
+   material to disk at all (in-memory only — see control 1), and the
+   `.gitignore` keeps the defensive `*.pairing.json` / `pairing/`
+   patterns as a backstop; tests use synthetic codes.
 8. **Offline.** The Host has NO internet dependency on the start/pair/
    stream path: no DNS, no HTTP/URL fetch, no telemetry, no license or
    update check. It is a pure TCP *server* (`bindAndListen` + `accept`);

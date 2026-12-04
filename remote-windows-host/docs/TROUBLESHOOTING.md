@@ -84,8 +84,16 @@ Pairing is a one-time 6-digit code shown on the Host screen:
    shows a FRESH code (rotation on consume/expiry). If a client presents
    a previously-used code it gets `expired` — open the tray menu again
    and use the new code.
-5. On success the host stores the derived session key under
-   `%LOCALAPPDATA%\RemoteWindows\pairing.json` (current-user-only ACLs).
+5. On success the host derives the session key
+   (`sha256("rwh-pairing-v1|" + code + "|" + host_name)`,
+   `core/pairing.cpp:76-84`) and keeps it **in memory only**: the
+   per-connection member `session_key_` (`app/SessionAuth.hpp:200`) is
+   handed to the in-memory `PairedKeyStore` (`app/SessionAuth.cpp:586-594`;
+   the store is a refcounted `std::map` with **no disk writes of any
+   kind** — `app/PairedKeyStore.hpp:9-12`). Pairing state is
+   per-process: a host restart clears every paired key, and a restarted
+   host starts a fresh pairing epoch (new code). No pairing material is
+   ever written to disk (the host's only on-disk state is the log, §5).
    All gated control (input, resize, power, launch, frame rate) is DENIED
    `not_paired` until a client has paired (PROTOCOL §6).
 
@@ -129,8 +137,11 @@ session-0-incompatible**:
   the step didn't happen. Stop the process (or wait for a flush) before
   reading absence as evidence; or verify the per-line flush behavior in
   the code first.
-- **Pairing keys:** `%LOCALAPPDATA%\RemoteWindows\pairing.json` (treat as
-  secret; it is gitignored and never committed).
+- **Pairing keys:** IN MEMORY only — never written to disk (the derived
+  session key lives in `app/SessionAuth.hpp:200` /
+  `app/PairedKeyStore.hpp:9-12`; the code never logs it, and a host
+  restart clears all pairing state). There is no pairing file on disk to
+  find, back up, or delete.
 - **Runner / build logs (DESKTOP-PC):** ctest log at
   `C:\rwh\build\Testing\Temporary\LastTest.log` (last test line tells you
   where a run stopped); runner reports are the `RWH key=value` lines
