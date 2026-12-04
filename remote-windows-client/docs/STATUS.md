@@ -114,8 +114,59 @@ star column + `currentHostKey`/`visibleCatalogEntries` + refresh paths),
 `Sources/RemoteWindowsCore/Resources/Localizable.en.json` (+2 keys),
 `Tests/RemoteWindowsAppTests/main.swift` (suite registration, 25→26),
 `Tests/RemoteWindowsAppTests/L10nSuite.swift` (+2 key checks),
-`docs/STATUS.md` (this entry). **NOT MERGED** (branch
-`agent/C-FOUND/HI-BOX-FAV-01`; no push to main).
+`docs/STATUS.md` (this entry). **MERGED (FF) to main @
+`a0bdc1dbcb14603eb0cdbc40a3703849b34f24c4`** (FF of branch
+`agent/C-FOUND/HI-BOX-FAV-01`, 1 commit, from base main @ `45755796…`;
+this closing docs commit is the merge record; the merged revision IS
+the verified branch head, so every baseline above stands at the merged
+revision — this docs-only delta changes no build input; INTEGRATION
+re-verify re-run at branch head `a0bdc1d` AND on the merged revision:
+diff scope = exactly the 7 files above (+735/−15: NEW
+`FavoritesStore.swift` + `FavoritesSuite.swift`; edited
+AppController.swift, Localizable.en.json, L10nSuite.swift, main.swift,
+this STATUS.md) and NOTHING else — no drive-by edits, no secrets; host
+tree 0 diff; protocol sha256
+`e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`
+UNCHANGED in both trees; filtered-table star row-mapping verified —
+the star's `tag` carries the VISIBLE row index and maps to
+`visibleCatalogEntries[row]` (favorites ∩ search), NOT the raw
+`model.entries`/`model.visibleEntries` index, with `tag = row`
+re-pointed on every `viewFor` pass (the classic filtered-table bug is
+avoided); `currentHostKey()` correct in every connection state —
+unpaired → `client.hostName` nil → the empty key (no favorites, the
+section is hidden anyway), and re-pairing to another host re-derives
+`client.hostName` + the connected endpoint (no stale identity), using
+the SAME `client.hostName`/`preferences.hostAddress`/`hostPort` as
+`rememberHostOnPairing` so the key matches the Remembered-Hosts
+account id byte-for-byte; store atomic save + corrupt-JSON paths
+correct (same-dir temp + `replaceItemAt`, temp removed on failure,
+every corrupt shape → empty, idempotent add/remove/toggle, empty ids
+rejected); L10n-only user-facing strings (the icon column's `""` title
+is intentional blanking, not a display string); the 49 new checks (47
+FavoritesSuite + 2 L10n) assert as documented; `swift build` (debug)
+exit 0; `swift run RemoteWindowsAppTests` exit 0 EXACTLY
+`TOTAL: 2366 checks across 26 suites, 0 failure(s)`; `swift build
+-c release` exit 0; `bash tools/package_app.sh` exit 0 STATUS
+package_ok, 15/15 per-file hashes + `codesign --verify --strict` exit
+0; product-binary sha256 (the `0b921911…` above) reproduced.
+OWNERSHIP RULING — Core placement **ACCEPTED**: the
+runner-depends-on-Core claim is VERIFIED (Package.swift:
+`RemoteWindowsAppTests` is an `.executableTarget` with
+`dependencies: ["RemoteWindowsCore"]` only and `@testable import
+RemoteWindowsCore` — the tested model must live in a library target,
+not the AppKit app executable), and the Core change is PURELY
+additive (one new `FavoritesStore.swift` + 2 JSON resource-data lines;
+ZERO edits to any existing Core source); the alternative (a new
+library target + Package.swift edit) is heavier and touches build
+config; all UI wiring stays in the C-FOUND-owned
+`AppController.swift`. HUMAN:DISPLAY re-run PENDING — the favorites
+UI (checkbox wiring, star column cells, count-label/visibility refresh
+paths) is verified only by the user's human-in-the-box re-run of
+`dist/RemoteWindows.app`; it rides the SAME pending user re-run as the
+HI-BOX-VIDEO-FIX consent run (host tree, base main @ `45755796…` — the
+live WGC capture-share verification) and the HI-BOX-UI-FIX entry
+above (video-channel label + scroll reachability + catalog launch of
+Notepad) — one re-run covers all of it.)
 
 ---
 
