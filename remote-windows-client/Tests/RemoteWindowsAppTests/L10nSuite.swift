@@ -49,6 +49,11 @@ enum L10nSuite {
             // (distinct from the unpaired `catalog.launchBlocked`).
             harness.expectEqual(L10n.t("catalog.launchUnsupported"),
                                 "The Windows Host does not support launching applications")
+            // HI-BOX-FAV-01: the client-local favorites filter + its
+            // empty state (favorites ∩ search shown zero rows).
+            harness.expectEqual(L10n.t("catalog.favorites"), "Favorites")
+            harness.expectEqual(L10n.t("catalog.favoritesEmpty"),
+                                "No favorite applications match")
         },
     ]
 }

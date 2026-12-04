@@ -22,6 +22,7 @@ harness.runAll(ProtocolVectorSuite.cases)
 harness.runAll(FramingSuite.cases)
 harness.runAll(SignalingClientSuite.cases)
 harness.runAll(CatalogLaunchSuite.cases)
+harness.runAll(FavoritesSuite.cases)
 harness.runAll(MediaFramingSuite.cases)
 harness.runAll(MediaKeysSuite.cases)
 harness.runAll(MediaAeadSuite.cases)
@@ -43,7 +44,7 @@ harness.runAll(MediaReconnectSuite.cases)
 
 let total = harness.checks
 print("")
-print("TOTAL: \(total) checks across 25 suites, \(harness.failures) failure(s)")
+print("TOTAL: \(total) checks across 26 suites, \(harness.failures) failure(s)")
 exit(harness.failures == 0 ? 0 : 1)
 #else
 print("RemoteWindowsAppTests is a debug-configuration test runner; build in debug (swift run RemoteWindowsAppTests) to run the suites.")

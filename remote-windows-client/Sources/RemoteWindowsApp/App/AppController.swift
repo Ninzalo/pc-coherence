@@ -24,6 +24,11 @@ final class AppController: NSObject, NSWindowDelegate,
     /// the model is unit-testable; this controller is the thin AppKit
     /// layer over it).
     private var model: CatalogLaunchModel!
+    /// Client-local per-host catalog favorites (task HI-BOX-FAV-01):
+    /// the AppKit-free model over the JSON preference file (owned by
+    /// this controller — the thin AppKit layer is the same pattern as
+    /// the launch/resize/frame-rate models).
+    private var favoritesStore: FavoritesStore!
 
     private var stateLabel: NSTextField!
     private var hostNameLabel: NSTextField!
@@ -39,6 +44,11 @@ final class AppController: NSObject, NSWindowDelegate,
     private var catalogCountLabel: NSTextField!
     private var catalogStatusLabel: NSTextField!
     private var searchField: NSSearchField!
+    /// The "Favorites" filter checkbox (HI-BOX-FAV-01): restricts the
+    /// table to favorited apps (combined with the search text).
+    private var favoritesFilterButton: NSButton!
+    /// The search + Favorites-filter row (hidden with the list).
+    private var catalogFilterRow: NSStackView!
     private var catalogTable: NSTableView!
     private var catalogTableScroll: NSScrollView!
     private var catalogLaunchRow: NSStackView!
@@ -203,6 +213,7 @@ final class AppController: NSObject, NSWindowDelegate,
 
     private static let catalogNameColumnID = NSUserInterfaceItemIdentifier("catalog.name")
     private static let catalogStatusColumnID = NSUserInterfaceItemIdentifier("catalog.status")
+    private static let catalogFavoritesColumnID = NSUserInterfaceItemIdentifier("catalog.favorites")
 
     static let clientVersion = "0.1.0"
 
@@ -217,6 +228,10 @@ final class AppController: NSObject, NSWindowDelegate,
         // RemoteWindowsCore so the gates are unit-testable; the
         // capability gate reads the Host's HELLO through the client).
         self.model = CatalogLaunchModel(client: wiredClient)
+        // HI-BOX-FAV-01: the client-local favorites (JSON preference
+        // file — read on launch, so the per-host lists survive app
+        // restarts and re-pairings with the same host).
+        self.favoritesStore = FavoritesStore()
         self.powerModel = PowerControlModel(client: wiredClient)
         self.resizeModel = RemoteWindowResizeController(client: wiredClient)
         // FR-06 (task RW-C-012): the frame-rate control model (the
@@ -501,19 +516,45 @@ final class AppController: NSObject, NSWindowDelegate,
         searchField.translatesAutoresizingMaskIntoConstraints = false
         searchField.placeholderString = L10n.t("catalog.search.placeholder")
         searchField.delegate = self
-        searchField.widthAnchor.constraint(equalToConstant: 520).isActive = true
+        searchField.widthAnchor.constraint(equalToConstant: 470).isActive = true
+
+        // HI-BOX-FAV-01: the "Favorites" filter (same checkbox style as
+        // the Frame Rate section's Auto-adjust toggle): checked ⇒ the
+        // table shows only favorited apps, combined with the search
+        // text (favorites ∩ search match). Client-local — toggling
+        // sends nothing to the Host.
+        favoritesFilterButton = NSButton(
+            checkboxWithTitle: L10n.t("catalog.favorites"),
+            target: self,
+            action: #selector(favoritesFilterToggled))
+        favoritesFilterButton.state = .off
+        let catalogFilterRow = NSStackView(views: [searchField,
+                                                   favoritesFilterButton])
+        catalogFilterRow.orientation = .horizontal
+        catalogFilterRow.alignment = .centerY
+        catalogFilterRow.spacing = 8
+        self.catalogFilterRow = catalogFilterRow
 
         catalogTable = NSTableView()
         let nameColumn = NSTableColumn(identifier: Self.catalogNameColumnID)
         nameColumn.title = L10n.t("catalog.column.name")
-        nameColumn.width = 320
+        nameColumn.width = 300
         nameColumn.minWidth = 120
         let statusColumn = NSTableColumn(identifier: Self.catalogStatusColumnID)
         statusColumn.title = L10n.t("catalog.column.status")
-        statusColumn.width = 180
+        statusColumn.width = 170
         statusColumn.minWidth = 100
+        // HI-BOX-FAV-01: the per-row star toggle (a narrow icon column
+        // — the row's star reflects favorited/not for the CURRENT
+        // host). No header text (the column is icon-only).
+        let favoritesColumn = NSTableColumn(identifier: Self.catalogFavoritesColumnID)
+        favoritesColumn.title = ""
+        favoritesColumn.width = 32
+        favoritesColumn.minWidth = 32
+        favoritesColumn.maxWidth = 40
         catalogTable.addTableColumn(nameColumn)
         catalogTable.addTableColumn(statusColumn)
+        catalogTable.addTableColumn(favoritesColumn)
         catalogTable.usesAlternatingRowBackgroundColors = true
         catalogTable.allowsMultipleSelection = false
         catalogTable.dataSource = self
@@ -534,7 +575,7 @@ final class AppController: NSObject, NSWindowDelegate,
         catalogLaunchRow.orientation = .horizontal
         catalogLaunchRow.spacing = 8
 
-        let section = NSStackView(views: [catalogHeaderRow, searchField,
+        let section = NSStackView(views: [catalogHeaderRow, catalogFilterRow,
                                           catalogTableScroll, catalogLaunchRow])
         section.orientation = .vertical
         section.alignment = .leading
@@ -1028,6 +1069,56 @@ final class AppController: NSObject, NSWindowDelegate,
         }
     }
 
+    // MARK: Catalog favorites (HI-BOX-FAV-01)
+
+    /// The host identity for favorites: the SAME key the Remembered
+    /// Hosts feature uses (`hostName|address:port` —
+    /// `RememberedHostsModel.accountID`), so a favorites list follows
+    /// the remembered-host identity exactly (the same host at a
+    /// different endpoint = a different list). Unpaired (no host name
+    /// yet) ⇒ the empty key, which has no favorites (an honest empty
+    /// state — the section is hidden unpaired anyway).
+    private func currentHostKey() -> String {
+        guard let hostName = client.hostName else { return "" }
+        return RememberedHostsModel.accountID(
+            hostName: hostName,
+            address: preferences.hostAddress,
+            port: preferences.hostPort)
+    }
+
+    /// The rows the catalog table shows: the model's search-filtered +
+    /// sorted entries, further restricted to the CURRENT host's
+    /// favorites when the filter checkbox is on (favorites ∩ search
+    /// match). A favorite whose app left the host's catalog simply has
+    /// no row (stale favorites are inert — the filter is a pure
+    /// `filter` over live entries, never a lookup that can fail).
+    private var visibleCatalogEntries: [AppEntry] {
+        let base = model.visibleEntries
+        guard favoritesFilterButton.state == .on else { return base }
+        return FavoritesStore.applyFavoritesFilter(
+            base, favorites: Set(favoritesStore.favorites(for: currentHostKey())))
+    }
+
+    /// The "Favorites" filter checkbox: re-filter the table + the
+    /// count label (client-local — nothing is sent to the Host).
+    @objc private func favoritesFilterToggled() {
+        refreshCatalogUI()
+    }
+
+    /// The per-row star: toggle membership for the CURRENT host (one
+    /// store mutation; the store persists it; the row's star is
+    /// re-mirrored by the reload). Client-local — no packet goes out,
+    /// so the star works regardless of the `launch` capability gate.
+    /// With the filter on, unfavoriting a visible row removes it from
+    /// the table (the filter semantics — honest, not hidden).
+    @objc private func toggleFavoriteAction(_ sender: NSButton) {
+        let row = sender.tag
+        guard row >= 0, row < visibleCatalogEntries.count else { return }
+        let appID = visibleCatalogEntries[row].appID
+        favoritesStore.toggle(appID, for: currentHostKey())
+        refreshCatalogUI()
+    }
+
     // MARK: Power actions (task RW-C-010, FR-08 client)
 
     /// Sleep control: CONFIRMATION DIALOG FIRST (names the PC + the
@@ -1357,13 +1448,24 @@ final class AppController: NSObject, NSWindowDelegate,
         let hasEntries = model.entries.count > 0
         let listVisible = paired && hasEntries
         catalogSection.isHidden = !paired
-        searchField.isHidden = !listVisible
+        catalogFilterRow.isHidden = !listVisible
         catalogTableScroll.isHidden = !listVisible
         catalogLaunchRow.isHidden = !listVisible
         if paired {
-            catalogCountLabel.stringValue = hasEntries
-                ? String(model.entries.count) + " " + L10n.t("catalog.available")
-                : L10n.t("catalog.empty")
+            // HI-BOX-FAV-01: with the Favorites filter on, the count
+            // label reflects the SHOWN rows (favorites ∩ search);
+            // zero shown rows get the favorites-specific empty state.
+            // Without it, the behavior is unchanged (total count).
+            if favoritesFilterButton.state == .on {
+                let shown = visibleCatalogEntries.count
+                catalogCountLabel.stringValue = shown > 0
+                    ? String(shown) + " " + L10n.t("catalog.available")
+                    : L10n.t("catalog.favoritesEmpty")
+            } else {
+                catalogCountLabel.stringValue = hasEntries
+                    ? String(model.entries.count) + " " + L10n.t("catalog.available")
+                    : L10n.t("catalog.empty")
+            }
         }
         refreshTableRows()
     }
@@ -1375,7 +1477,7 @@ final class AppController: NSObject, NSWindowDelegate,
         let previousAppID = selectedAppID()
         catalogTable.reloadData()
         if let appID = previousAppID,
-           let index = model.visibleEntries.firstIndex(where: { $0.appID == appID }) {
+           let index = visibleCatalogEntries.firstIndex(where: { $0.appID == appID }) {
             catalogTable.selectRowIndexes(IndexSet(integer: index),
                                           byExtendingSelection: false)
         } else {
@@ -1397,8 +1499,8 @@ final class AppController: NSObject, NSWindowDelegate,
 
     private func selectedAppID() -> String? {
         let row = catalogTable.selectedRow
-        guard row >= 0, row < model.visibleEntries.count else { return nil }
-        return model.visibleEntries[row].appID
+        guard row >= 0, row < visibleCatalogEntries.count else { return nil }
+        return visibleCatalogEntries[row].appID
     }
 
     private func handleAppStatus(_ status: AppStatus) {
@@ -1413,14 +1515,39 @@ final class AppController: NSObject, NSWindowDelegate,
     // MARK: Table data source / delegate
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        model.visibleEntries.count
+        visibleCatalogEntries.count
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?,
                    row: Int) -> NSView? {
         guard let tableColumn,
-              row >= 0, row < model.visibleEntries.count else { return nil }
-        let entry = model.visibleEntries[row]
+              row >= 0, row < visibleCatalogEntries.count else { return nil }
+        let entry = visibleCatalogEntries[row]
+        // HI-BOX-FAV-01: the per-row star (icon-only, borderless; the
+        // filled star = favorited for the current host). The tag
+        // carries the row (view reuse re-points it every pass).
+        if tableColumn.identifier == Self.catalogFavoritesColumnID {
+            let identifier = NSUserInterfaceItemIdentifier("catalog.favcell")
+            let button: NSButton
+            if let reused = tableView.makeView(withIdentifier: identifier, owner: self)
+                as? NSButton {
+                button = reused
+            } else {
+                let fresh = NSButton()
+                fresh.identifier = identifier
+                fresh.isBordered = false
+                fresh.imageScaling = .scaleProportionallyDown
+                fresh.target = self
+                fresh.action = #selector(toggleFavoriteAction(_:))
+                button = fresh
+            }
+            button.tag = row
+            let favorite = favoritesStore.isFavorite(entry.appID,
+                                                     for: currentHostKey())
+            button.image = NSImage(systemSymbolName: favorite ? "star.fill" : "star",
+                                   accessibilityDescription: L10n.t("catalog.favorites"))
+            return button
+        }
         let identifier = NSUserInterfaceItemIdentifier("catalog.cell")
         let label: NSTextField
         if let reused = tableView.makeView(withIdentifier: identifier, owner: self)

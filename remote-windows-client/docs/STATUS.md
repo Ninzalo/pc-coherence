@@ -1,5 +1,124 @@
 # macOS Client — STATUS
 
+Last updated: 2026-12-04 (HI-BOX-FAV-01 C-FOUND — user-requested feature:
+"make a 'favorites' filter to the applications list (and add a button to
+add the app to that list)"; macOS Client tree only, NO protocol change,
+NO host-tree change):
+
+FEATURE — the Applications catalog section (main window, last section)
+gains (a) a "Favorites" filter checkbox next to the search field (same
+`NSButton(checkboxWithTitle:)` style as the Frame Rate section's
+Auto-adjust toggle) that, when checked, restricts the table to
+favorited apps COMBINED with the search text (favorites ∩ search
+match), and (b) a per-row star toggle in a new narrow icon column
+(borderless `star` / `star.fill` SF Symbol button; filled = favorited
+for the CURRENT host) that adds/removes the row's app for the current
+host. Count label: with the filter ON it shows the SHOWN-row count
+(favorites ∩ search), with a favorites-specific empty string when zero
+rows show; with the filter OFF the existing behavior is unchanged
+(total catalog count). The star is client-local — it sends NOTHING to
+the Host and works regardless of the `launch` capability gate.
+
+PERSISTENCE — app-level local user preference, per host: one small
+JSON file at `~/Library/Application Support/RemoteWindows/favorites.json`
+(product-name directory, matching the `RemoteWindows` binary /
+`com.pc-coherence.remotewindows` bundle family; directory created on
+first save), shaped `{ "<hostKey>": ["app-id", ...], ... }`. hostKey
+REUSES the Remembered Hosts identity verbatim:
+`RememberedHostsModel.accountID` = `hostName|address:port` (the same
+key format the Remembered Hosts feature keys its entries by — the
+AppController derives it from `client.hostName` + the connected
+endpoint, exactly as `rememberHostOnPairing` does). Only opaque,
+host-specific `app_id`s are persisted — NEVER display names. Not
+session material, no secrets (a local allow-list of catalog ids).
+Missing/unreadable/malformed JSON → the store starts EMPTY (silent —
+no crash, no spurious UI error); a favorite whose app the Host no
+longer serves is simply not shown (stale favorites are inert, never an
+error — the filter is a pure `filter` over the live catalog). Writes
+are atomic-ish: temp file in the same directory + atomic
+`replaceItemAt` (a crash mid-save leaves either the old or the new
+file, never a torn one). Lists persist across app restarts and
+re-pairings with the same host; per-host isolation (the same app_id on
+two hosts = independent lists).
+
+DESIGN DECISIONS — (1) Model placement: the `FavoritesStore`
+(AppKit-free, URL-injectable `init(fileURL:)` with the production
+default; `favorites(for:)` / `isFavorite` / `add` / `remove` /
+`toggle` → new state / `hostKeys` + the pure
+`applyFavoritesFilter(_:favorites:)` for the favorites ∩ search
+decision) is a NEW file in `Sources/RemoteWindowsCore/Apps/` — the
+task asked for app-level, but the REQUIRED unit tests live in the
+2317-check custom runner (`RemoteWindowsAppTests`), which depends ONLY
+on `RemoteWindowsCore` (a SwiftPM executable target — the
+`RemoteWindowsApp` product — cannot be a dependency), so a library
+target is the only place the store can be unit-tested. The addition is
+PURELY additive: one new file, ZERO edits to any existing Core source;
+all UI wiring stays in the C-FOUND-owned
+`Sources/RemoteWindowsApp/App/AppController.swift` (the same
+model/Core + thin-AppKit pattern as catalog/resize/frame-rate). (2)
+L10n: two NEW keys — `catalog.favorites` ("Favorites") and
+`catalog.favoritesEmpty` ("No favorite applications match") — added to
+the centralized `Sources/RemoteWindowsCore/Resources/Localizable.en.json`
+(resource DATA only — no L10n.swift / Core code change); every new
+user-facing string goes through `L10n.t`. (3) Layout: the filter row is
+`[searchField (470pt), checkbox]` (search field narrowed 520→470 to
+keep the row within the 520pt table width); the star column is 32pt
+(widths: name 300 / status 170 / favorites 32, total ≤ 520). (4)
+`remove` of a host's last favorite drops the host key (no empty
+entries in the file); `add`/`remove`/`toggle` report the NEW
+membership state and are idempotent; empty app ids are rejected.
+
+VERIFICATION (this Mac mini, branch `agent/C-FOUND/HI-BOX-FAV-01`,
+base main @ `45755796c772914ea1bcc61857d8fdd4c7d68237`, clean; macOS
+27.2.1, Swift CLT) — `swift build` (debug) → exit 0, `Build complete!`;
+`swift run RemoteWindowsAppTests` → exit 0, EXACTLY `TOTAL: 2366 checks
+across 26 suites, 0 failure(s)` (baseline 2317/25 + 49 new checks in
+the new `FavoritesSuite` — persistence round-trip across reloads,
+add/remove/toggle idempotence + reported state, per-host isolation
+(incl. across reload), corrupt/odd-JSON ⇒ empty (garbage, top-level
+array, non-array value, non-string ids, empty file, empty-id
+normalization), save creates the directory chain + leaves no `.tmp`
+behind + byte-stable on no-op, empty-app-id rejection, favorites ∩
+search at model level (incl. ∅-is-honest + empty set), removed-favorite
+graceful (catalog shrank: removed app simply not shown, stored list
+keeps it) — + 2 new L10n key checks in `L10nSuite`); NOTE: `swift test`
+exits 1 with "no tests found" under this CLT — EXPECTED, the custom
+runner is authoritative. `swift build -c release` → exit 0, `Build
+complete!` (ALL targets, incl. the debug-only stubbed test runner).
+`bash tools/package_app.sh` → exit 0, `STATUS package_ok`, 15/15
+per-file `ARTIFACT` hashes (+ the .app zip) and `codesign --verify
+--strict` → exit 0 ("valid on disk", "satisfies its Designated
+Requirement"; ad-hoc, com.pc-coherence.remotewindows, arm64). NEW
+product binary `Contents/MacOS/RemoteWindowsApp` sha256
+`0b921911d7952538ffbf160becb485c72e141383ef44ae62feeda96be24ba80b`
+(CHANGED from the merged-main record
+`b59552d232058da705c04c61013bee50881398c159fb28d8e53d0b5e42b9402d` —
+EXPECTED: the product binary changed). Protocol UNCHANGED: canonical
+`remote-windows-host/protocol/remote_windows.proto` AND this tree's
+pinned snapshot `Protocol/Contract/remote_windows.proto` both sha256
+`e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`
+(verified). HONEST LIMITATIONS: the AppKit UI itself (the checkbox
+wiring, the star column cells, the count-label/visibility refresh
+paths) is NOT unit-testable — the suite is logic-level and does not
+touch `AppController`'s window construction; a headless UI test is not
+possible on this CLT (no display), so the favorites UI is verified by
+the user's human-in-the-box re-run (HUMAN:DISPLAY) — NOT RUN headless,
+NOT claimed passed. Headless GUI smoke of the release binary: NOT RUN
+(GUI app, no display — the human re-run covers it).
+
+FILES — NEW: `Sources/RemoteWindowsCore/Apps/FavoritesStore.swift`
+(store + pure filter), `Tests/RemoteWindowsAppTests/FavoritesSuite.swift`
+(8 cases / 47 checks); EDITED:
+`Sources/RemoteWindowsApp/App/AppController.swift` (filter checkbox +
+star column + `currentHostKey`/`visibleCatalogEntries` + refresh paths),
+`Sources/RemoteWindowsCore/Resources/Localizable.en.json` (+2 keys),
+`Tests/RemoteWindowsAppTests/main.swift` (suite registration, 25→26),
+`Tests/RemoteWindowsAppTests/L10nSuite.swift` (+2 key checks),
+`docs/STATUS.md` (this entry). **NOT MERGED** (branch
+`agent/C-FOUND/HI-BOX-FAV-01`; no push to main).
+
+---
+
 Last updated: 2026-12-03 (HI-BOX-UI-FIX C-FOUND — two live human-in-the-box
 UI defects in the macOS Client fixed in ONE file: (A) the main window's
 content column is now scrollable, so the last sections (Keyboard Shortcuts

@@ -34,6 +34,8 @@
   "catalog.column.status": "Status",
   "catalog.launchBlocked": "Launch is available only while paired with the Windows Host",
   "catalog.launchUnsupported": "The Windows Host does not support launching applications",
+  "catalog.favorites": "Favorites",
+  "catalog.favoritesEmpty": "No favorite applications match",
   "power.title": "Power",
   "power.sleep.button": "Sleep",
   "power.shutdown.button": "Shut Down",
