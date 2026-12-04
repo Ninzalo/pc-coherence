@@ -614,8 +614,25 @@ int AppController::runGui(const Options& opts) {
     void onEncodedFrame(const core::EncodedFrame& f) override {
       inner->onEncodedFrame(f);
     }
+    // HI-BOX-ENC-FIX (H-MEDIA, Fix C extension): MID-STREAM encoder
+    // errors (the MFT's MEError -> mft_error_%08X, encode_failed,
+    // encoder_wedged_leaked, mft_cxx_exception) were metrics-only here
+    // (LatestFrameStore counters) and INVISIBLE in the host log — a
+    // session whose adopted encoder is dead (negotiates, starts, never
+    // produces output: measured on this PC for Intel QSV, session 0,
+    // 2026-12-04 — the fallback can adopt it when the DX12 candidate
+    // fails) would show Running + zero frames with no log line at
+    // all. The WARN capture.encoded_error event (window + short
+    // structured reason token, secret-free) makes that state
+    // diagnosable from host.log alone. "start_failed" is NOT logged
+    // here — the manager emits it right before onEncoderStartFailed,
+    // which already carries the full per-candidate detail.
     void onEncoderError(const std::string& window_id,
                         const std::string& reason) override {
+      if (log && reason != "start_failed") {
+        log->write(app::LogLevel::Warn, "capture.encoded_error",
+                   {{"window", window_id}, {"reason", reason}});
+      }
       inner->onEncoderError(window_id, reason);
     }
     void onWindowReleased(const std::string& window_id) override {
