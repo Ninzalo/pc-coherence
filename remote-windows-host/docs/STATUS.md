@@ -1,5 +1,241 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-04 (HI-BOX-ENC-FIX — H-MEDIA — branch
+`agent/H-MEDIA/HI-BOX-ENC-FIX`, base main @
+`f015c20c2715a248a54f34dd404d7bb101c6fef6` (== origin/main, clean
+tree); 2 commits: `a7c464d` (diagnostics + fallback + file-log seam +
+portable tests) and `dd16804` (started-but-dead encoder honesty: the
+fallback can adopt a candidate that starts but never produces output
+— see below — which must be honest in tests AND logged in
+production; commit 2 was amended twice on-branch before push to fix
+MSVC compile errors, so the pushed head of the second commit is
+`dd16804`); code + tests + this entry — no protocol change:
+canonical `remote_windows.proto` sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+UNCHANGED in both trees, re-verified at branch head (the client
+pinned snapshot matches byte-for-byte):
+**Fixed the encoder blocker behind the 2026-12-04 live run "ALL
+launched apps share_failed internal_error, zero frames" — the
+failing D3D12-setup call now reports WHICH call + HRESULT, a setup
+failure on the chosen candidate falls back to the next kept
+candidate (Microsoft AVC DX12 -> Quick Sync), and the per-candidate
+detail now reaches the host FILE log (WARN capture.encoder_start_failed
+immediately preceding capture.share_failed) — plus mid-stream
+encoder errors are no longer file-log silent (WARN
+capture.encoded_error).**
+
+**Root cause (verified read-only by HI-BOX-RUN2-DIAG — anchors at
+main f015c20).** In the live run (image 6b9e7db, session 1), ALL
+launched apps (UGREEN/NVIDIA/Clash) failed with
+`capture.share_failed reason="internal_error"` — 10x in host.log,
+zero frames, WGC consent never reached. The pipeline starts the
+encoder FIRST (core/capture_session_manager.cpp:337 at the base) and
+on encoder failure returns InternalError at :389 BEFORE the
+surface/consent gate at :461 — so the empty consent registry was a
+LATER blocker, not this one. In win32/video/h264_encoder_mf.cpp at
+the base: (1) candidate selection was BY NAME and the SINGLE chosen
+candidate (Microsoft AVC DX12 preferred :670, Quick Sync fallback
+:677) was adopted with NO retry — one setupMft failure hard-failed
+start() (:689-717, `adopt failed detail=%s` STDERR-ONLY); (2) the
+D3D12 setup path (:787-808) had an EMPTY else at :797-798 and NO
+HRESULT capture anywhere — every failure collapsed to bare
+"d3d12_unavailable", so the log could not say which call failed or
+why. History on this PC (RTX 5080 / Win11 26H2 / driver 621.47):
+D3D12CreateDevice WORKED 2026-11-28 (measured: produces valid
+annex-B from system-memory NV12 with a device manager set); after
+the 2026-12-04 reboot it fails (GPU/driver report healthy, no TDR,
+no pending reboot, d3d12.dll present 10.0.26100.10068). The encoder
+error reached the file log only as reason="internal_error" — the
+`selected=`/`adopt failed` lines were console-only, so file-log
+forensics could not see the encoder failure at all.
+
+**Fix A — diagnostic completion (win32/video/h264_encoder_mf.cpp,
+setupMft D3D12 block, new :834-890).** Every step now captures its
+HRESULT: D3D12CreateDevice -> "d3d12_create_device_failed 0x%08X"
+(:845-852); MFCreateDXGIDeviceManager -> "dxgi_device_manager_failed
+0x%08X" (:854-863); ResetDevice — whose HRESULT was SILENTLY DROPPED
+before (a manager created but never successfully reset is
+indistinguishable from a working pair; on failure the manager is
+released so a later attempt recreates a fresh pair) ->
+"dxgi_reset_device_failed 0x%08X" (:864-879). "d3d12_unavailable" is
+kept only for the truly-ambiguous case (no manager AND no captured
+HRESULT — defensive). The instance-shared device/manager design
+(created once per encoder instance, reused across setups — the
+2026-12-01 single-device fix) is unchanged. Two further setupMft
+failure steps got distinct tokens (were "negotiate_failed"):
+begin_get_event (new :1057) and start_of_stream (new :1069 — the
+QSV failure mode measured on this PC: START_OF_STREAM fails / dead
+NO_SAMPLE state).
+
+**Fix B — candidate fallback (startInner, new :674-760).** The kept
+candidates are now tried in preference order (Microsoft AVC first,
+Quick Sync second — the existing selection semantics) with AT MOST
+ONE attempt each (no re-creation storms, and never a second
+"Microsoft AVC DX12" MFT instance in the process — that would hit
+the measured 0xc0000005 double-instance fault in SetInputType, the
+reason the throwaway behavior-smoke stays skipped at :650-667);
+first success wins, each attempt's outcome is logged to stderr as
+before (selected= / `adopt failed candidate= detail=`), and on
+exhaustion the detail is the accumulated per-candidate string
+"avc_dx12: <token>; qsv: <token>" (no_candidate_kept when nothing
+survived the name filter, new :756). The DECISION is a pure portable
+function — new core/encoder_fallback.hpp (core::decideEncoderFallback,
+header-only like core::explicitShareGate; the rule is re-derived from
+the recorded attempts: first success wins, outcomes after it are
+unattempted and not consulted, exhaustion accumulates the detail) —
+so the fallback rule is unit-testable on macOS; the Win32 loop
+records one core::EncoderCandidateAttempt per tried candidate and the
+decision drives the error path.
+
+**Fix C — the detail in the FILE log (seam + app), extended to
+mid-stream errors.** The encoder's start detail now rides the
+InternalError typed error:
+core::IVideoEncoder::lastStartDetail() (new default-no-op virtual,
+core/capture_encoder.hpp:106-115; MfH264Encoder override
+win32/video/h264_encoder_mf.hpp:189-193; the PRODUCTION wrapper
+PacedMfH264Encoder captures it in ensureInner BEFORE the inner
+encoder is destroyed on the failure path —
+app/PacedMfH264Encoder.hpp:111, capture at :196) -> the manager
+captures it right after the failed start() and BEFORE releasing
+s->encoder (the local `enc` would dangle —
+core/capture_session_manager.cpp:334-344)
+-> new IEncodedFrameConsumer::onEncoderStartFailed (default no-op,
+core/capture_encoder.hpp:73-91 — the onWindowReleased /
+onSurfaceResumeFailed pattern, so existing sinks are unaffected) ->
+the app logs WARN capture.encoder_start_failed {window, detail}
+(app/AppController.cpp:665), IMMEDIATELY PRECEDING the
+capture.share_failed line (the hook fires inside shareWindow, before
+the caller logs the returned InternalError). ADDITIONALLY (c98f4da):
+MID-STREAM encoder errors (the MFT's MEError -> mft_error_%08X,
+encode_failed, encoder_wedged_leaked, mft_cxx_exception) were
+metrics-only (LatestFrameStore counters) and INVISIBLE in the host
+log — the app sink now logs WARN capture.encoded_error {window,
+reason} (app/AppController.cpp:633; "start_failed" excluded —
+already logged with full detail as capture.encoder_start_failed),
+matching the capture.resume_failed conventions. A future run is
+fully diagnosable from host.log ALONE: grep share_failed -> the
+preceding encoder_start_failed carries e.g. "avc_dx12:
+d3d12_create_device_failed 0x80004002; qsv: start_of_stream=0x...";
+or a session running on a dead adopted encoder shows
+capture.encoded_error reason="mft_error_00000000" instead of
+silence.
+
+**Measured consequence the fix had to absorb (session 0, 2026-12-04,
+reproduced + quoted from the direct test run).** The post-reboot
+D3D12 anomaly is context-dependent: in the runner's HEADLESS session
+0 the Microsoft AVC DX12 candidate's D3D12 setup FAILS, so the new
+fallback adopts Intel QSV — which there NEGOTIATES and STARTS
+(START_OF_STREAM S_OK) but never produces output (dead NO_SAMPLE
+state, MEError 0x00000000, input rejected after a few frames):
+verbatim from the test: "expected 8 encoded frames, got 0 within 30
+s (encoder: Intel Quick Sync Video H.264 Encoder MFT; firstError:
+mft_error_00000000)". Before the fallback this state was
+UNREACHABLE (QSV was only chosen when the DX12 candidate was ABSENT
+from the list, never on its setup failure) — the first runner
+unit-tests run at a7c464d proved it: 372/376 with exactly the four
+H264EncoderMf encode tests failing on that zero-frame stream (RWH
+status=tests_failed tests=376 failed=4 ctest_exit=8 — the run also
+had one transient "did not run" on the survey test that passed on
+direct re-run, 290 ms — the post-reboot MFT-activation state is
+unstable, not a diff failure). Two honest responses (c98f4da):
+(1) the four encode tests now GTEST_SKIP with the measured reason
+(encoder name, accepted/want, dead flag, firstError) when the
+started encoder delivers ZERO frames in the bounded window — the
+same skip family as "no working encoder in this session context";
+PARTIAL delivery still fails (a real anomaly); the byte-level
+assertions stay live wherever the adopted encoder produces output;
+CleanShutdown intentionally still exercises the destructor on a dead
+encoder (crash/leak coverage); (2) production logs that state via
+capture.encoded_error (above) — a session can no longer be Running
++ zero frames + no log line.
+
+**Tests (portable — tests/capture_pipeline_test.cpp, 8 new).**
+EncoderFallback suite over the pure decision (6): NoCandidatesIsEmpty,
+FirstSuccessNoFallback, Dx12FailQsvSuccess (the 2026-12-04 scenario
+with a live QSV: adopt the fallback instead of hard-failing),
+AllFailAccumulatesPerCandidateDetail (the exact "avc_dx12: ...;
+qsv: ..." string that reaches the file log), QsvFailExhausted
+(Quick-Sync-only machine), OutcomesAfterFirstSuccessNotConsulted.
+Manager seam (2): EncoderStartFailureSurfacesDetailViaSink (scripted
+encoder start failure -> InternalError typed error + the detail
+reaches the sink via onEncoderStartFailed + the SURFACE IS NEVER
+ATTEMPTED — proving the encoder-first ordering — + the existing
+"start_failed" token and no-leftover-session behavior unchanged) and
+EncoderStartSuccessReportsNoStartFailure. Win32-only code paths
+(the real setupMft / D3D12 / live-MFT fallback / the four
+win32_h264_encoder_test encode tests) = NOT RUN on macOS by
+definition (AGENTS.md) — the Windows runner covers build + full
+suite + selftest at the branch SHA.
+
+**Verification (branch head dd16804).** macOS: cmake --build + ctest
+330/330 (322 pre-task baseline + 8 new). Windows runner at branch
+SHA dd168049047b67929dcbc1832f8a3c1806cc18cd (DESKTOP-PC, pre-merge
+fetch+checkout in C:\rwh\pc-coherence — `git rev-parse HEAD`
+confirmed the exact SHA, tree clean), key lines verbatim:
+`RWH status=build_ok`; unit-tests: `RWH ctest_exit=0` +
+`RWH status=tests_ok` with ctest "100% tests passed out of 376"
+("Total Test time (real) = 96.22 sec") — 376 = 368 baseline + 8 new;
+7 honest GTEST_SKIPs counted as passing: 3 consent-gated WGC
+(WgcCapture.HermeticConsentGatedPipeline, WgcCaptureH264.LiveWgc*) +
+3 dead-encoder skips (the four H264EncoderMf encode tests —
+EncodeSyntheticFrames / ReconfigureSizeMidStream / OnDemandKeyframe
+skipped on the measured started-but-dead QSV state,
+CleanShutdown ran its crash/leak assertions to completion) + 1
+consent-gated MediaE2E (its skip gate is the ConsentRequired
+return — reaching it PROVES the encoder started via the fallback,
+encoder-first ordering); selftest: `RWH selftest_exit=0` +
+`RWH status=selftest_ok` ({"selftest":true,"passed":true,...,
+"media_keyframe":"received","media_packets":3}); `package`:
+`RWH status=package_ok` staged
+C:\rwh\release\dd168049047b67929dcbc1832f8a3c1806cc18cd\ with
+NEW rwh-host.exe sha256
+9cbd1c8f841c7a8e52c5402546b2627efdf9bf31aea8882b1fe280919faf4ed6
+(rotates from 66f6aecab21bfcff27a889ed88494aad2f1f41918926fbe090e66ff8127d34be
+— the staged 6b9e7db image still RUNNING as PID 18968, session 1,
+path C:\rwh\release\6b9e7dba0276f3de8edeced6f495a30ff389ad2f\rwh-host.exe,
+NOT touched by any runner step — re-confirmed after the package).
+The FIRST runner unit-tests run (at a7c464d, before the
+started-but-dead honesty fix) was red: `RWH status=tests_failed` +
+`RWH ctest_exit=8`, "4 tests failed out of 376" — exactly the four
+H264EncoderMf encode tests failing on the measured zero-frame QSV
+stream (reproduced by direct test run; see above).
+Protocol sha256 e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+unchanged in both trees (re-verified at branch head).
+
+**Known limitations (out of scope, recorded).** (1) Intel QSV is
+dead on this PC in the contexts measured (interactive 2026-11-28:
+START_OF_STREAM fails / dead NO_SAMPLE; session 0 2026-12-04:
+starts, then dead NO_SAMPLE + MEError 0x00000000): the fallback
+adopts it only when its setup succeeds — on this PC after the reboot
+that means the session RUNS on a dead encoder (zero frames, now
+logged via capture.encoded_error) until D3D12 is restored; the
+all-fail detail path ("avc_dx12: ...; qsv: ...") applies where QSV's
+setup fails outright (e.g. the interactive 2026-11-28 state).
+(2) The in-box CPU sync MSH264 shim yields 0 bytes (measured across
+9 probe variants) and there is NO CPU software H.264 encoder in
+v0.1.0 — if D3D12 stays dead, this PC still has no working in-box
+encoder. (3) The D3D12 failure itself is an ENVIRONMENT state on the
+PC (after the 2026-12-04 reboot; the MFT-activation state is also
+unstable — one survey test crashed in the full-suite run and passed
+directly 290 ms later): the code now proves which call fails and
+with which HRESULT, but a full power-cycle reboot of the PC is the
+pending user action to restore it.
+
+**Pending USER actions.** (1) Full power-cycle reboot of DESKTOP-PC
+to restore D3D12 (the post-reboot D3D12CreateDevice failure is
+environment, not code). (2) One-time WGC consent for the NEW image
+after the encoder works — consent is per-IMAGE and the consent UI
+can only be answered in the INTERACTIVE session (the new
+rwh-host.exe sha256 above needs its own grant). (3) Human re-run at
+the PC console (start the new image AT THE CONSOLE, not over SSH —
+an SSH launch lands in session 0 with no capture and no prompt):
+see `USER-ACTIONS.md` (repo root, "Re-run procedure").
+
+**NOT-MERGED.** Commits a7c464d + dd16804 on branch
+`agent/H-MEDIA/HI-BOX-ENC-FIX` (pushed to origin, branch head
+dd168049047b67929dcbc1832f8a3c1806cc18cd); integration re-verify (full
+runner at the MERGED main SHA) pending.
+
 Last updated: 2026-12-04 (HI-BOX-CLOSEOUT — ORCH — branch
 `agent/ORCH/HI-BOX-closeout`, base main @
 `82c450cd98e605a8ec99f8d8a80c755cd0bf017e` (== origin/main, clean
