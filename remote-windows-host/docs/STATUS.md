@@ -204,10 +204,42 @@ re-paces a running window (the pacer governs the push path as
 before); a forced resume failure (e.g. consent revoked mid-run)
 now leaves a `capture.resume_failed` WARN in host.log.
 
-**NOT MERGED** — this is the implementer's task branch (2 code
-commits + this docs commit); the INTEGRATION child reviews, FF-
-merges, and re-verifies the merged revision through `prepare`.
-HUMAN re-run pending (see NOT RUN above).
+**MERGED (FF) to main @
+`6b9e7dba0276f3de8edeced6f495a30ff389ad2f`** (FF of branch
+`agent/H-MEDIA/HI-BOX-VIDEO-FIX`, 3 commits — code `018ae21…`,
+MSVC C2440 fix `94a9d97…` = the code head, this docs commit
+`6b9e7db…` = the merged head; this closing commit is the
+SHA-citation follow-up and changes no build input). INTEGRATION
+re-verify (HI-BOX-VIDEO-FIX-INTEGRATION) at the MERGED revision
+`6b9e7db`: full diff reviewed (gate state machine vs base —
+Announce/Reannounce conditions unchanged, Update added, Remove
+never; the app hook covers both delivery paths with the Update
+re-share gated on not-yet-shared and `capture.share_failed`
+preserved; the WGC cadence thread holds NO mutexes — it only
+re-queries the resolver (FrameRateService lock alone), touches
+atomics, and issues cross-process RedrawWindow — so the global
+lock order impl_->mu → worker_mu → gate.mu_ is unaffected; the
+resume callback fires unlock-before-callback, outside
+impl_->mu; the 5 new tests assert the claims; all 40-hex
+citations in this entry resolve), local ctest **322/322** at the
+merged revision, and the FULL Windows runner sequence at the
+merged SHA via `prepare`: `build` → **RWH status=build_ok**;
+`unit-tests` → **RWH status=tests_ok** (ctest_exit=0; **100%
+tests passed out of 368**); `selftest` → **RWH
+status=selftest_ok** (selftest_exit=0; `"passed":true`);
+`package` → **RWH status=package_ok** (artifact_dir
+`C:\rwh\release\6b9e7dba0276f3de8edeced6f495a30ff389ad2f`);
+**rwh-host.exe sha256=66f6aecab21bfcff27a889ed88494aad2f1f41918926fbe090e66ff8127d34be**
+— byte-identical to the `94a9d97` package (docs-only delta, as
+expected); protocol sha256
+e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+unchanged in both trees at the merged revision. The running
+rwh-host.exe (PID 13856, the old `dec3167d…` image, staged under
+`C:\rwh\release\29a7a07…`) was NOT stopped by the integration
+(package staged to the fresh per-SHA dir; re-confirmed running
+with its exe hash intact afterwards).
+HUMAN re-run PENDING (see NOT RUN above) — consent for the NEW
+image `66f6aeca…` is the user's one-time action.
 
 Last updated: 2026-12-03 (HI-BOX-PREP + HI-BOX-DOCS-RECONCILE — docs
 reconcile, ORCH — branch `agent/ORCH/HI-BOX-docs-reconcile`, base
