@@ -630,6 +630,26 @@ int AppController::runGui(const Options& opts) {
       }
       inner->onSurfaceResumeFailed(window_id, error);
     }
+    // HI-BOX-ENC-FIX (H-MEDIA, Fix C): the capture manager's encoder
+    // start() FAILED (startSession, encoder-first ordering — this
+    // fires BEFORE the surface/consent gate). Before this fix the
+    // encoder's per-candidate detail was STDERR-ONLY (the MFT
+    // selection/adoption console lines) and the file log showed only
+    // capture.share_failed reason="internal_error" (the 2026-12-04
+    // live run: 10x share_failed, zero frames). The detail now travels
+    // through IEncodedFrameConsumer::onEncoderStartFailed into this
+    // WARN event, logged BEFORE the caller emits the share_failed
+    // line — a run is diagnosable from host.log alone. Structured,
+    // secret-free: short tokens + HRESULTs only (never payload or OS
+    // error text).
+    void onEncoderStartFailed(const std::string& window_id,
+                              const std::string& detail) override {
+      if (log) {
+        log->write(app::LogLevel::Warn, "capture.encoder_start_failed",
+                   {{"window", window_id}, {"detail", detail}});
+      }
+      inner->onEncoderStartFailed(window_id, detail);
+    }
   } resume_log_sink{&frame_store, &log};
   win32::WgcCaptureSource capture_source;
   app::PacedMfH264EncoderFactory encoder_factory;

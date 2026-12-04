@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "core/capture_session_manager.hpp"
+#include "core/encoder_fallback.hpp"
 #include "core/window_registry.hpp"
 
 using namespace remotewindows;
@@ -156,6 +157,11 @@ struct FakeEncoderStats {
   std::atomic<int> delay_us{0};
   std::atomic<uint32_t> width{0};
   std::atomic<uint32_t> height{0};
+  // HI-BOX-ENC-FIX test knobs (set by the factory at create time,
+  // before the manager calls start — no concurrent access): script
+  // start() to fail and carry a per-candidate failure detail.
+  bool fail_start = false;
+  std::string start_detail;
 };
 
 class FakeEncoder : public core::IVideoEncoder {
@@ -169,8 +175,12 @@ class FakeEncoder : public core::IVideoEncoder {
     st_->width = width;
     st_->height = height;
     pending_keyframe_ = false;
+    // HI-BOX-ENC-FIX: scripted start failure (the encoder-first
+    // share path).
+    if (st_->fail_start) return false;
     return true;
   }
+  std::string lastStartDetail() const override { return st_->start_detail; }
   bool encodeFrame(const core::CapturedFrame& frame) override {
     const int d = st_->delay_us.load();
     if (d > 0) std::this_thread::sleep_for(std::chrono::microseconds(d));
@@ -211,6 +221,11 @@ class FakeEncoderFactory : public core::IVideoEncoderFactory {
     {
       std::lock_guard<std::mutex> lk(mu_);
       stats_[window_id] = st;
+      auto it = fail_start_.find(window_id);
+      if (it != fail_start_.end()) {
+        st->fail_start = true;
+        st->start_detail = it->second;
+      }
     }
     return std::make_unique<FakeEncoder>(window_id, sink, std::move(st));
   }
@@ -219,10 +234,19 @@ class FakeEncoderFactory : public core::IVideoEncoderFactory {
     auto it = stats_.find(window_id);
     return it == stats_.end() ? nullptr : it->second;
   }
+  // HI-BOX-ENC-FIX test knob: script the NEXT encoder created for
+  // `window_id` to fail start() with the given per-candidate detail
+  // (set BEFORE the share call that creates the encoder).
+  void scriptStartFailure(const std::string& window_id,
+                          const std::string& detail) {
+    std::lock_guard<std::mutex> lk(mu_);
+    fail_start_[window_id] = detail;
+  }
 
  private:
   std::mutex mu_;
   std::map<std::string, std::shared_ptr<FakeEncoderStats>> stats_;
+  std::map<std::string, std::string> fail_start_;
 };
 
 class EncodedSink : public core::IEncodedFrameConsumer {
@@ -242,6 +266,14 @@ class EncodedSink : public core::IEncodedFrameConsumer {
                              core::CaptureError error) override {
     std::lock_guard<std::mutex> lk(mu_);
     resume_failures_.emplace_back(window_id, error);
+  }
+  // HI-BOX-ENC-FIX (H-MEDIA, Fix C): the manager's encoder start()
+  // failure + the encoder's per-candidate detail (previously
+  // stderr-only — invisible in the host file log).
+  void onEncoderStartFailed(const std::string& window_id,
+                            const std::string& detail) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    encoder_start_failures_.emplace_back(window_id, detail);
   }
   int countFor(const std::string& window_id) const {
     std::lock_guard<std::mutex> lk(mu_);
@@ -268,12 +300,28 @@ class EncodedSink : public core::IEncodedFrameConsumer {
       if (it->first == window_id) return it->second;
     return core::CaptureError::None;
   }
+  // HI-BOX-ENC-FIX queries.
+  int encoderStartFailureCount(const std::string& window_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    int n = 0;
+    for (const auto& [id, d] : encoder_start_failures_)
+      if (id == window_id) n++;
+    return n;
+  }
+  std::string lastEncoderStartFailure(const std::string& window_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = encoder_start_failures_.rbegin();
+         it != encoder_start_failures_.rend(); ++it)
+      if (it->first == window_id) return it->second;
+    return std::string();
+  }
 
  private:
   mutable std::mutex mu_;
   std::vector<core::EncodedFrame> frames_;
   std::vector<std::pair<std::string, std::string>> errors_;
   std::vector<std::pair<std::string, core::CaptureError>> resume_failures_;
+  std::vector<std::pair<std::string, std::string>> encoder_start_failures_;
 };
 
 // ---------------------------------------------------------------- helpers
@@ -1222,4 +1270,139 @@ TEST(CapturePipeline, ResumeSurfaceStartFailureIsReported) {
   setMinimized(fx.reg, *fx.mgr, "0x1", false);
   EXPECT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Running);
   EXPECT_EQ(fx.sink.resumeFailureCount(id), 1u);  // no duplicate report
+}
+
+// ------------------------------------------------- HI-BOX-ENC-FIX: the
+// pure candidate-order / fallback decision (core::decideEncoderFallback
+// — the rule the Win32 MFT backend's start loop follows; the backend
+// itself is Win32-only = NOT RUN on macOS, this decision is the
+// portable, tested core of the fallback).
+
+TEST(EncoderFallback, NoCandidatesIsEmpty) {
+  core::EncoderFallbackDecision d = core::decideEncoderFallback({});
+  EXPECT_EQ(d.adopted, -1);
+  EXPECT_TRUE(d.attempted.empty());
+  EXPECT_TRUE(d.all_fail_detail.empty());
+}
+
+TEST(EncoderFallback, FirstSuccessNoFallback) {
+  std::vector<core::EncoderCandidateAttempt> a;
+  a.push_back({"avc_dx12", true, ""});
+  a.push_back({"qsv", false, "start_of_stream=C00D36B5"});  // unattempted
+  core::EncoderFallbackDecision d = core::decideEncoderFallback(a);
+  EXPECT_EQ(d.adopted, 0);  // the preferred candidate succeeded
+  ASSERT_EQ(d.attempted.size(), 1u);  // ...so the second was never tried
+  EXPECT_EQ(d.attempted[0], 0);
+  EXPECT_TRUE(d.all_fail_detail.empty());
+}
+
+TEST(EncoderFallback, Dx12FailQsvSuccess) {
+  // The 2026-12-04 scenario with a live QSV: the DX12 candidate's
+  // setup fails (D3D12 device creation dead after the reboot) and the
+  // fallback adopts Quick Sync instead of hard-failing the start.
+  std::vector<core::EncoderCandidateAttempt> a;
+  a.push_back({"avc_dx12", false, "d3d12_create_device_failed 0x80004002"});
+  a.push_back({"qsv", true, ""});
+  core::EncoderFallbackDecision d = core::decideEncoderFallback(a);
+  EXPECT_EQ(d.adopted, 1);
+  ASSERT_EQ(d.attempted.size(), 2u);
+  EXPECT_EQ(d.attempted[0], 0);
+  EXPECT_EQ(d.attempted[1], 1);
+  EXPECT_TRUE(d.all_fail_detail.empty());  // a candidate was adopted
+}
+
+TEST(EncoderFallback, AllFailAccumulatesPerCandidateDetail) {
+  // Both candidates failed: the final detail carries BOTH per-candidate
+  // failures in try order — the string that reaches the host file log
+  // (capture.encoder_start_failed) so a run is diagnosable alone.
+  std::vector<core::EncoderCandidateAttempt> a;
+  a.push_back({"avc_dx12", false, "d3d12_create_device_failed 0x80004002"});
+  a.push_back({"qsv", false, "start_of_stream=C00D36B5"});
+  core::EncoderFallbackDecision d = core::decideEncoderFallback(a);
+  EXPECT_EQ(d.adopted, -1);
+  ASSERT_EQ(d.attempted.size(), 2u);
+  EXPECT_EQ(
+      d.all_fail_detail,
+      "avc_dx12: d3d12_create_device_failed 0x80004002; "
+      "qsv: start_of_stream=C00D36B5");
+}
+
+TEST(EncoderFallback, QsvFailExhausted) {
+  // Quick Sync only (no Microsoft AVC candidate on the machine): its
+  // failure IS the exhausted detail.
+  std::vector<core::EncoderCandidateAttempt> a;
+  a.push_back({"qsv", false, "start_of_stream=C00D36B5"});
+  core::EncoderFallbackDecision d = core::decideEncoderFallback(a);
+  EXPECT_EQ(d.adopted, -1);
+  ASSERT_EQ(d.attempted.size(), 1u);
+  EXPECT_EQ(d.all_fail_detail, "qsv: start_of_stream=C00D36B5");
+}
+
+TEST(EncoderFallback, OutcomesAfterFirstSuccessNotConsulted) {
+  // Entries after the first success are unattempted (the loop stopped)
+  // — the decision must not read them (no "ghost" fallback detail).
+  std::vector<core::EncoderCandidateAttempt> a;
+  a.push_back({"avc_dx12", false, "activate=800401F0"});
+  a.push_back({"qsv", true, ""});
+  a.push_back({"qsv", false, "must_not_be_consulted"});
+  core::EncoderFallbackDecision d = core::decideEncoderFallback(a);
+  EXPECT_EQ(d.adopted, 1);
+  ASSERT_EQ(d.attempted.size(), 2u);
+  EXPECT_EQ(d.attempted[1], 1);
+  EXPECT_TRUE(d.all_fail_detail.empty());
+}
+
+// ------------------------------------------------- HI-BOX-ENC-FIX: the
+// encoder detail rides the InternalError typed error to the file log.
+//
+// Defect (2026-12-04 live run): ALL launched apps failed with
+// capture.share_failed reason="internal_error" (10x in host.log),
+// zero frames, WGC consent never reached. The encoder starts FIRST in
+// the pipeline (core::CaptureSessionManager::startSession — encoder
+// before the surface/consent gate) and its per-candidate failure
+// detail was STDERR-ONLY (the MFT console lines), so the file log was
+// not diagnosable. Now the manager reads IVideoEncoder::lastStartDetail
+// after a failed start() and reports it through
+// IEncodedFrameConsumer::onEncoderStartFailed; the app layer logs the
+// WARN event capture.encoder_start_failed (window identity + detail),
+// immediately preceding the share_failed line for the returned
+// InternalError.
+
+TEST(CapturePipeline, EncoderStartFailureSurfacesDetailViaSink) {
+  Fixture fx;
+  fx.start();
+  const std::string id = createWin(fx.reg, *fx.mgr, "0x1", 100);
+  // Script the per-session encoder to fail start() with the MFT
+  // backend's detail shape ("label: token; label: token").
+  fx.factory.scriptStartFailure(
+      id, "avc_dx12: d3d12_create_device_failed 0x80004002; "
+          "qsv: start_of_stream=C00D36B5");
+  // Encoder-first: the typed error is InternalError (the
+  // share_failed reason token) and the SURFACE IS NEVER ATTEMPTED —
+  // the consent gate is a later blocker, not this one.
+  EXPECT_EQ(fx.share(id), core::CaptureError::InternalError);
+  EXPECT_EQ(fx.source.startCount(id), 0);
+  // The detail travels with the failure (the new sink hook — the seam
+  // the app layer turns into the capture.encoder_start_failed WARN).
+  EXPECT_EQ(fx.sink.encoderStartFailureCount(id), 1);
+  EXPECT_EQ(fx.sink.lastEncoderStartFailure(id),
+            "avc_dx12: d3d12_create_device_failed 0x80004002; "
+            "qsv: start_of_stream=C00D36B5");
+  // Existing behavior unchanged: the "start_failed" token is still
+  // reported, and a failed share leaves no shared session.
+  EXPECT_EQ(fx.sink.errorCount(), 1u);
+  EXPECT_FALSE(fx.mgr->isShared(id));
+}
+
+// A successful share reports NO encoder-start failure (the hook fires
+// only on the encoder-failure path; a later surface failure is the
+// resume-failure hook's domain, not this one).
+TEST(CapturePipeline, EncoderStartSuccessReportsNoStartFailure) {
+  Fixture fx;
+  fx.start();
+  const std::string id = createWin(fx.reg, *fx.mgr, "0x1", 100);
+  EXPECT_EQ(fx.share(id), core::CaptureError::None);
+  EXPECT_EQ(fx.sink.encoderStartFailureCount(id), 0);
+  EXPECT_EQ(fx.sink.errorCount(), 0u);
+  EXPECT_TRUE(fx.mgr->isShared(id));
 }

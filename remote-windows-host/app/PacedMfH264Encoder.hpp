@@ -103,6 +103,12 @@ class PacedMfH264Encoder final : public core::IVideoEncoder {
   // Friendly name of the most recent inner MFT ("" if none started).
   std::string selectedEncoder() const { return selected_; }
   bool innerDead() const { return inner_ && inner_->dead(); }
+  // HI-BOX-ENC-FIX: the per-candidate failure detail from the last
+  // FAILED ensureInner() (the production wrapper the capture manager
+  // creates — its start() delegates to the inner MFT; the detail is
+  // captured here because the inner encoder is destroyed on the
+  // failure path before the manager could read it).
+  std::string lastStartDetail() const override { return start_detail_; }
 
  private:
   // Forwards every encoded frame to the real sink (the manager's
@@ -154,6 +160,9 @@ class PacedMfH264Encoder final : public core::IVideoEncoder {
   std::atomic<uint32_t> delivered_this_session_{0};
   size_t sessions_ = 0;
   std::string selected_;
+  // HI-BOX-ENC-FIX: per-candidate failure detail of the last failed
+  // ensureInner() ("" when the most recent create/start succeeded).
+  std::string start_detail_;
   bool started_ = false;
 };
 
@@ -179,8 +188,16 @@ PacedMfH264Encoder::~PacedMfH264Encoder() { stop(); }
 
 bool PacedMfH264Encoder::ensureInner() {
   auto enc = std::make_unique<win32::MfH264Encoder>(window_id_, inner_sink_);
-  if (!enc->start(width_, height_, fps_)) return false;
+  if (!enc->start(width_, height_, fps_)) {
+    // HI-BOX-ENC-FIX: capture the per-candidate detail BEFORE `enc`
+    // goes out of scope and is destroyed (the failure path releases
+    // the inner encoder here; the manager reads lastStartDetail()
+    // through this wrapper after start() returns false).
+    start_detail_ = enc->lastStartDetail();
+    return false;
+  }
   selected_ = enc->selectedEncoder();
+  start_detail_.clear();
   inner_ = std::move(enc);
   ++sessions_;
   return true;

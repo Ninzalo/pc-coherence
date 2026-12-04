@@ -185,6 +185,13 @@ class MfH264Encoder final : public core::IVideoEncoder {
   // not started or start failed). Measured, not assumed.
   const std::string& selectedEncoder() const { return selected_; }
 
+  // HI-BOX-ENC-FIX: the per-candidate failure detail accumulated by
+  // the last start() attempt ("avc_dx12: <token>; qsv: <token>" —
+  // short structured tokens, never payload/OS text). Empty after a
+  // successful start. Read by the pipeline (core::IVideoEncoder::
+  // lastStartDetail) to surface the failure in the host file log.
+  std::string lastStartDetail() const override { return start_detail_; }
+
   // True after an MFT-level MEError (the instance is unusable; encodeFrame
   // returns false until stop()).
   bool dead() const { return dead_; }
@@ -230,6 +237,11 @@ class MfH264Encoder final : public core::IVideoEncoder {
   std::string window_id_;
   core::IEncodedFrameConsumer& sink_;
   std::string selected_;
+  // HI-BOX-ENC-FIX: per-candidate failure detail of the last start()
+  // attempt (set by startInner on all-fail / by the start() catch on
+  // a MFT exception; cleared on success). Carried to the pipeline via
+  // lastStartDetail() for the host file log.
+  std::string start_detail_;
 
   // MFT plumbing (owned by this object; released by releaseOwned()).
   IMFTransform* mft_ = nullptr;

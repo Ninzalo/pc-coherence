@@ -331,10 +331,16 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
   }
 
   bool encoder_ok = false;
+  std::string encoder_detail;  // HI-BOX-ENC-FIX (C): the encoder's
+                               // per-candidate failure detail, captured
+                               // right after the failed start() — BEFORE
+                               // the block below releases s->encoder
+                               // (the local `enc` would dangle).
   if (enc) {
     // Codec init outside the manager lock (a backend may push to the
     // sink from start()).
     encoder_ok = enc->start(record.width_px, record.height_px, cfg.fps_hint);
+    if (!encoder_ok) encoder_detail = enc->lastStartDetail();
   }
   {
     std::lock_guard<std::mutex> mu(impl_->mu);
@@ -385,6 +391,16 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
     // RW-H-023: also release any per-window state the sink retained
     // (idempotent no-op when nothing was stored).
     impl_->encoded_sink.onEncoderError(record.window_id, "start_failed");
+    // HI-BOX-ENC-FIX (C): surface the encoder's per-candidate failure
+    // detail through the sink — the app layer logs it as the WARN
+    // event capture.encoder_start_failed, immediately preceding the
+    // capture.share_failed line the caller emits for the returned
+    // InternalError. Before this hook the detail was stderr-only and
+    // the file log carried only reason="internal_error" (the 2026-12-04
+    // live run: 10x share_failed, zero frames, not diagnosable from
+    // host.log alone).
+    impl_->encoded_sink.onEncoderStartFailed(record.window_id,
+                                             encoder_detail);
     impl_->encoded_sink.onWindowReleased(record.window_id);
     return CaptureError::InternalError;
   }

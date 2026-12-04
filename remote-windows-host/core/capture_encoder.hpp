@@ -70,6 +70,24 @@ class IEncodedFrameConsumer {
   // sinks are unaffected (the RW-H-023 onWindowReleased pattern).
   virtual void onSurfaceResumeFailed(const std::string& window_id,
                                      CaptureError error) {}
+  // HI-BOX-ENC-FIX (H-MEDIA): the manager's encoder start() FAILED —
+  // the session start is aborted with CaptureError::InternalError
+  // (encoder-first ordering: this fires BEFORE the surface/consent
+  // gate, so an encoder failure is the blocker, not a missing consent).
+  // `detail` is the encoder's per-candidate failure string
+  // (IVideoEncoder::lastStartDetail, e.g. "avc_dx12:
+  // d3d12_create_device_failed 0x80004002; qsv: start_of_stream
+  // 0x..."). The app layer surfaces it as the structured WARN event
+  // capture.encoder_start_failed (window identity + detail — the
+  // capture.share_failed conventions), immediately preceding the
+  // share-failure line: before this hook the detail was stderr-only
+  // (the MFT selection/adoption console lines) and the file log
+  // carried only reason="internal_error" — a run was NOT diagnosable
+  // from host.log alone. A sink without a logging need ignores it
+  // (default no-op) — existing sinks are unaffected (the
+  // onWindowReleased / onSurfaceResumeFailed pattern).
+  virtual void onEncoderStartFailed(const std::string& window_id,
+                                    const std::string& detail) {}
 };
 
 // Portable video encoder seam — ONE INSTANCE PER CAPTURE SESSION
@@ -85,6 +103,16 @@ class IVideoEncoder {
   // Returns false on failure (the pipeline treats the session as failed
   // and reports it).
   virtual bool start(uint32_t width, uint32_t height, uint32_t fps_hint) = 0;
+  // HI-BOX-ENC-FIX (H-MEDIA): the per-candidate failure detail
+  // accumulated by the LAST start() attempt (e.g. "avc_dx12:
+  // d3d12_create_device_failed 0x80004002; qsv: start_of_stream
+  // 0x..." — short structured tokens, never payload or OS error text).
+  // The pipeline reads it right after a failed start() and surfaces it
+  // through IEncodedFrameConsumer::onEncoderStartFailed (the host file
+  // log — before this accessor the detail was stderr-only). Empty
+  // after a successful start; backends without a detail channel
+  // return "" (default).
+  virtual std::string lastStartDetail() const { return {}; }
   // Encode one source frame; 0..N encoded frames are pushed to the sink
   // given at construction (B-frames may reorder). Returns false on
   // failure (the pipeline counts the error and keeps the session alive).

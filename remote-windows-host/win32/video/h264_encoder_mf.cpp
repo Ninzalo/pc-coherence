@@ -40,6 +40,8 @@
 
 #include "win32/video/h264_encoder_mf.hpp"
 
+#include "core/encoder_fallback.hpp"
+
 #include <mferror.h>
 #include <mfidl.h>
 #include <mfobjects.h>
@@ -575,6 +577,10 @@ bool MfH264Encoder::start(uint32_t width, uint32_t height,
     markMftAbort();
     releaseOwned();
     started_ = false;
+    // HI-BOX-ENC-FIX (C): the exception unwound before startInner could
+    // record the per-candidate detail — name it so the file log can
+    // distinguish a C++ exception from a clean setup failure.
+    start_detail_ = "mft_cxx_exception";
     if (com_inited_here_ && GetCurrentThreadId() == com_thread_id_) {
       CoUninitialize();
       com_inited_here_ = false;
@@ -586,7 +592,10 @@ bool MfH264Encoder::start(uint32_t width, uint32_t height,
 bool MfH264Encoder::startInner(uint32_t width, uint32_t height,
                                uint32_t fps_hint) {
   if (started_) return true;
-  if (width == 0 || height == 0) return false;
+  if (width == 0 || height == 0) {
+    start_detail_ = "invalid_geometry";
+    return false;
+  }
   width_ = width;
   height_ = height;
   fps_ = clamp_fps(fps_hint);
@@ -665,40 +674,57 @@ bool MfH264Encoder::startInner(uint32_t width, uint32_t height,
   // skipped and the candidate is chosen by name. On this PC the name
   // preference (MS-AVC over QSV) matches the measured behavior selection
   // (only MS-AVC produces output; QSV negotiates to a dead state).
-  int chosen = -1;
+  // HI-BOX-ENC-FIX (B): CANDIDATE FALLBACK on setup failure. Before
+  // this fix the SINGLE name-chosen candidate (Microsoft AVC DX12
+  // preferred, Quick Sync fallback) was adopted with NO retry: its
+  // setup failure hard-failed start() even though the next kept
+  // candidate existed (measured 2026-12-04, this PC: D3D12CreateDevice
+  // failed after the 12-04 reboot -> every share logged
+  // share_failed reason="internal_error", zero frames, consent never
+  // reached). The loop now tries the kept candidates in preference
+  // order — Microsoft AVC first, Quick Sync second (the existing
+  // selection semantics) — with AT MOST ONE attempt each: no
+  // re-creation storms, and never a second "Microsoft AVC DX12" MFT
+  // instance in the process (that would hit the measured 0xc0000005
+  // double-instance fault in SetInputType, the reason the throwaway
+  // behavior-smoke is skipped above). It stops at the first success
+  // and, on exhaustion, accumulates the per-candidate failure detail
+  // (the pure decision, core::decideEncoderFallback — tested in
+  // tests/capture_pipeline_test.cpp).
+  std::vector<int> pref;
   for (size_t i = 0; i < order.size(); i++) {
-    if (order[i].name.find("Microsoft AVC") != std::string::npos) {
-      chosen = static_cast<int>(i);
-      break;
-    }
+    if (order[i].name.find("Microsoft AVC") != std::string::npos)
+      pref.push_back(static_cast<int>(i));
   }
-  if (chosen < 0) {
-    for (size_t i = 0; i < order.size(); i++) {
-      if (order[i].name.find("Quick Sync") != std::string::npos) {
-        chosen = static_cast<int>(i);
-        break;
-      }
-    }
-  }
-  if (chosen >= 0) {
-    selected_ = order[chosen].name;
-    std::fprintf(stderr, "[h264-enc] selected=%s\n",
-                 order[chosen].name.c_str());
+  for (size_t i = 0; i < order.size(); i++) {
+    if (order[i].name.find("Quick Sync") != std::string::npos)
+      pref.push_back(static_cast<int>(i));
   }
 
+  std::vector<core::EncoderCandidateAttempt> attempts;
+  attempts.reserve(pref.size());
   bool ok = false;
-  if (chosen >= 0) {
-    // ADOPT A FRESH MFT for production: a brand-new instance whose FIRST
-    // stream is the production stream. The client's first frame is the
-    // first input, and its first output (IDR + in-band SPS/PPS) is the
-    // client's first packet — the PROTOCOL §9.5 first-packet rule,
-    // structurally satisfied, with no retained/dropped smoke frames.
-    // ActivateObject is safe to call again on the same activate object
-    // (each call returns a new MFT instance).
+  for (size_t ci = 0; ci < pref.size(); ci++) {
+    const int c = pref[ci];
+    std::string label =
+        (order[c].name.find("Microsoft AVC") != std::string::npos)
+            ? "avc_dx12"
+            : "qsv";
+    selected_ = order[c].name;  // the candidate currently being adopted
+                                // (on all-fail this is the last tried)
+    std::fprintf(stderr, "[h264-enc] selected=%s\n",
+                 order[c].name.c_str());
+    // ADOPT A FRESH MFT for production: a brand-new instance whose
+    // FIRST stream is the production stream. The client's first frame
+    // is the first input, and its first output (IDR + in-band SPS/PPS)
+    // is the client's first packet — the PROTOCOL §9.5 first-packet
+    // rule, structurally satisfied, with no retained/dropped smoke
+    // frames. ActivateObject is safe to call again on the same
+    // activate object (each call returns a new MFT instance).
     MftSetup s = {};
     std::string detail;
-    if (setupMft(order[chosen].act, order[chosen].name, width, height, fps_,
-                 &s, &detail)) {
+    if (setupMft(order[c].act, order[c].name, width, height, fps_, &s,
+                 &detail)) {
       mft_ = s.t;
       gen_ = s.gen;
       mft_attrs_ = s.attrs;
@@ -709,12 +735,33 @@ bool MfH264Encoder::startInner(uint32_t width, uint32_t height,
       event_sink_ = s.sink;
       streaming_ = true;
       stream_fresh_ = true;  // first client frame -> first IDR
+      attempts.push_back({label, true, ""});
       ok = true;
-    } else {
-      std::fprintf(stderr, "[h264-enc] adopt failed detail=%s\n",
-                   detail.c_str());
-      releaseSetup(&s);
+      break;  // first success wins: later candidates are never tried
     }
+    std::fprintf(stderr,
+                 "[h264-enc] adopt failed candidate=%s detail=%s\n",
+                 order[c].name.c_str(), detail.c_str());
+    releaseSetup(&s);
+    attempts.push_back({label, false, detail});
+  }
+
+  // The portable decision re-derives the loop's outcome from the
+  // recorded attempts (first success wins; exhausted -> accumulated
+  // per-candidate detail) and drives the error path.
+  const core::EncoderFallbackDecision decision =
+      core::decideEncoderFallback(attempts);
+  if (!ok) {
+    start_detail_ = decision.all_fail_detail.empty()
+                        ? "no_candidate_kept"
+                        : decision.all_fail_detail;
+    if (pref.empty())
+      std::fprintf(stderr, "[h264-enc] no candidate kept\n");
+    else
+      std::fprintf(stderr, "[h264-enc] start failed detail=%s\n",
+                   start_detail_.c_str());
+  } else {
+    start_detail_.clear();
   }
 
   // ActivateObject hands out new objects; the enumeration's activate
@@ -786,23 +833,64 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   // (released by releaseOwned), NOT by an individual setup.
   IMFDXGIDeviceManager* mgr = nullptr;
   if (name.find("Microsoft AVC") != std::string::npos) {
+    // HI-BOX-ENC-FIX (A): capture WHICH call failed + its HRESULT.
+    // Before this fix every failure in this block collapsed to the
+    // bare "d3d12_unavailable" token (with an EMPTY else — no HRESULT
+    // captured anywhere), so host.log forensics could not say whether
+    // D3D12CreateDevice, MFCreateDXGIDeviceManager, or ResetDevice was
+    // the failing call (measured 2026-12-04: D3D12CreateDevice failed
+    // after the 12-04 reboot on this PC — the log could not prove it).
+    // The device/manager remain instance-shared (created once, reused
+    // across setups — the 2026-12-01 single-device design).
+    std::string d3d_detail;
     if (!d3d12_) {
-      if (SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
-                                      IID_PPV_ARGS(&d3d12_)))) {
-        UINT token = 0;
-        if (SUCCEEDED(MFCreateDXGIDeviceManager(&token, &d3d_mgr_)) &&
-            d3d_mgr_) {
-          d3d_mgr_->ResetDevice(d3d12_, token);
-        }
-      } else {
+      HRESULT hdev = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0,
+                                       IID_PPV_ARGS(&d3d12_));
+      if (FAILED(hdev)) {
+        d3d12_ = nullptr;  // explicit: no device on failure (never
+                           // release a possibly-unset pointer later)
+        char buf[64];
+        snprintf(buf, sizeof(buf), "d3d12_create_device_failed 0x%08X",
+                 static_cast<unsigned>(hdev));
+        d3d_detail = buf;
       }
-    } else {
     }
+    if (d3d12_ && !d3d_mgr_) {
+      UINT token = 0;
+      HRESULT hmgr = MFCreateDXGIDeviceManager(&token, &d3d_mgr_);
+      if (FAILED(hmgr) || !d3d_mgr_) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "dxgi_device_manager_failed 0x%08X",
+                 static_cast<unsigned>(hmgr));
+        d3d_detail = buf;
+      } else {
+        // ResetDevice's HRESULT was silently dropped before this fix:
+        // a manager created but never (successfully) reset leaves the
+        // MFT without a usable device, indistinguishable from a
+        // working pair.
+        HRESULT hreset = d3d_mgr_->ResetDevice(d3d12_, token);
+        if (FAILED(hreset)) {
+          // No MFT holds the manager yet (SET_D3D_MANAGER runs after
+          // this block): release it so a later attempt recreates a
+          // fresh pair instead of reusing a broken one.
+          d3d_mgr_->Release();
+          d3d_mgr_ = nullptr;
+          char buf[64];
+          snprintf(buf, sizeof(buf), "dxgi_reset_device_failed 0x%08X",
+                   static_cast<unsigned>(hreset));
+          d3d_detail = buf;
+        }
+      }
+    }
+    // (d3d12_ && d3d_mgr_ already set: the pair was created + reset on
+    // a previous setup of this instance — reuse it, as before.)
     mgr = d3d_mgr_;
-    if (!mgr) {
+    if (!mgr || !d3d_detail.empty()) {
       if (attrs) attrs->Release();
       t->Release();
-      *detail = "d3d12_unavailable";
+      // "d3d12_unavailable" is kept only for the truly-ambiguous case
+      // (no manager and no captured HRESULT — defensive).
+      *detail = d3d_detail.empty() ? "d3d12_unavailable" : d3d_detail;
       return false;
     }
   }
@@ -967,7 +1055,9 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   EventSink* sink = new EventSink();  // ref 1 (ours); the MFT takes its own
   if (FAILED(gen->BeginGetEvent(sink, nullptr))) {
     sink->Release();
-    fail(detail, "negotiate_failed", E_FAIL);
+    // HI-BOX-ENC-FIX (A): distinct token (was "negotiate_failed" — the
+    // log could not say the event subscription itself failed).
+    fail(detail, "begin_get_event", E_FAIL);
     gen->Release();
     out->Release();
     in->Release();
@@ -976,7 +1066,10 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   HRESULT hsos = t->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
   if (FAILED(hsos)) {
     sink->Release();
-    fail(detail, "negotiate_failed", hsos);
+    // HI-BOX-ENC-FIX (A): distinct token (was "negotiate_failed"). This
+    // is the QSV failure mode measured on the dev PC (START_OF_STREAM
+    // fails / dead NO_SAMPLE state) — the detail now names the call.
+    fail(detail, "start_of_stream", hsos);
     gen->Release();
     out->Release();
     in->Release();
