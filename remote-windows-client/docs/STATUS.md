@@ -8,6 +8,24 @@ canonical `remote_windows.proto` sha256
 e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
 UNCHANGED in both trees):
 
+**MERGED (FF) to main @ `0a5880c49a72f128f2fcff6eab77c38282ab5462`** (FF of
+branch `agent/ORCH/HI-BOX-closeout`, 1 docs commit — this closing commit is
+the SHA-citation follow-up and changes no build input). INTEGRATION
+re-verify (HI-BOX-CLOSEOUT-INTEGRATION) at the MERGED revision `0a5880c`:
+docs-only diff (7 files, 0 code), protocol sha256
+`e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c` unchanged
+in both trees, token sweep 79/79 (every 40/64-hex in the added lines
+resolves — 7 unique commits + 14 unique file hashes; zero 37-39-hex), all
+code citations grounded (core/pairing.cpp:76-84, app/SessionAuth.hpp:200,
+app/SessionAuth.cpp:586-594 + :66, app/PairedKeyStore.hpp:9-12,
+win32/catalog/StartMenuSource.cpp:124-164, core/window_registry.cpp:450,
+plan FR-12 line 374, remote_windows.proto:376), and DESKTOP-PC confirmed
+STILL DOWN (ping `10 packets transmitted, 0 packets received, 100.0% packet
+loss`; ssh `connect to host 192.168.100.139 port 22: Host is down`, rc=255).
+FINAL STATE: closeout merged to main (FF @ `0a5880c…`), PC off, client dist
+binary `0b921911…` + zip `91e4954e…` — everything ready for the human
+re-run (`USER-ACTIONS.md`, repo root).
+
 **Closeout state.** This session's client chain is fully MERGED:
 `1ffe88ef2e8873db8b40a5bb2ed94bb55f671e3a` (integration record for
 HI-BOX-UI-FIX @ `b2ef690a38c07829d7059487bffcdf0dd146a46f` — the main
