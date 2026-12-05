@@ -18,6 +18,13 @@ set(RWH_TESTS
   window_action_test
   resize_service_test
   frame_rate_service_test
+  # FR-12 (H-APPS, PROTOCOL §11, schema 0.2.0): the portable close_app
+  # suite. app_close_service_test compiles the same app-layer session
+  # state machine so the REAL request dispatch (unpaired close_app
+  # denied with the typed result; paired close_app executed through the
+  # fake IWindowControl + IProcessWaiter seams against the launch
+  # registry, PROTOCOL §11 error mapping) is testable on any host.
+  app_close_service_test
   pairing_test
   power_policy_test
   power_adapter_test
@@ -99,6 +106,11 @@ set(resize_service_test_sources
 set(frame_rate_service_test_sources
     ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp
     ../app/LatestFrameStore.cpp)
+# FR-12 (H-APPS): the close_app dispatch portion compiles the same
+# app-layer session state machine (paired-only gating + typed
+# close_app_result reply).
+set(app_close_service_test_sources
+    ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp)
 set(media_server_test_sources
     ../app/PairedKeyStore.cpp ../app/LatestFrameStore.cpp)
 set(window_emission_test_sources

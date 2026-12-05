@@ -205,6 +205,70 @@ TEST(ProtocolJson, GarbageInputRejectedNoCrash) {
   EXPECT_FALSE(decodeEnvelope(R"({"schema_major":"x","schema_minor":0,"kind":"heartbeat","payload":{}})", e, code));
 }
 
+// FR-12 (schema 0.2.0, PROTOCOL §11): the close_app / close_app_result
+// codec mirrors — both new kinds round-trip, including the optional
+// application_session_id presence semantics (absent = no constraint,
+// and absent stays absent after decode) and the result field
+// convention (ok = true => error_code / safe_message empty).
+TEST(ProtocolJson, CloseAppRoundTrip) {
+  Envelope e;
+  e.kind = "close_app";
+  e.request_id = 21;
+  CloseApp ca;
+  ca.app_id = "a000000000000001";
+  ca.application_session_id = makeUuid();
+  e.payload = ca;
+  expectRoundTrip(std::move(e), "close_app");
+}
+
+TEST(ProtocolJson, CloseAppWithoutSessionIdStaysAbsent) {
+  Envelope e;
+  e.kind = "close_app";
+  e.request_id = 22;
+  CloseApp ca;
+  ca.app_id = "a000000000000001";
+  // No application_session_id: the field must round-trip as ABSENT
+  // (presence semantics per the proto comment).
+  e.payload = ca;
+  std::string json;
+  ASSERT_TRUE(encodeEnvelopeSafe(e, json));
+  Envelope back;
+  std::string code;
+  ASSERT_TRUE(decodeEnvelope(json, back, code));
+  EXPECT_EQ(back.kind, "close_app");
+  EXPECT_EQ(back.request_id, e.request_id);
+  const auto* ca2 = std::get_if<CloseApp>(&back.payload);
+  ASSERT_NE(ca2, nullptr);
+  EXPECT_EQ(ca2->app_id, "a000000000000001");
+  EXPECT_FALSE(ca2->application_session_id.has_value());
+  auto vr = validate(back);
+  EXPECT_TRUE(vr.ok) << vr.error_code;
+}
+
+TEST(ProtocolJson, CloseAppResultRoundTrip) {
+  // Error shape (ok = false + error_code + safe_message).
+  Envelope e;
+  e.kind = "close_app_result";
+  e.request_id = 23;
+  CloseAppResult cr;
+  cr.app_id = "a000000000000001";
+  cr.ok = false;
+  cr.error_code = "not_running";
+  cr.safe_message = "The application is not currently running";
+  e.payload = cr;
+  expectRoundTrip(std::move(e), "close_app_result_error");
+
+  // Ok shape (ok = true; error_code / safe_message empty per §11).
+  Envelope ok;
+  ok.kind = "close_app_result";
+  ok.request_id = 24;
+  CloseAppResult cor;
+  cor.app_id = "a000000000000001";
+  cor.ok = true;
+  ok.payload = cor;
+  expectRoundTrip(std::move(ok), "close_app_result_ok");
+}
+
 TEST(ProtocolJson, TestVectorsDirectory) {
   const std::string dir = RWH_TEST_VECTORS_DIR;
   std::vector<std::filesystem::path> files;

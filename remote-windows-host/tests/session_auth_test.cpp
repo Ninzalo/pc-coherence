@@ -150,11 +150,20 @@ struct Harness {
       proto::SystemPowerRequest sp;
       sp.action = proto::PowerAction::SLEEP;
       e.payload = sp;
+    } else if (kind == "close_app") {
+      // FR-12 (schema 0.2.0): a request (request_id required), NOT a
+      // sequence-required kind (PROTOCOL: sequence is required only
+      // for input_event / resize_request / window_action /
+      // system_power_request).
+      e.request_id = 6;
+      proto::CloseApp ca;
+      ca.app_id = "a000000000000001";
+      e.payload = ca;
     }
     return e;
   }
 
-  // Extracts the error_code from a result envelope (all five
+  // Extracts the error_code from a result envelope (all six
   // error-bearing result kinds).
   static std::string errorCodeOf(const proto::Envelope& e) {
     if (e.kind == "launch_result") {
@@ -175,6 +184,10 @@ struct Harness {
     }
     if (e.kind == "system_power_result") {
       const auto* p = std::get_if<proto::SystemPowerResult>(&e.payload);
+      return p ? p->error_code : std::string("<none>");
+    }
+    if (e.kind == "close_app_result") {
+      const auto* p = std::get_if<proto::CloseAppResult>(&e.payload);
       return p ? p->error_code : std::string("<none>");
     }
     return "<n/a>";
@@ -436,6 +449,9 @@ const std::vector<GatedExpectation>& gatedCases() {
       {"window_action", true, "window_action_result", "not_paired"},
       {"frame_rate_request", true, "stream_status", "not_paired"},
       {"system_power_request", true, "system_power_result", "not_paired"},
+      // FR-12 (schema 0.2.0, PROTOCOL §11): paired-only graceful close
+      // of a Host-launched app; typed close_app_result reply.
+      {"close_app", true, "close_app_result", "not_paired"},
       {"app_catalog_request", false, "", ""},
   };
   return v;

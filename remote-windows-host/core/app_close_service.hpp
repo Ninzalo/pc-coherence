@@ -1,0 +1,146 @@
+
+#ifndef RWH_CORE_APP_CLOSE_SERVICE_HPP
+#define RWH_CORE_APP_CLOSE_SERVICE_HPP
+
+// FR-12 (H-APPS, plan "graceful close of a launched app", PROTOCOL.md
+// §11, schema 0.2.0): the portable close_app service.
+//
+// Turns one protocol CloseApp (app_id + optional
+// application_session_id) into one typed protocol CloseAppResult,
+// acting ONLY on the Host's own launch registry (LaunchService): the
+// Client can never address a path, process name, PID, window handle,
+// or command (PROTOCOL §4/§10). GRACEFUL-ONLY in v1 — the service
+// posts a normal close (WM_CLOSE) to the session's main window
+// through the existing IWindowControl seam and waits for the PROCESS
+// to exit; the application decides how to quit (unsaved-data dialogs
+// stay on the PC for the user). There is NO force-terminate in v1
+// (a `force` flag or a separate kind is a FUTURE extension,
+// deliberately not shipped: it would bypass the unsaved-data
+// protection).
+//
+// Result semantics (PROTOCOL §11; ok = true => error_code empty):
+//   not_found     - no launch session for that app_id (unknown to the
+//                   Host registry), or the optional session id does
+//                   not match the tracked session
+//   not_running   - the tracked session exists but is already closed
+//                   (the sweep's closed flag, or a probe liveness
+//                   check — the same conservative semantics as
+//                   LaunchService::sweep)
+//   close_refused - the app did not exit within the Host's close wait
+//                   (e.g. a modal dialog is up on the PC); the app is
+//                   still running
+//   close_failed  - internal failure while performing the close (no
+//                   live window to close, WM_CLOSE post failed)
+//
+// After a successful close the Host's existing app_status sweep
+// (heartbeat piggyback, RW-H-008) reports state = closed for that
+// session — that existing signal is how the Client learns the app is
+// gone. No new signal is introduced.
+//
+// PORTABLE: no platform headers. The platform operations are injected
+// (Win32: win32/windows/Win32WindowControl + win32/catalog/
+// Win32ProcessWaiter; tests: recording fakes):
+//   - IWindowControl::requestClose posts the REAL WM_CLOSE — the
+//     same safe-close path window_action's REQUEST_CLOSE uses for
+//     auxiliary windows (PostMessage WM_CLOSE + bounded decision
+//     wait; NEVER DestroyWindow, never terminate). The window_action
+//     MAIN-window stop-streaming policy is a different, unchanged
+//     behavior of WindowActionService and is NOT used here:
+//     close_app ALWAYS asks the application to quit.
+//   - IProcessWaiter performs the bounded process-exit wait (the
+//     "did the app actually exit?" decision behind ok = true).
+//   - ProcessProbe is the point-in-time liveness check before the
+//     close (an access-restricted / unverifiable process is NEVER
+//     reported dead — no false not_running).
+
+#include <cstdint>
+#include <optional>
+#include <string>
+
+#include "core/catalog_service.hpp"
+#include "core/protocol_types.hpp"
+#include "core/window_control.hpp"
+#include "core/window_registry.hpp"
+
+namespace remotewindows::core {
+
+// Outcome of the bounded process-exit wait (the close_app "did the
+// app actually exit?" decision).
+enum class ProcessExitWait {
+  Exited,       // the process exited within the bounded wait
+  StillRunning, // still running after the wait, OR the exit could not
+                // be verified (conservative default — mirrors the
+                // ProcessProbe "never a false CLOSED" rule: an
+                // unverified exit must never report ok)
+};
+
+// The process-exit wait seam (FR-12). The retained platform handle
+// from the launch (LaunchOutcome::process_handle; Win32: the
+// ShellExecuteExW HANDLE) is preferred — it keeps the process object
+// queryable after termination (a natural exit is observed reliably;
+// by pid alone a reaped process is unopenable and a reused pid can
+// look dead). The pid is the fallback when no handle was retained.
+// Implementations must be thread-safe (one signaling worker per
+// connection may dispatch concurrently) and must return without
+// blocking for longer than `timeout_ms`.
+class IProcessWaiter {
+ public:
+  virtual ~IProcessWaiter() = default;
+  // Wait up to `timeout_ms` for the process to exit.
+  // `timeout_ms == 0` checks once. pid == 0 && process_handle ==
+  // nullptr (nothing to wait on), or any platform error, reports
+  // StillRunning (the exit was NOT observed — never a false "exited").
+  virtual ProcessExitWait waitExit(uint32_t pid, void* process_handle,
+                                   uint32_t timeout_ms) = 0;
+};
+
+// The close_app service (host half of FR-12). Stateless and thread-
+// safe: every public method may be called from any thread (the
+// per-connection signaling workers). `launch`, `registry`, `control`,
+// `probe`, and `waiter` must outlive the service. `launch` is
+// required (null = the request answers not_implemented); `registry`,
+// `control`, `probe`, and `waiter` may be null (degraded: the
+// affected decision is conservative — a missing registry/control
+// cannot close anything -> close_failed; a missing probe/waiter never
+// reports a dead or an exited process).
+class AppCloseService {
+ public:
+  struct Config {
+    // Bounded wait for the app to exit after the WM_CLOSE post — the
+    // SAME config value class as WindowActionService::Config::
+    // close_wait_ms (the window decision wait inside requestClose +
+    // the process-exit wait together never exceed this budget).
+    // Default 300ms: fast apps quit in a few dozen ms; a modal
+    // unsaved-data prompt must never block the worker. (A default
+    // *member* initializer would not be visible from the in-class
+    // default argument below — complete-class context.)
+    uint32_t close_wait_ms;
+    Config() : close_wait_ms(300) {}
+  };
+
+  AppCloseService(const LaunchService* launch,
+                  const WindowRegistry* registry, IWindowControl* control,
+                  ProcessProbe* probe, IProcessWaiter* waiter,
+                  Config config = {});
+
+  // Handle one client close_app. `paired` mirrors the caller session's
+  // pairing state (PROTOCOL §6: pairing IS the authorization —
+  // unpaired requests are DENIED and NOTHING is executed, no seam
+  // call at all). Returns the typed CloseAppResult to send back
+  // (app_id echoed; the request_id echo happens on the
+  // close_app_result envelope by the caller).
+  protocol::CloseAppResult handle(const protocol::CloseApp& req,
+                                  bool paired) const;
+
+ private:
+  const LaunchService* launch_;
+  const WindowRegistry* registry_;
+  IWindowControl* control_;
+  ProcessProbe* probe_;
+  IProcessWaiter* waiter_;
+  Config config_;
+};
+
+}  // namespace remotewindows::core
+
+#endif  // RWH_CORE_APP_CLOSE_SERVICE_HPP

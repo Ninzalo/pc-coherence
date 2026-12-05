@@ -38,6 +38,7 @@ class WindowActionService;  // RW-H-019 (Stage 3A): allow-listed WINDOW_ACTION
 class WindowResizeService;  // RW-H-020 (FR-04 host): RESIZE_REQUEST handling
 class FrameRateService;     // RW-H-021 (FR-06 host): FRAME_RATE_REQUEST
 class SourceIpPolicy;       // RW-H-022 (H-NET/H-SEC): LAN source-IP hardening
+class AppCloseService;      // FR-12 (H-APPS): graceful close_app (PROTOCOL §11)
 }
 
 namespace remotewindows::app {
@@ -94,6 +95,16 @@ struct ControlServices {
   // dropped). nullptr = legacy placeholder (not_implemented for a
   // paired client) so all pre-injection behavior stays byte-identical.
   core::FrameRateService* frame_rate = nullptr;
+  // FR-12 (H-APPS, PROTOCOL §11, schema 0.2.0): the close_app service —
+  // graceful close of an app the Host itself launched and tracks
+  // (launch-registry scope; the session's main window resolved through
+  // the live registry; the REAL WM_CLOSE via the shared IWindowControl
+  // seam; bounded process-exit wait; the §11 error mapping
+  // ok/not_found/not_running/close_refused/close_failed; v1 is
+  // graceful-only — no force-terminate). nullptr = legacy placeholder
+  // (not_implemented for a paired client) so all pre-injection
+  // behavior stays byte-identical.
+  core::AppCloseService* close_app = nullptr;
 };
 
 

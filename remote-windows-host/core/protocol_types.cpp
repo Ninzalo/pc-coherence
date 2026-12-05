@@ -45,8 +45,8 @@ RWH_ENUM_NAMES(WindowRemovalReason, windowRemovalReasonName,
                "unavailable", "source_invalidated", "share_stopped")
 RWH_ENUM_NAMES(MouseKind, mouseKindName, mouseKindFromName, "unspecified",
                "move", "down", "up", "double_click", "wheel")
-RWH_ENUM_NAMES(MouseButton, mouseButtonName, mouseButtonFromName,
-               "unspecified", "left", "right", "middle")
+RWH_ENUM_NAMES(MouseButton, mouseButtonName, mouseButtonFromName, "unspecified",
+               "left", "right", "middle")
 RWH_ENUM_NAMES(WindowActionKind, windowActionKindName,
                windowActionKindFromName, "unspecified", "activate",
                "minimize", "restore", "stop_streaming", "request_close")
@@ -67,12 +67,12 @@ RWH_ENUM_NAMES(PowerResultState, powerResultStateName,
 
 // ------------------------------------------------------------------- kinds
 namespace {
-const std::array<KindInfo, 24>& kindTable() {
-  static const std::array<KindInfo, 24> t = {
+const std::array<KindInfo, 26>& kindTable() {
+  static const std::array<KindInfo, 26> t = {
       {{"", 0, 0},
-       {"hello", kPayloadIndexHello, 0},
-       {"pairing_challenge", kPayloadIndexPairingChallenge, 0},
-       {"pairing_result", kPayloadIndexPairingResult, 0},
+      {"hello", kPayloadIndexHello, 0},
+      {"pairing_challenge", kPayloadIndexPairingChallenge, 0},
+      {"pairing_result", kPayloadIndexPairingResult, 0},
        {"app_catalog_request", kPayloadIndexAppCatalogRequest, K_REQUEST},
        {"app_catalog", kPayloadIndexAppCatalog, K_RESULT},
        {"app_catalog_changed", kPayloadIndexAppCatalogChanged, 0},
@@ -96,7 +96,12 @@ const std::array<KindInfo, 24>& kindTable() {
         K_REQUEST | K_SEQUENCE},
        {"system_power_result", kPayloadIndexSystemPowerResult, K_RESULT},
        {"heartbeat", kPayloadIndexHeartbeat, 0},
-       {"performance_stats", kPayloadIndexPerformanceStats, 0}}};
+       {"performance_stats", kPayloadIndexPerformanceStats, 0},
+       // FR-12 (schema 0.2.0, PROTOCOL §11): graceful close of an app the
+       // Host itself launched. close_app is a request (request_id
+       // required); close_app_result echoes it.
+       {"close_app", kPayloadIndexCloseApp, K_REQUEST},
+       {"close_app_result", kPayloadIndexCloseAppResult, K_RESULT}}};
   return t;
 }
 

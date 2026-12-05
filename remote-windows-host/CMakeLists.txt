@@ -33,6 +33,7 @@ add_library(rwh_core STATIC
   core/power_policy.cpp
   core/power_service.cpp
   core/window_control.cpp
+  core/app_close_service.cpp
   core/resize_service.cpp
   core/frame_rate_service.cpp
   core/authorization.cpp
@@ -79,11 +80,15 @@ target_link_libraries(rwh-signaling-probe PRIVATE rwh_network)
 
 # Win32 catalog adapters (RW-H-009): Start Menu IShellLinkW scan,
 # allow-listed ShellExecuteExW launcher, OpenProcess liveness probe.
+# FR-12: Win32ProcessWaiter — the bounded process-exit wait seam
+# (core::IProcessWaiter) for graceful close_app (WaitForSingleObjectEx
+# on the retained launch handle; never a TerminateProcess).
 if(WIN32)
   add_library(rwh_win32_catalog STATIC
     win32/catalog/StartMenuSource.cpp
     win32/catalog/Win32Launcher.cpp
-    win32/catalog/Win32ProcessProbe.cpp)
+    win32/catalog/Win32ProcessProbe.cpp
+    win32/catalog/Win32ProcessWaiter.cpp)
   target_link_libraries(rwh_win32_catalog PUBLIC rwh_core ole32 shell32)
 endif()
 

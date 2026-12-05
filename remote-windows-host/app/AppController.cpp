@@ -38,6 +38,7 @@
 #include "core/input_router.hpp"
 #include "core/power_service.hpp"
 #include "core/window_control.hpp"
+#include "core/app_close_service.hpp"
 #include "core/resize_service.hpp"
 #include "core/frame_rate_service.hpp"
 #include "core/window_registry.hpp"
@@ -45,6 +46,7 @@
 #include "win32/catalog/StartMenuSource.hpp"
 #include "win32/catalog/Win32Launcher.hpp"
 #include "win32/catalog/Win32ProcessProbe.hpp"
+#include "win32/catalog/Win32ProcessWaiter.hpp"
 #include "win32/capture/WgcCaptureSource.hpp"
 #include "win32/input/Win32SendInput.hpp"
 #include "win32/power/Win32PowerAction.hpp"
@@ -759,6 +761,27 @@ int AppController::runGui(const Options& opts) {
                                            &window_control,
                                            &session_stopper);
   services.window = &window_service;
+  // FR-12 (H-APPS): paired-client close_app handling — graceful close
+  // of an app the Host itself launched and tracks (PROTOCOL §11).
+  // The portable service (core/app_close_service.hpp) acts ONLY on the
+  // launch registry: the tracked session is resolved by app_id (+
+  // optional session id), the session's MAIN window is resolved
+  // through the live window registry (never a wild handle), the REAL
+  // WM_CLOSE is posted through the SAME Win32WindowControl seam
+  // window_action uses (PostMessageW WM_CLOSE — the app decides how to
+  // quit; its own unsaved-data prompt works), and the bounded
+  // process-exit wait runs through the Win32ProcessWaiter seam
+  // (WaitForSingleObjectEx on the retained launch handle; never a
+  // TerminateProcess — v1 is graceful-only, no force-terminate).
+  // Declared after window_registry + window_control (its
+  // dependencies); local destruction order keeps the registry +
+  // adapters + launch service alive while the handler (and its
+  // SessionAuths) reference the service.
+  win32::Win32ProcessWaiter process_waiter;
+  core::AppCloseService close_service(&launch, &window_registry,
+                                      &window_control, &probe,
+                                      &process_waiter);
+  services.close_app = &close_service;
   // RW-H-020 (FR-04 host): paired-client RESIZE handling. The portable
   // service (core/resize_service.hpp) resolves window_id -> live
   // registry record (never a wild handle; unknown -> typed

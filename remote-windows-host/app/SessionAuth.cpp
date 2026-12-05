@@ -6,6 +6,7 @@
 
 #include "app/Logger.hpp"
 #include "core/catalog_service.hpp"
+#include "core/app_close_service.hpp"
 #include "core/input_router.hpp"
 #include "core/power_service.hpp"
 #include "core/window_control.hpp"
@@ -53,9 +54,9 @@ const char* sessionStateName(SessionState s) {
 
 bool isGatedControlKind(const std::string& kind) {
   return kind == "app_catalog_request" || kind == "launch_app" ||
-         kind == "input_event" || kind == "resize_request" ||
-         kind == "window_action" || kind == "frame_rate_request" ||
-         kind == "system_power_request";
+         kind == "close_app" || kind == "input_event" ||
+         kind == "resize_request" || kind == "window_action" ||
+         kind == "frame_rate_request" || kind == "system_power_request";
 }
 
 // --------------------------------------------------------------- PairingHost
@@ -246,6 +247,41 @@ std::vector<protocol::Envelope> SessionAuth::controlReply(
       lr.safe_message = safeMessageFor(lr.error_code);
     }
     out.payload = lr;
+    return {out};
+  }
+
+  if (k == "close_app") {
+    // FR-12 (H-APPS, PROTOCOL §11, schema 0.2.0): close_app is now
+    // HANDLED for PAIRED clients — graceful close of an app the Host
+    // ITSELF launched and tracks (launch-registry scope: the client
+    // sends only an app_id + optional session id; the service
+    // resolves the tracked launch session, resolves the session's
+    // main window through the live registry (never a wild handle),
+    // posts the REAL WM_CLOSE through the shared IWindowControl seam
+    // so the app decides how to quit, and waits for the process to
+    // exit within the bounded close wait). GRACEFUL-ONLY in v1: no
+    // force-terminate. Error mapping (PROTOCOL §11): ok / not_found /
+    // not_running / close_refused / close_failed. UNPAIRED requests
+    // are DENIED with error_code "not_paired" (PROTOCOL §6; nothing
+    // is executed). A missing service (null) keeps the legacy
+    // not_implemented placeholder.
+    protocol::Envelope out;
+    out.kind = "close_app_result";
+    out.request_id = in.request_id;
+    protocol::CloseAppResult car;
+    if (const auto* ca = std::get_if<protocol::CloseApp>(&in.payload))
+      car.app_id = ca->app_id;
+    if (paired && services_ && services_->close_app) {
+      protocol::CloseApp req;
+      if (const auto* ca = std::get_if<protocol::CloseApp>(&in.payload))
+        req = *ca;
+      car = services_->close_app->handle(req, /*paired=*/true);
+    } else {
+      car.ok = false;
+      car.error_code = paired ? "not_implemented" : "not_paired";
+      car.safe_message = safeMessageFor(car.error_code);
+    }
+    out.payload = car;
     return {out};
   }
 
@@ -650,6 +686,21 @@ bool SignalingSessionHandler::onEnvelope(net::Connection& c,
           fields.push_back({"state", protocol::launchStateName(lr->state)});
           if (!lr->error_code.empty())
             fields.push_back({"error", lr->error_code});
+        }
+    } else if (e.kind == "close_app" &&
+               session->state() == SessionState::Paired) {
+      // FR-12 (H-APPS): typed close result. app_id + the stable error
+      // code only — never session ids, PIDs, window handles, or
+      // message text (safe_message hygiene).
+      event = "session.close_app";
+      if (const auto* ca = std::get_if<protocol::CloseApp>(&e.payload))
+        fields.push_back({"app_id", ca->app_id});
+      if (!replies.empty() && replies[0].kind == "close_app_result")
+        if (const auto* r =
+                std::get_if<protocol::CloseAppResult>(&replies[0].payload)) {
+          fields.push_back({"state", r->ok ? "ok" : "failed"});
+          if (!r->ok && !r->error_code.empty())
+            fields.push_back({"result", r->error_code});
         }
     } else if (e.kind == "system_power_request" &&
                session->state() == SessionState::Paired) {

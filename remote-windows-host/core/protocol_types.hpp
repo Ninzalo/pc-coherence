@@ -170,6 +170,29 @@ struct AppStatus {
   std::string application_session_id;
 };
 
+// Graceful close of an app the Host itself launched and is tracking
+// (FR-12, schema 0.2.0, PROTOCOL §11). The Host posts a normal close
+// (WM_CLOSE) to the app's main window; the application decides how to
+// quit. NOT a generic process kill: app_id must be present in the
+// Host's own launch registry. v1 is graceful-only — no force-terminate.
+struct CloseApp {
+  std::string app_id;
+  // Optional; disambiguates concurrent launches of the same app_id and
+  // guards against stale sessions (must match the tracked session).
+  // Presence semantics per the proto comment (absent = no constraint).
+  std::optional<std::string> application_session_id;
+};
+
+struct CloseAppResult {
+  std::string app_id;
+  bool ok = false;
+  // Empty on success. close_app codes (PROTOCOL §11): not_found,
+  // not_running, close_refused, close_failed.
+  std::string error_code;
+  // User-safe description; never contains secrets, paths, or PIDs.
+  std::string safe_message;
+};
+
 struct WindowAnnounce {
   std::string window_id;
   std::string application_session_id;
@@ -298,7 +321,7 @@ using Payload =
                  WindowRemove, InputEvent, ResizeRequest, ResizeAck,
                  WindowAction, WindowActionResult, FrameRateRequest,
                  StreamStatus, SystemPowerRequest, SystemPowerResult,
-                 Heartbeat, PerformanceStats>;
+                 Heartbeat, PerformanceStats, CloseApp, CloseAppResult>;
 
 inline constexpr size_t kPayloadIndexHello = 1;
 inline constexpr size_t kPayloadIndexPairingChallenge = 2;
@@ -323,6 +346,8 @@ inline constexpr size_t kPayloadIndexSystemPowerRequest = 20;
 inline constexpr size_t kPayloadIndexSystemPowerResult = 21;
 inline constexpr size_t kPayloadIndexHeartbeat = 22;
 inline constexpr size_t kPayloadIndexPerformanceStats = 23;
+inline constexpr size_t kPayloadIndexCloseApp = 24;
+inline constexpr size_t kPayloadIndexCloseAppResult = 25;
 
 struct Envelope {
   uint32_t schema_major = 1;
@@ -348,7 +373,7 @@ enum KindFlag : uint8_t {
   K_INPUT = 0x8,      // input event (never reordered/dropped)
 };
 
-// All 23 kinds, index-aligned with the variant.
+// All 25 kinds, index-aligned with the variant.
 const KindInfo& kindInfo(const std::string& kind);
 bool findKind(const std::string& kind, const KindInfo** out);
 

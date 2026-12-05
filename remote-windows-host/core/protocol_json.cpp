@@ -288,6 +288,33 @@ inline void from_json(const j::json& in, AppStatus& m) {
   m.application_session_id = optStr<std::string>(in, "application_session_id").value_or("");
 }
 
+inline void to_json(j::json& out, const CloseApp& m) {
+  out["app_id"] = m.app_id;
+  // Presence semantics (proto comment): emitted only when present.
+  if (m.application_session_id)
+    out["application_session_id"] = *m.application_session_id;
+}
+
+inline void from_json(const j::json& in, CloseApp& m) {
+  m.app_id = reqStr(in, "app_id");
+  m.application_session_id =
+      optStr<std::string>(in, "application_session_id");
+}
+
+inline void to_json(j::json& out, const CloseAppResult& m) {
+  out["app_id"] = m.app_id;
+  out["ok"] = m.ok;
+  if (!m.error_code.empty()) out["error_code"] = m.error_code;
+  if (!m.safe_message.empty()) out["safe_message"] = m.safe_message;
+}
+
+inline void from_json(const j::json& in, CloseAppResult& m) {
+  m.app_id = reqStr(in, "app_id");
+  m.ok = reqBool(in, "ok");
+  m.error_code = optStr<std::string>(in, "error_code").value_or("");
+  m.safe_message = optStr<std::string>(in, "safe_message").value_or("");
+}
+
 inline void to_json(j::json& out, const WindowAnnounce& m) {
   out["window_id"] = m.window_id;
   out["application_session_id"] = m.application_session_id;
@@ -632,6 +659,8 @@ Envelope fromEnvelopeJson(const j::json& root) {
     case kPayloadIndexSystemPowerResult: e.payload = payload.get<SystemPowerResult>(); break;
     case kPayloadIndexHeartbeat: e.payload = payload.get<Heartbeat>(); break;
     case kPayloadIndexPerformanceStats: e.payload = payload.get<PerformanceStats>(); break;
+    case kPayloadIndexCloseApp: e.payload = payload.get<CloseApp>(); break;
+    case kPayloadIndexCloseAppResult: e.payload = payload.get<CloseAppResult>(); break;
     default:
       throw ParseError("unknown_kind", "unmapped kind index: " + e.kind);
   }

@@ -1,0 +1,670 @@
+
+// FR-12 (H-APPS, plan "graceful close of a launched app", PROTOCOL.md
+// §11, schema 0.2.0): portable close_app tests.
+//
+// Covers the full host close_app behavior with RECORDED FAKE seams
+// (no platform calls, deterministic on any host — no fixed sleeps):
+//   - launch-registry scope (PROTOCOL §11 hard rule): unknown app_id
+//     -> not_found; an application_session_id that does not match the
+//     tracked session -> not_found (stale-session guard); nothing is
+//     executed for any rejected request
+//   - not_running: the tracked session is already closed (the sweep's
+//     closed flag) or the process is dead (probe liveness); the
+//     conservative "never a false not_running" rule (an unverifiable
+//     process is not reported dead)
+//   - ok: the REAL WM_CLOSE path (IWindowControl::requestClose — the
+//     same PostMessage WM_CLOSE seam window_action uses for auxiliary
+//     windows; NOT the window_action MAIN-window stop-streaming
+//     policy) + the process actually EXITS within the bounded wait
+//   - close_refused: the app did not exit within the wait (the window
+//     decision was refused, or the process survived the process-exit
+//     wait); an unverified exit (no waiter injected) is NEVER ok
+//   - close_failed: the WM_CLOSE post failed, or the session has no
+//     tracked window to close
+//   - target resolution: the session's MAIN window is preferred over
+//     session-member windows (the registry anchor) — never a wild
+//     handle
+//   - the close-wait budget: the requestClose decision wait + the
+//     process-exit wait together never exceed one close_wait_ms
+//   - after a successful close, the EXISTING app_status sweep reports
+//     state = closed for the session (the client's "app is gone"
+//     signal — no new signal is introduced)
+//   - safe_message hygiene: stable user-safe prose only — never PIDs,
+//     window handles, paths, or OS error text
+//   - SessionAuth request dispatch: unpaired close_app is denied with
+//     the typed result (nothing executed); paired close_app is
+//     executed through the injected service (request_id echoed on the
+//     close_app_result envelope); a missing service keeps the legacy
+//     not_implemented placeholder (byte-identical pre-injection
+//     behavior)
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "app/SessionAuth.hpp"
+#include "core/app_close_service.hpp"
+#include "core/catalog_service.hpp"
+#include "core/window_registry.hpp"
+
+using namespace remotewindows;
+namespace proto = remotewindows::protocol;
+namespace core = remotewindows::core;
+
+namespace {
+
+// ----------------------------------------------------------- recorded fakes
+
+// One app entry for the catalog.
+core::CatalogRecord makeRecord(const std::string& display_name,
+                               const std::string& identity_key,
+                               const std::string& launch_target) {
+  core::CatalogRecord r;
+  r.display_name = display_name;
+  r.identity_key = identity_key;
+  r.launch_target = launch_target;
+  r.source = "start_menu";
+  r.priority = 10;
+  r.available = true;
+  r.app_id = core::makeAppId(identity_key, launch_target);
+  return r;
+}
+
+class FakeSource : public core::CatalogSource {
+ public:
+  std::vector<core::CatalogRecord> records;
+  std::vector<core::CatalogRecord> scan() override { return records; }
+};
+
+// Records launch requests; returns the configured outcome (pid 4242).
+class FakeLauncher : public core::AppLauncher {
+ public:
+  core::LaunchOutcome next{true, "", "", 4242};
+  int call_count = 0;
+  core::LaunchOutcome launch(const core::LaunchRequest& /*req*/) override {
+    ++call_count;
+    return next;
+  }
+};
+
+// Per-pid liveness table; unknown pids report alive (conservative —
+// the same semantics as catalog_service_test's FakeProbe).
+class FakeProbe : public core::ProcessProbe {
+ public:
+  std::map<uint32_t, bool> alive;
+  bool isAlive(uint32_t pid) override {
+    auto it = alive.find(pid);
+    return it == alive.end() || it->second;
+  }
+};
+
+// Records every requestClose call (the resolved hwnd token + the
+// bounded wait asked for) and returns the configured outcome. The seam
+// has NO destroy/terminate surface at all — the "NEVER force-kill"
+// rule is structural (same as window_action_test's fake).
+class FakeWindowControl : public core::IWindowControl {
+ public:
+  struct Close {
+    std::string hwnd;
+    uint32_t wait_ms;
+  };
+  std::vector<Close> close_posts;
+  core::WindowCloseOutcome close_outcome = core::WindowCloseOutcome::Closed;
+
+  bool activate(const std::string&) override { return true; }
+  bool minimize(const std::string&) override { return true; }
+  bool restore(const std::string&) override { return true; }
+  core::WindowCloseOutcome requestClose(const std::string& hwnd,
+                                        uint32_t wait_ms) override {
+    close_posts.push_back({hwnd, wait_ms});
+    return close_outcome;
+  }
+};
+
+// Records the process-exit waits (pid + retained handle + timeout) and
+// returns the configured outcome.
+class FakeProcessWaiter : public core::IProcessWaiter {
+ public:
+  struct Wait {
+    uint32_t pid;
+    void* handle;
+    uint32_t timeout_ms;
+  };
+  std::vector<Wait> waits;
+  core::ProcessExitWait result = core::ProcessExitWait::Exited;
+
+  core::ProcessExitWait waitExit(uint32_t pid, void* handle,
+                                 uint32_t timeout_ms) override {
+    waits.push_back({pid, handle, timeout_ms});
+    return result;
+  }
+};
+
+// ---------------------------------------------------------- registry helper
+
+core::NativeWindowInfo windowInfo(const std::string& hwnd, uint32_t pid) {
+  core::NativeWindowInfo i;
+  i.hwnd = hwnd;
+  i.pid = pid;
+  i.tid = pid * 10;
+  i.has_title = true;
+  i.title = "T";
+  i.has_class = true;
+  i.window_class = "App";
+  i.has_geometry = true;
+  i.x = 0;
+  i.y = 0;
+  i.width_px = 400;
+  i.height_px = 300;
+  i.dpi_scale_percent = 100;
+  i.has_visibility = true;
+  i.visible = true;
+  i.has_state = true;
+  i.enabled = true;
+  i.minimized = false;
+  i.maximized = false;
+  i.has_z_order = true;
+  i.z_order_rank = 0;
+  i.has_relationships = true;  // all edges nullopt
+  return i;
+}
+
+// Create one window in the registry and return its durable window_id.
+std::string createWindow(core::WindowRegistry& reg, const std::string& hwnd,
+                         uint32_t pid) {
+  auto n = reg.applyEvent(
+      {core::WinEventKind::Create, windowInfo(hwnd, pid)});
+  if (n.empty() || n[0].kind != core::RegistryNotificationKind::Announce)
+    return {};
+  return n[0].window_id;
+}
+
+// ------------------------------------------------------------- the harness
+
+// One tracked launch (LaunchService) + one registry MAIN window (the
+// session anchor, + an optional session member), the fake seams, and
+// the service under test.
+struct CloseHarness {
+  static constexpr uint32_t kPid = 4242;
+  static constexpr const char* kMainHwnd = "0x5001";
+  static constexpr const char* kAuxHwnd = "0x5002";
+
+  core::CatalogRecord app;
+  FakeSource src;
+  core::CatalogService catalog;
+  FakeLauncher launcher;
+  FakeProbe probe;
+  core::LaunchService launch;
+  core::WindowRegistry registry;
+  FakeWindowControl control;
+  FakeProcessWaiter waiter;
+  std::string app_id;
+  std::string session_id;  // from the launch result
+  std::string main_id;     // registry window id, role Main (anchor)
+  std::string aux_id;      // registry window id, session member
+  core::AppCloseService service;
+
+  CloseHarness()
+      : app(makeRecord("Notepad", "notepad", "C:\\start\\notepad.lnk")),
+        catalog(&src),
+        launch(catalog, &launcher, &probe, [] { return uint64_t{1000}; }),
+        service(&launch, &registry, &control, &probe, &waiter) {
+    src.records = {app};
+    app_id = app.app_id;
+
+    // Launch + track (the registry scope: close can only address what
+    // the Host itself launched). (EXPECT_ only: gtest ASSERT_ macros
+    // do a `return`, which is illegal in a constructor.)
+    auto res = launch.handleLaunch(app_id);
+    EXPECT_EQ(res.state, proto::LaunchState::STARTED);
+    EXPECT_TRUE(res.application_session_id.has_value());
+    session_id = res.application_session_id.value_or("");
+
+    // The session's windows in the live registry: the anchor (the
+    // app's MAIN window) + a session member (a dialog).
+    registry.registerSession(session_id, kPid);
+    main_id = createWindow(registry, kMainHwnd, kPid);
+    EXPECT_FALSE(main_id.empty());
+    EXPECT_TRUE(registry.setSessionAnchor(session_id, main_id));
+    aux_id = createWindow(registry, kAuxHwnd, kPid);
+    EXPECT_FALSE(aux_id.empty());
+    EXPECT_TRUE(registry.associateWindow(aux_id, session_id));
+
+    // The anchor is the session's MAIN window (role finalized).
+    if (auto anchor = registry.find(main_id))
+      EXPECT_EQ(anchor->role, core::WindowRole::Main);
+  }
+
+  proto::CloseApp req() const {
+    proto::CloseApp r;
+    r.app_id = app_id;
+    return r;
+  }
+};
+
+// ------------------------------------------------------------- service API
+
+}  // namespace
+
+TEST(AppCloseService, UnpairedIsDeniedAndNothingExecutes) {
+  CloseHarness h;
+  auto r = h.service.handle(h.req(), /*paired=*/false);
+  EXPECT_EQ(r.app_id, h.app_id);
+  EXPECT_FALSE(r.ok);
+  EXPECT_EQ(r.error_code, "not_paired");
+  EXPECT_FALSE(r.safe_message.empty());
+  // PROTOCOL §6: unpaired -> nothing is executed (no seam call at all).
+  EXPECT_TRUE(h.control.close_posts.empty());
+  EXPECT_TRUE(h.waiter.waits.empty());
+}
+
+TEST(AppCloseService, MissingLaunchServiceIsNotImplemented) {
+  CloseHarness h;
+  core::AppCloseService degraded(
+      nullptr, &h.registry, &h.control, &h.probe, &h.waiter);
+  auto r = degraded.handle(h.req(), /*paired=*/true);
+  EXPECT_EQ(r.error_code, "not_implemented");
+  EXPECT_TRUE(h.control.close_posts.empty());
+  EXPECT_TRUE(h.waiter.waits.empty());
+}
+
+TEST(AppCloseService, UnknownAppIdIsNotFoundAndNothingExecutes) {
+  CloseHarness h;
+  proto::CloseApp r2 = h.req();
+  r2.app_id = "a000000000000002";  // never launched by the Host
+  auto r = h.service.handle(r2, /*paired=*/true);
+  EXPECT_EQ(r.app_id, r2.app_id);
+  EXPECT_FALSE(r.ok);
+  EXPECT_EQ(r.error_code, "not_found");
+  EXPECT_FALSE(r.safe_message.empty());
+  EXPECT_TRUE(h.control.close_posts.empty());
+  EXPECT_TRUE(h.waiter.waits.empty());
+}
+
+TEST(AppCloseService, MismatchedSessionIdIsNotFoundStaleGuard) {
+  CloseHarness h;
+  proto::CloseApp r2 = h.req();
+  r2.application_session_id = "99999999-8888-4777-8666-555555555555";
+  auto r = h.service.handle(r2, /*paired=*/true);
+  EXPECT_EQ(r.error_code, "not_found");
+  EXPECT_TRUE(h.control.close_posts.empty());
+  EXPECT_TRUE(h.waiter.waits.empty());
+}
+
+TEST(AppCloseService, MatchingSessionIdIsAccepted) {
+  CloseHarness h;
+  proto::CloseApp r2 = h.req();
+  r2.application_session_id = h.session_id;
+  auto r = h.service.handle(r2, /*paired=*/true);
+  // The session id matched: the close proceeded (ok path).
+  EXPECT_TRUE(r.ok);
+  EXPECT_TRUE(r.error_code.empty());
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+}
+
+TEST(AppCloseService, ClosedSessionIsNotRunning) {
+  CloseHarness h;
+  // The process died; the sweep marks the session closed (reported
+  // once via app_status).
+  h.probe.alive[CloseHarness::kPid] = false;
+  auto swept = h.launch.sweep();
+  ASSERT_EQ(swept.size(), 1u);
+  EXPECT_EQ(swept[0].state, proto::AppRunState::CLOSED);
+  auto r = h.service.handle(h.req(), /*paired=*/true);
+  EXPECT_EQ(r.error_code, "not_running");
+  EXPECT_FALSE(r.safe_message.empty());
+  EXPECT_TRUE(h.control.close_posts.empty());
+  EXPECT_TRUE(h.waiter.waits.empty());
+}
+
+TEST(AppCloseService, DeadProcessIsNotRunningWithoutSweep) {
+  CloseHarness h;
+  // The process died but no sweep ran yet: the point-in-time liveness
+  // check catches it.
+  h.probe.alive[CloseHarness::kPid] = false;
+  auto r = h.service.handle(h.req(), /*paired=*/true);
+  EXPECT_EQ(r.error_code, "not_running");
+  EXPECT_TRUE(h.control.close_posts.empty());
+  EXPECT_TRUE(h.waiter.waits.empty());
+}
+
+TEST(AppCloseService, UnverifiableLivenessIsNotFalseNotRunning) {
+  CloseHarness h;
+  core::AppCloseService no_probe(
+      &h.launch, &h.registry, &h.control, /*probe=*/nullptr, &h.waiter);
+  // No probe: the liveness check is skipped entirely (it must not
+  // fabricate a dead verdict). The close proceeds to the seam.
+  auto r = no_probe.handle(h.req(), /*paired=*/true);
+  EXPECT_TRUE(r.ok);
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+}
+
+TEST(AppCloseService, OkWhenWindowClosesAndProcessExits) {
+  CloseHarness h;
+  h.waiter.result = core::ProcessExitWait::Exited;
+  auto r = h.service.handle(h.req(), /*paired=*/true);
+  EXPECT_EQ(r.app_id, h.app_id);
+  EXPECT_TRUE(r.ok);
+  // ok = true => error_code / safe_message empty (PROTOCOL §11).
+  EXPECT_TRUE(r.error_code.empty());
+  EXPECT_TRUE(r.safe_message.empty());
+  // The REAL close path: WM_CLOSE posted ONCE, to the session's MAIN
+  // window (the anchor) — resolved through the registry, never a wild
+  // handle.
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  EXPECT_EQ(h.control.close_posts[0].hwnd, CloseHarness::kMainHwnd);
+  // The process-exit wait ran for the tracked session's pid.
+  ASSERT_EQ(h.waiter.waits.size(), 1u);
+  EXPECT_EQ(h.waiter.waits[0].pid, CloseHarness::kPid);
+}
+
+TEST(AppCloseService, CloseGoesToMainWindowNotSessionMember) {
+  CloseHarness h;
+  h.waiter.result = core::ProcessExitWait::Exited;
+  auto r = h.service.handle(h.req(), /*paired=*/true);
+  EXPECT_TRUE(r.ok);
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  // The MAIN window (anchor) is the target — NOT the session member.
+  EXPECT_EQ(h.control.close_posts[0].hwnd, CloseHarness::kMainHwnd);
+}
+
+TEST(AppCloseService, CloseRefusedWhenProcessSurvivesTheWait) {
+  CloseHarness h;
+  // The window closed, but the app is still alive after the
+  // process-exit wait (e.g. a multi-window app whose process outlived
+  // the last window, or an unverified exit).
+  h.waiter.result = core::ProcessExitWait::StillRunning;
+  auto r = h.service.handle(h.req(), /*paired=*/true);
+  EXPECT_EQ(r.error_code, "close_refused");
+  EXPECT_FALSE(r.ok);
+  EXPECT_FALSE(r.safe_message.empty());
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  ASSERT_EQ(h.waiter.waits.size(), 1u);
+}
+
+TEST(AppCloseService, CloseRefusedWhenWindowDecisionRefused) {
+  CloseHarness h;
+  // The window is still alive after the bounded decision wait (e.g.
+  // a modal unsaved-data dialog is up on the PC): the app is still
+  // running; the process-exit wait is never started.
+  h.control.close_outcome = core::WindowCloseOutcome::Refused;
+  auto r = h.service.handle(h.req(), /*paired=*/true);
+  EXPECT_EQ(r.error_code, "close_refused");
+  EXPECT_FALSE(r.safe_message.empty());
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  EXPECT_TRUE(h.waiter.waits.empty());
+}
+
+TEST(AppCloseService, CloseFailedWhenPostFails) {
+  CloseHarness h;
+  // The close could not even be requested (invalid token / platform
+  // post failed) — nothing reached the app.
+  h.control.close_outcome = core::WindowCloseOutcome::Failed;
+  auto r = h.service.handle(h.req(), /*paired=*/true);
+  EXPECT_EQ(r.error_code, "close_failed");
+  EXPECT_FALSE(r.safe_message.empty());
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  EXPECT_TRUE(h.waiter.waits.empty());
+}
+
+TEST(AppCloseService, CloseFailedWhenNoTrackedWindow) {
+  CloseHarness h;
+  // A live session whose window is not in the registry (not detected
+  // yet, or already gone from the desktop) cannot be gracefully
+  // closed -> close_failed; the process is never touched.
+  // (The harness registry has the window; simulate absence by
+  // constructing the service against an EMPTY registry.)
+  core::WindowRegistry empty_registry;
+  core::AppCloseService no_window(
+      &h.launch, &empty_registry, &h.control, &h.probe, &h.waiter);
+  auto r = no_window.handle(h.req(), /*paired=*/true);
+  EXPECT_EQ(r.error_code, "close_failed");
+  EXPECT_FALSE(r.safe_message.empty());
+  EXPECT_TRUE(h.control.close_posts.empty());
+  EXPECT_TRUE(h.waiter.waits.empty());
+}
+
+TEST(AppCloseService, MissingWaiterNeverReportsOk) {
+  CloseHarness h;
+  core::AppCloseService no_waiter(
+      &h.launch, &h.registry, &h.control, &h.probe, /*waiter=*/nullptr);
+  // The window closed, but the exit was never VERIFIED: an unverified
+  // exit is never ok (the conservative "no false CLOSED" rule).
+  auto r = no_waiter.handle(h.req(), /*paired=*/true);
+  EXPECT_EQ(r.error_code, "close_refused");
+  EXPECT_FALSE(r.ok);
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+}
+
+TEST(AppCloseService, CloseWaitBudgetIsNeverExceeded) {
+  CloseHarness h;
+  core::AppCloseService::Config cfg;
+  cfg.close_wait_ms = 300;
+  core::AppCloseService budgeted(
+      &h.launch, &h.registry, &h.control, &h.probe, &h.waiter, cfg);
+  h.waiter.result = core::ProcessExitWait::Exited;
+  auto r = budgeted.handle(h.req(), /*paired=*/true);
+  EXPECT_TRUE(r.ok);
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  ASSERT_EQ(h.waiter.waits.size(), 1u);
+  // The window decision wait + the process-exit wait together never
+  // exceed one close_wait_ms: the decision wait takes the full budget
+  // up front, and the process wait gets only the REMAINING budget.
+  EXPECT_EQ(h.control.close_posts[0].wait_ms, 300u);
+  EXPECT_LE(h.waiter.waits[0].timeout_ms, 300u);
+  // The fakes are instant, so the remaining budget is (close to) the
+  // full budget — assert it was actually spent (not clamped to zero
+  // by an accounting bug) without depending on wall-clock precision.
+  EXPECT_GT(h.waiter.waits[0].timeout_ms, 250u);
+}
+
+TEST(AppCloseService, SweepReportsClosedAfterSuccessfulClose) {
+  CloseHarness h;
+  h.waiter.result = core::ProcessExitWait::Exited;
+  auto r = h.service.handle(h.req(), /*paired=*/true);
+  EXPECT_TRUE(r.ok);
+  // After the app exited, the EXISTING app_status sweep (the client's
+  // "app is gone" signal — no new signal) reports state = closed for
+  // the session, and reports it exactly once.
+  h.probe.alive[CloseHarness::kPid] = false;
+  auto swept = h.launch.sweep();
+  ASSERT_EQ(swept.size(), 1u);
+  EXPECT_EQ(swept[0].app_id, h.app_id);
+  EXPECT_EQ(swept[0].state, proto::AppRunState::CLOSED);
+  EXPECT_EQ(swept[0].application_session_id, h.session_id);
+  EXPECT_TRUE(h.launch.sweep().empty());  // reported at most once
+}
+
+TEST(AppCloseService, SafeMessagesAreUserSafeProse) {
+  // Every error path returns one of the stable, user-safe strings —
+  // never a PID, window handle, path, or OS error text (asserted by
+  // exact value, which is the strongest hygiene check available).
+  struct Case {
+    std::string code;
+    std::string message;
+  };
+  const std::vector<Case> cases = {
+      {"not_paired", "Pair with the host before sending this message"},
+      {"not_found", "No running application matches this request"},
+      {"not_running", "The application is not currently running"},
+      {"close_refused", "The application did not close within the expected time"},
+      {"close_failed", "The close request could not be completed"},
+  };
+  CloseHarness h;
+  h.control.close_outcome = core::WindowCloseOutcome::Refused;
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.code);
+    proto::CloseApp q = h.req();
+    proto::CloseAppResult r;
+    if (c.code == "not_paired") {
+      r = h.service.handle(q, /*paired=*/false);
+    } else if (c.code == "not_found") {
+      q.app_id = "a000000000000002";
+      r = h.service.handle(q, /*paired=*/true);
+    } else if (c.code == "not_running") {
+      h.probe.alive[CloseHarness::kPid] = false;
+      r = h.service.handle(q, /*paired=*/true);
+      h.probe.alive[CloseHarness::kPid] = true;
+    } else if (c.code == "close_refused") {
+      r = h.service.handle(q, /*paired=*/true);
+    } else {
+      h.control.close_outcome = core::WindowCloseOutcome::Failed;
+      r = h.service.handle(q, /*paired=*/true);
+      h.control.close_outcome = core::WindowCloseOutcome::Refused;
+    }
+    EXPECT_EQ(r.error_code, c.code);
+    EXPECT_EQ(r.safe_message, c.message);
+  }
+}
+
+// --------------------------------------------- SessionAuth request dispatch
+
+namespace {
+
+struct CloseDispatchHarness {
+  CloseHarness inner;
+  app::PairingHost host;
+  app::ControlServices services;
+  std::shared_ptr<app::SessionAuth> session;
+  std::string code;
+  uint64_t now = 1'000'000'000ull;
+
+  CloseDispatchHarness() {
+    host.beginEpoch(now);
+    code = host.currentCode();
+    services.close_app = &inner.service;
+    session = std::make_shared<app::SessionAuth>(
+        &host, "DESKTOP-PC", [this] { return now; }, &services);
+  }
+
+  proto::Envelope hello() const {
+    proto::Envelope e;
+    e.kind = "hello";
+    proto::Hello h;
+    h.product_name = "macos-client";
+    h.app_version = "0.1.0";
+    e.payload = h;
+    return e;
+  }
+
+  bool pairUp() {
+    auto o1 = session->handle(hello());
+    std::string nonce;
+    for (const auto& e : o1) {
+      if (e.kind != "pairing_challenge") continue;
+      if (const auto* pc = std::get_if<proto::PairingChallenge>(&e.payload))
+        if (pc->challenge_nonce.has_value()) nonce = *pc->challenge_nonce;
+    }
+    proto::Envelope attempt;
+    attempt.kind = "pairing_challenge";
+    proto::PairingChallenge pc;
+    pc.one_time_code = code;
+    pc.challenge_nonce = nonce;
+    pc.host_name = "DESKTOP-PC";
+    attempt.payload = pc;
+    auto o2 = session->handle(attempt);
+    if (o2.empty() || o2[0].kind != "pairing_result") return false;
+    const auto* pr = std::get_if<proto::PairingResult>(&o2[0].payload);
+    return pr && pr->accepted;
+  }
+
+  proto::Envelope closeApp(uint32_t request_id) const {
+    proto::Envelope e;
+    e.kind = "close_app";
+    e.request_id = request_id;
+    proto::CloseApp ca;
+    ca.app_id = inner.app_id;
+    e.payload = ca;
+    return e;
+  }
+
+  const proto::CloseAppResult* resultOf(
+      const std::vector<proto::Envelope>& replies) {
+    if (replies.empty() || replies[0].kind != "close_app_result")
+      return nullptr;
+    return std::get_if<proto::CloseAppResult>(&replies[0].payload);
+  }
+};
+
+}  // namespace
+
+TEST(CloseAppDispatch, UnpairedCloseAppDeniedTypedAndNothingExecutes) {
+  CloseDispatchHarness h;
+  EXPECT_EQ(h.session->state(), app::SessionState::Unpaired);
+  auto replies = h.session->handle(h.closeApp(7));
+  ASSERT_EQ(replies.size(), 1u);
+  EXPECT_EQ(replies[0].kind, "close_app_result");
+  EXPECT_EQ(replies[0].request_id.value_or(0), 7u);  // echoed
+  const auto* r = h.resultOf(replies);
+  ASSERT_NE(r, nullptr);
+  EXPECT_EQ(r->app_id, h.inner.app_id);
+  EXPECT_FALSE(r->ok);
+  EXPECT_EQ(r->error_code, "not_paired");
+  EXPECT_FALSE(r->safe_message.empty());
+  // Nothing was executed.
+  EXPECT_TRUE(h.inner.control.close_posts.empty());
+  EXPECT_TRUE(h.inner.waiter.waits.empty());
+}
+
+TEST(CloseAppDispatch, PairedCloseAppExecutedAndResultTyped) {
+  CloseDispatchHarness h;
+  ASSERT_TRUE(h.pairUp());
+  ASSERT_EQ(h.session->state(), app::SessionState::Paired);
+  h.inner.waiter.result = core::ProcessExitWait::Exited;
+
+  auto replies = h.session->handle(h.closeApp(9));
+  ASSERT_EQ(replies.size(), 1u);
+  EXPECT_EQ(replies[0].kind, "close_app_result");
+  EXPECT_EQ(replies[0].request_id.value_or(0), 9u);  // echoed
+  const auto* r = h.resultOf(replies);
+  ASSERT_NE(r, nullptr);
+  EXPECT_EQ(r->app_id, h.inner.app_id);
+  EXPECT_TRUE(r->ok);
+  EXPECT_TRUE(r->error_code.empty());
+  EXPECT_TRUE(r->safe_message.empty());
+  // Executed through the seam against the registry-resolved MAIN
+  // window.
+  ASSERT_EQ(h.inner.control.close_posts.size(), 1u);
+  EXPECT_EQ(h.inner.control.close_posts[0].hwnd, CloseHarness::kMainHwnd);
+}
+
+TEST(CloseAppDispatch, PairedNotFoundIsTyped) {
+  CloseDispatchHarness h;
+  ASSERT_TRUE(h.pairUp());
+  proto::Envelope e;
+  e.kind = "close_app";
+  e.request_id = 10;
+  proto::CloseApp ca;
+  ca.app_id = "a000000000000002";  // never launched by the Host
+  e.payload = ca;
+  auto replies = h.session->handle(e);
+  ASSERT_EQ(replies.size(), 1u);
+  const auto* r = h.resultOf(replies);
+  ASSERT_NE(r, nullptr);
+  EXPECT_FALSE(r->ok);
+  EXPECT_EQ(r->error_code, "not_found");
+  EXPECT_TRUE(h.inner.control.close_posts.empty());
+  EXPECT_TRUE(h.inner.waiter.waits.empty());
+}
+
+TEST(CloseAppDispatch, PairedWithoutServiceIsLegacyNotImplemented) {
+  // The legacy placeholder stays byte-identical when no close service
+  // is injected (the selftest + any pre-injection wiring).
+  CloseDispatchHarness h;
+  h.services.close_app = nullptr;
+  ASSERT_TRUE(h.pairUp());
+  auto replies = h.session->handle(h.closeApp(11));
+  ASSERT_EQ(replies.size(), 1u);
+  EXPECT_EQ(replies[0].kind, "close_app_result");
+  EXPECT_EQ(replies[0].request_id.value_or(0), 11u);
+  const auto* r = h.resultOf(replies);
+  ASSERT_NE(r, nullptr);
+  EXPECT_FALSE(r->ok);
+  EXPECT_EQ(r->error_code, "not_implemented");
+  EXPECT_TRUE(h.inner.control.close_posts.empty());
+}

@@ -304,6 +304,24 @@ ValidationResult validate(const Envelope& e) {
       if (!isUuid(m.window_id)) return fail("invalid_uuid", m.window_id);
       break;
     }
+    case kPayloadIndexCloseApp: {
+      const auto& m = std::get<CloseApp>(e.payload);
+      if (!isAppId(m.app_id)) return fail("invalid_app_id", m.app_id);
+      if (m.application_session_id &&
+          (m.application_session_id->empty() ||
+           m.application_session_id->size() > 64))
+        return fail("invalid_session_id", *m.application_session_id);
+      break;
+    }
+    case kPayloadIndexCloseAppResult: {
+      const auto& m = std::get<CloseAppResult>(e.payload);
+      if (!isAppId(m.app_id)) return fail("invalid_app_id", m.app_id);
+      if (!m.error_code.empty() && m.error_code.size() > 64)
+        return fail("invalid_error_code", m.error_code);
+      if (!m.safe_message.empty() && !safeMsgOk(m.safe_message))
+        return fail("invalid_safe_message", m.safe_message);
+      break;
+    }
     default:
       break;
   }
