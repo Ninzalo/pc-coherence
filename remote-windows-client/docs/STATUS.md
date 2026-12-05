@@ -1,13 +1,18 @@
 # macOS Client — STATUS
 
-Last updated: 2026-12-05 (FR-12 close_app CLIENT half — C-APPS — branch
-`agent/C-APPS/FR-12-CLOSE-APP`, base main @
-`e8ffff474504927755d28848478db7cce7188d3a` (== origin/main, clean
-tree)):
-
-**NOT MERGED** (branch head in the REPORT; a separate INTEGRATION child
-merges). FR-12 close_app client half (PROTOCOL §11, schema 0.2.0 —
-the host half is already merged to main, FR-12 host task @
+Last updated: 2026-12-05 (FR-12 close_app CLIENT half integration —
+INTEGRATION — MERGED (FF) @
+`413ab9eee26056813a13344682aa603ac69c4f26`: main fast-forwarded from
+`e8ffff474504927755d28848478db7cce7188d3a` to
+`413ab9eee26056813a13344682aa603ac69c4f26` — exact (merge-base ==
+pre-merge main; zero conflicts). Branch = 1 commit (`413ab9e`), 21
+files, +1210/-12: client tree + the 3 shared golden vectors + the
+single host vector-test count expectation. The protocol sha256 MUST
+stay unchanged for a non-CONTRACT task: confirmed
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+in BOTH trees at the merged head (below). FR-12 close_app client
+half (PROTOCOL §11, schema 0.2.0 — the host half is already merged
+to main, FR-12 host task @
 `e8ffff474504927755d28848478db7cce7188d3a`):
 - Codec mirror: `close_app` (K_REQUEST) + `close_app_result`
   (K_RESULT) in `RemoteWindowsCore/Network/ProtocolTypes.swift`
@@ -61,8 +66,9 @@ the host half is already merged to main, FR-12 host task @
   (with session id), `valid_close_app_result.json` (ok with the
   `close_refused`-shaped optional fields, session id echoed in the
   payload), `invalid_close_app_oversized_session_id.json` (65-char
-  session id → `field_length` — the host's
-  `protocol_validation.cpp:311-313` is the source of truth).
+  session id → `invalid_session_id` — the host's
+  `protocol_validation.cpp:310-313` is the source of truth; the
+  vector's `violation` code matches the host's actual error code).
   Verified on BOTH trees: the client `ProtocolVectorSuite` now
   decodes+validates all 25 vectors (was 22) and the HOST
   `protocol_json_test.cpp` vector expectation updated 22→25 (14 valid
@@ -72,12 +78,17 @@ the host half is already merged to main, FR-12 host task @
   merged FR-12 CONTRACT task).
 - Client pinned snapshot re-synced with
   `tools/sync_protocol_from_host.sh` (SHA256SUMS + PROVENANCE + the 3
-  vector files; `shasum -a 256 -c SHA256SUMS` → 28 OK).
+  vector files; `shasum -a 256 -c SHA256SUMS` → 30 OK: 3 root files +
+  25 top-level vectors + 2 media vectors; PROVENANCE
+  `single-repo:e8ffff474504927755d28848478db7cce7188d3a` = the repo
+  HEAD at sync time — the sync tool records `git rev-parse HEAD` and
+  was run pre-commit with the vectors in the working tree, the tool's
+  standard behavior).
 - Evidence: `swift build` exit 0 (debug) + FULL `swift build -c
   release` exit 0 (all targets; the `#if DEBUG` runner files stay out
   of release, RW-C-017); `swift run RemoteWindowsAppTests` → EXACTLY
   `TOTAL: 2482 checks across 26 suites, 0 failure(s)` (baseline 2366
-  + 116 new: 9 `AppCloseSuite` cases + 5 new `ProtocolCodecSuite`
+  + 116 new checks: 9 `AppCloseSuite` cases + 4 new `ProtocolCodecSuite`
   cases — round-trips incl. presence semantics, validation limits,
   paired-only gating, fresh request_id, no-retry, ok→sweep→idle,
   failure→retryable, late-duplicate ignored, unpaired no-surface,
@@ -91,11 +102,111 @@ the host half is already merged to main, FR-12 host task @
   (schema 0.2.0) UNCHANGED by this branch in both trees. Host-tree
   diff = test-vectors + the vector test's count expectation ONLY (no
   host .cpp/.hpp logic). Favorites / window teardown / power
-  controls / dist packaging untouched (the integrator checks the
-  diff). FR-12 becomes USER-VISIBLE after the follow-up client UI
-  fix + packaging (`dist/` repackage) + live E2E against the host —
-  the AppKit Close column is implemented + code-reviewed here but
-  NOT RUN headless (HUMAN:DISPLAY).
+  controls / dist packaging untouched (verified in the diff by the
+  integrator — gate 1 PASS).
+
+**Review gates (INTEGRATION) — all PASS:** (1) scope — the diff
+touches ONLY the client tree + the 3 shared vector files + the single
+host vector-test count-expectation line (22→25; 14/8 → 16/9); NO host
+.cpp/.hpp logic, NO proto/VERSION/spec change, NO favorites /
+window-close-button / teardown / power / dist code (the AppController
+hunks are the Close column + `app_status`/`close_app_result` wiring
+only); (2) codec parity — the Swift `CloseApp`/`CloseAppResult`
+mirror is field-for-field identical to the host
+(`core/protocol_types.hpp:178-194`, `core/protocol_json.cpp:291-316`
+presence semantics, `core/protocol_validation.cpp:307-324` byte-count
+limits, kind flags `close_app` = K_REQUEST / `close_app_result` =
+K_RESULT, request_id required, NO sequence — PROTOCOL §3); (3)
+vectors — the 3 files match the existing format/metadata exactly,
+the invalid vector's `violation` = `invalid_session_id` matches the
+host's actual error, 25 vectors execute green on BOTH trees, snapshot
+byte-identical to the host tree, `shasum -a 256 -c SHA256SUMS` all OK;
+(4) security — no secrets; `SignalingClient.closeApp` paired-only
+with a fresh `request_id`, NO sequence, NO auto-retry (the launch /
+power discipline); `onCloseAppResult` routed paired-only; the host's
+`safe_message` is surfaced verbatim (fallback to the machine error
+code only when the host sent none) — no client-side reinterpretation;
+no new audit/logging of internals; no arbitrary command execution
+(`close_app` carries app_id + optional session id only); (5) L10n
+purity — all 6 new user-facing strings via `L10n.t` keys in
+`Localizable.en.json`; zero hard-coded user-facing literals in the
+added Swift (grep-verified); (6) SHA citations — every 40-hex token
+in the changed docs resolves via `git rev-parse --verify`
+(`e8ffff474504927755d28848478db7cce7188d3a`,
+`82c450cd98e605a8ec99f8d8a80c755cd0bf017e`,
+`66ec87a23fd50d2dcf18171ec1df4a56673aadf3`) and the protocol sha256
+is cited in full 64-hex; no standalone 37-39-hex tokens introduced
+(the known pre-existing 37-hex flag on the host RW-H-011 line is
+untouched);
+(7) ownership — file-level adjudication, verdict below.
+
+**Independent integration re-verify at the EXACT head
+`413ab9eee26056813a13344682aa603ac69c4f26`** (clean tree,
+`git rev-parse` verified; the AppKit Close column is NOT RUN
+headless — CLT, no display — verified by code review only):
+- client: `swift build` → `Build complete!` (exit 0) +
+  `swift run RemoteWindowsAppTests` → verbatim `TOTAL: 2482 checks
+  across 26 suites, 0 failure(s)` — IDENTICAL across 2 consecutive
+  runs (determinism);
+- host: `cmake --build remote-windows-host/build -j` (current at the
+  head) + ctest → verbatim `100% tests passed out of 355` (355/355,
+  the changed vector expectation passes on macOS);
+- Windows runner at 413ab9e (DESKTOP-PC, `C:\rwh\pc-coherence`
+  detached @ 413ab9e, clean tree; `package` NOT run;
+  `C:\rwh\release` untouched; checkout left at the head, clean;
+  runner left healthy — `RWH status=ok`): build verbatim
+  `RWH sha=413ab9eee26056813a13344682aa603ac69c4f26` +
+  `RWH status=build_ok` (only `protocol_json_test.cpp` recompiled —
+  exactly the changed file); unit-tests verbatim `100% tests passed
+  out of 401` + `RWH ctest_exit=0` + `RWH status=tests_ok` (401/401,
+  unchanged count; the 25-vector `ProtocolJson.TestVectorsDirectory`
+  passes on Windows too); selftest verbatim
+  `{"selftest":true,"passed":true,"stage":"","port":47987,"reply_kind":"launch_result","envelopes":5,"pairing":"accepted","reply_kinds":"hello;pairing_challenge;pairing_result;app_catalog;launch_result;launch_result","error":"","catalog_entries":3,"launch":"started","launch_unknown":"rejected","media_handshake":"accepted","media_handshake_reject":"rejected","media_keyframe":"received","media_packets":3}`
+  + `RWH selftest_exit=0` + `RWH status=selftest_ok`;
+- protocol sha256 `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  in BOTH trees at the head (canonical + pinned snapshot);
+  snapshot `shasum -a 256 -c SHA256SUMS` → 30/30 OK.
+
+**Fixture-bug confirmation (implementer's noted deviation):**
+CONFIRMED fixture-side, NO production change. The committed
+`AppCloseSuite` fixture (`wiredModels(_:)`) wires the client's
+`onLaunchResult` / `onCloseAppResult` / `onAppStatus` callbacks to the
+SAME model instances the cases drive (mirroring the AppKit wiring —
+one `onAppStatus` applies to both models); the first-run 24 failures
+came from callbacks wired to throwaway instances, invisible to the
+asserted models. The single-commit branch contains the fixed wiring
+(0 failures; 2482/2482 × 2 in this re-verify), and the production
+diff (`AppCloseModel.swift` / `SignalingClient.swift` /
+`AppController.swift`) is feature code only — no test-fixture-driven
+production change was needed or made.
+
+**Ownership adjudication (file-level, from `git log --follow`):**
+VERDICT — ACCEPTED; the branch follows the established house pattern.
+(a) `RemoteWindowsCore/Network/ProtocolTypes/ProtocolCodec/
+ProtocolValidation.swift` — single origin (the client protocol
+adapter scaffold, `fee7451`) extended by EVERY prior FR client half
+(RW-C-007/008/010/011/012, FR-09) the same way; (b)
+`SignalingClient.swift` — the same multi-FR client-half lineage;
+(c) `AppController.swift` + `Localizable.en.json` — the shared
+C-FOUND app file + the centralized L10n resource touched by every
+prior FR client half (FR-09 launch UI, RW-C-010 power UI, favorites);
+(d) `protocol/test-vectors/` (CONTRACT-owned dir) +
+`tests/protocol_json_test.cpp` count expectation — FIRST time a
+client task lands shared vectors: explicitly delegated by the FR-12
+client task packet (the CONTRACT + host tasks deferred the vectors to
+the client half; pure data mirroring the ALREADY-MERGED 0.2.0 schema,
+no proto/VERSION/spec change). Precedent note: every prior vector
+addition came from a CONTRACT protocol task (`a4f2618`, `19f3a71`) —
+future shared-vector updates should prefer a CONTRACT task. The
+AGENTS.md directory table remains untouched (house rule).
+
+**Final state:** FR-12 close_app is now COMPLETE on the wire
+(CONTRACT `b4a22a48e08c3518024e48f0dd3086732cf5b95a` + host
+`255b06ae73a75a9f8ae9818270226fd2b87e75d5` + client
+`413ab9eee26056813a13344682aa603ac69c4f26` all merged to main).
+USER-VISIBLE only after the client `dist/` repackage + live E2E
+against the host (queued — the AppKit Close column is implemented +
+code-reviewed, NOT RUN headless, HUMAN:DISPLAY).
 
 Previous header (HI-BOX-CLOSEOUT, merged) follows.
 
@@ -1400,31 +1511,32 @@ RW-C-005 @ `70b28656`, 905/905, RW-C-004 @ `8e812ae9`, 887/887,
 | Protocol adapter (`RemoteWindowsCore/Network/`): envelope JSON codec, semantic validation (1:1 port of Host `core/protocol_validation.cpp`, same error codes/bounds), framing (uint32 BE, 8 MiB cap, incremental `FrameReader`) — reused unchanged by the signaling client | `ProtocolCodecSuite` (20 cases), `ProtocolVectorSuite` (all 22 canonical vectors), `FramingSuite` (6 cases) pass |
 | Cross-language golden set | same 22 vectors execute in the Host C++ suite and the Swift suite |
 | No pairing secrets persisted (codes/keys are never written to disk or UserDefaults in this task; Keychain storage is a later task) | code review of the diff: no persistence of `one_time_code`/nonces/session material |
-| **FR-12 close_app client half (C-APPS — NOT MERGED, branch `agent/C-APPS/FR-12-CLOSE-APP`, base main @ `e8ffff474504927755d28848478db7cce7188d3a`; full evidence in the top entry)**: `close_app`/`close_app_result` in the Swift codec mirror (presence semantics + validation limits mirroring the host), `SignalingClient.closeApp` (paired-only — no `close` capability in the host HELLO, so paired-only IS the gate; fresh `request_id`, no sequence, no auto-retry), `AppCloseModel` (idle/pendingResult/closing/failed; ok keeps the row until the host's EXISTING `app_status` `closed` sweep — never optimistic; failure ⇒ safe_message surfaced + retryable), the AppKit **Close column (2nd, right after Name)** with per-row enable/disable (paired + open + not pending), 6 new L10n keys, 3 new shared golden vectors (25 total, verified on BOTH trees), snapshot re-synced | `AppCloseSuite` 9 cases + 5 new `ProtocolCodecSuite` cases (116 new checks): 2366 → 2482 checks, 26 suites, 0 failures, identical across 6 runs; host ctest 355/355; FULL `swift build -c release` exit 0; proto sha256 `48d844c6…` unchanged both trees; snapshot `shasum -a 256 -c SHA256SUMS` → 28 OK. UI NOT RUN headless (CLT) |
+| **FR-12 close_app client half (C-APPS — MERGED (FF) @ `413ab9eee26056813a13344682aa603ac69c4f26`, branch `agent/C-APPS/FR-12-CLOSE-APP`, base main @ `e8ffff474504927755d28848478db7cce7188d3a`; full evidence in the top entry)**: `close_app`/`close_app_result` in the Swift codec mirror (presence semantics + validation limits mirroring the host), `SignalingClient.closeApp` (paired-only — no `close` capability in the host HELLO, so paired-only IS the gate; fresh `request_id`, no sequence, no auto-retry), `AppCloseModel` (idle/pendingResult/closing/failed; ok keeps the row until the host's EXISTING `app_status` `closed` sweep — never optimistic; failure ⇒ safe_message surfaced + retryable), the AppKit **Close column (2nd, right after Name)** with per-row enable/disable (paired + open + not pending), 6 new L10n keys, 3 new shared golden vectors (25 total, verified on BOTH trees), snapshot re-synced | `AppCloseSuite` 9 cases + 4 new `ProtocolCodecSuite` cases (116 new checks): 2366 → 2482 checks, 26 suites, 0 failures, identical across 6 runs; host ctest 355/355; FULL `swift build -c release` exit 0; proto sha256 `48d844c6…` unchanged both trees; snapshot `shasum -a 256 -c SHA256SUMS` → 30 OK. UI NOT RUN headless (CLT) |
 
 ## Last successful build (this tree, Mac mini)
 
 Branch `agent/C-APPS/FR-12-CLOSE-APP` @ base main @
 `e8ffff474504927755d28848478db7cce7188d3a` (2026-12-05, this
-machine; FR-12 close_app client half — NOT MERGED, evidence in the
-top entry):
+machine; FR-12 close_app client half — MERGED (FF) @
+`413ab9eee26056813a13344682aa603ac69c4f26`, evidence in the top
+entry):
 ```
 cd remote-windows-client
 swift build                                # exit 0 (debug)
 swift build -c release                     # exit 0 — FULL build, all targets ("Build complete!")
 swift run RemoteWindowsAppTests            # TOTAL: 2482 checks across 26 suites, 0 failure(s) (×6 runs, identical)
-shasum -a 256 -c Protocol/Contract/SHA256SUMS   # 28 OK
+shasum -a 256 -c Protocol/Contract/SHA256SUMS   # 30 OK
 cmake --build remote-windows-host/build -j && ctest --test-dir remote-windows-host/build --output-on-failure
                                            # 355/355 (host tree; the vector suite now covers 25 vectors)
 ```
 Result: client 2366 (main baseline) → 2482 checks, 26 suites, 0
-failures (+116: `AppCloseSuite` 9 cases + 5 `ProtocolCodecSuite`
+failures (+116: `AppCloseSuite` 9 cases + 4 `ProtocolCodecSuite`
 cases), deterministic across 6 consecutive runs. Protocol
 `remote_windows.proto` sha256
 `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
 (schema 0.2.0) unchanged in both trees (this branch adds no proto
 change — schema 0.2.0 + CloseApp/CloseAppResult landed with the
-merged FR-12 CONTRACT task); client snapshot re-synced (28 files OK).
+merged FR-12 CONTRACT task); client snapshot re-synced (30 files OK).
 Host ctest 355/355 (unchanged count — the new shared vectors are
 covered by the existing vector test, whose expectation moved
 22→25). The AppKit Close column is NOT RUN headless (CLT, no
