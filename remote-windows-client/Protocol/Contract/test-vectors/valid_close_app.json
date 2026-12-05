@@ -1,0 +1,15 @@
+{
+  "id": "valid_close_app",
+  "description": "Graceful close by app_id + tracked session with request id (FR-12, schema 0.2.0, PROTOCOL 11)",
+  "envelope": {
+    "schema_major": 1,
+    "schema_minor": 0,
+    "kind": "close_app",
+    "payload": {
+      "app_id": "a0123456789abcdef",
+      "application_session_id": "a1b2c3d4e5f64a7b8c9d0e1f2a3b4c5d"
+    },
+    "request_id": 11
+  },
+  "expected": "valid"
+}

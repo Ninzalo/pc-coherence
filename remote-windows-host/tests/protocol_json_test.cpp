@@ -274,7 +274,7 @@ TEST(ProtocolJson, TestVectorsDirectory) {
   std::vector<std::filesystem::path> files;
   for (auto& p : std::filesystem::directory_iterator(dir))
     if (p.path().extension() == ".json") files.push_back(p.path());
-  ASSERT_GE(files.size(), 20u) << "expected the 22-vector bundle in " << dir;
+  ASSERT_GE(files.size(), 20u) << "expected the 25-vector bundle in " << dir;
 
   int valid = 0, invalid = 0;
   for (const auto& f : files) {
@@ -308,6 +308,6 @@ TEST(ProtocolJson, TestVectorsDirectory) {
       }
     }
   }
-  EXPECT_EQ(valid, 14);
-  EXPECT_EQ(invalid, 8);
+  EXPECT_EQ(valid, 16);
+  EXPECT_EQ(invalid, 9);
 }

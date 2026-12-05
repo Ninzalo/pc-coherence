@@ -33,6 +33,8 @@ public enum RWKind: String, CaseIterable, Equatable, Sendable {
     case streamStatus = "stream_status"
     case systemPowerRequest = "system_power_request"
     case systemPowerResult = "system_power_result"
+    case closeApp = "close_app"
+    case closeAppResult = "close_app_result"
     case heartbeat
     case performanceStats = "performance_stats"
 
@@ -43,7 +45,7 @@ public enum RWKind: String, CaseIterable, Equatable, Sendable {
         case .appCatalogRequest, .launchApp, .resizeRequest, .windowAction,
              .frameRateRequest, .systemPowerRequest,
              .appCatalog, .launchResult, .resizeAck, .windowActionResult,
-             .systemPowerResult:
+             .systemPowerResult, .closeApp, .closeAppResult:
             return true
         default:
             return false
@@ -528,6 +530,46 @@ public struct PerformanceStats: Equatable {
     }
 }
 
+// FR-12 (schema 0.2.0, PROTOCOL.md §11): graceful close of an app the
+// Host itself launched and is tracking. The Host posts a normal close
+// (WM_CLOSE) to the app's main window; the application decides how to
+// quit (unsaved-data dialogs stay on the PC). NOT a generic process
+// kill: app_id must be present in the Host's own launch registry. v1
+// is graceful-only — no force-terminate.
+
+public struct CloseApp: Equatable {
+    public var appID: String
+    /// Optional; disambiguates concurrent launches of the same app_id
+    /// and guards against stale sessions (when present it must match
+    /// the tracked session). Presence semantics per the proto comment:
+    /// ABSENT on the wire when nil (no constraint) — never sent as an
+    /// empty string.
+    public var applicationSessionID: String?
+    public init(appID: String, applicationSessionID: String? = nil) {
+        self.appID = appID
+        self.applicationSessionID = applicationSessionID
+    }
+}
+
+public struct CloseAppResult: Equatable {
+    public var appID: String
+    public var ok: Bool
+    /// Empty on success. §11 codes: not_found, not_running,
+    /// close_refused, close_failed (open set — the host's §6
+    /// authorization gate also answers unpaired requests `not_paired`).
+    public var errorCode: String
+    /// User-safe description (no secrets, paths, or PIDs); empty when
+    /// the host sent none.
+    public var safeMessage: String
+    public init(appID: String, ok: Bool, errorCode: String = "",
+                safeMessage: String = "") {
+        self.appID = appID
+        self.ok = ok
+        self.errorCode = errorCode
+        self.safeMessage = safeMessage
+    }
+}
+
 // MARK: - Envelope
 
 public enum RWPayload: Equatable {
@@ -554,6 +596,8 @@ public enum RWPayload: Equatable {
     case systemPowerResult(SystemPowerResult)
     case heartbeat(Heartbeat)
     case performanceStats(PerformanceStats)
+    case closeApp(CloseApp)
+    case closeAppResult(CloseAppResult)
 }
 
 /// The wire envelope (proto `Envelope`).

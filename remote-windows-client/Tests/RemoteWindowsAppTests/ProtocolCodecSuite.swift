@@ -195,6 +195,115 @@ enum ProtocolCodecSuite {
                                  windowID: uuid, targetFps: 241, reason: .focusChanged)))
             harness.expectEqual(ProtocolValidation.validate(e).errorCode, "fps_out_of_range")
         },
+
+        // MARK: - FR-12 close_app / close_app_result (schema 0.2.0)
+
+        .case("roundTripCloseAppWithSession") {
+            let e = Envelope(kind: .closeApp, requestID: 11,
+                             payload: .closeApp(CloseApp(
+                                 appID: "a0123456789abcdef",
+                                 applicationSessionID: "a1b2c3d4e5f64a7b8c9d0e1f2a3b4c5d")))
+            let back = try ProtocolCodec.decodeEnvelope(try ProtocolCodec.encode(e))
+            harness.expectEqual(back, e)
+            // Presence semantics: the session id is EMITTED when present…
+            let json = String(data: try ProtocolCodec.encode(e), encoding: .utf8)!
+            harness.expect(json.contains("\"application_session_id\""))
+            harness.expect(ProtocolValidation.validate(e).ok)
+        },
+        .case("roundTripCloseAppAbsentSessionStaysAbsent") {
+            let e = Envelope(kind: .closeApp, requestID: 12,
+                             payload: .closeApp(CloseApp(appID: "a0123456789abcdef")))
+            let back = try ProtocolCodec.decodeEnvelope(try ProtocolCodec.encode(e))
+            harness.expectEqual(back, e)
+            // …and ABSENT on the wire when the client does not know it
+            // (absence = no constraint — never an empty string).
+            let json = String(data: try ProtocolCodec.encode(e), encoding: .utf8)!
+            harness.expect(!json.contains("application_session_id"),
+                           "absent session id must stay absent on the wire")
+            guard case .closeApp(let m) = back.payload else {
+                try harness.fail("expected the close_app payload")
+            }
+            harness.expect(m.applicationSessionID == nil)
+            harness.expect(ProtocolValidation.validate(e).ok)
+        },
+        .case("roundTripCloseAppResult") {
+            let e = Envelope(kind: .closeAppResult, requestID: 11,
+                             payload: .closeAppResult(CloseAppResult(
+                                 appID: "a0123456789abcdef", ok: false,
+                                 errorCode: "close_refused",
+                                 safeMessage: "The application did not exit within the close wait")))
+            let back = try ProtocolCodec.decodeEnvelope(try ProtocolCodec.encode(e))
+            harness.expectEqual(back, e)
+            // ok = true shape: error_code / safe_message omitted on
+            // the wire (empty on success per §11).
+            let okE = Envelope(kind: .closeAppResult, requestID: 12,
+                               payload: .closeAppResult(CloseAppResult(
+                                   appID: "a0123456789abcdef", ok: true)))
+            let okBack = try ProtocolCodec.decodeEnvelope(try ProtocolCodec.encode(okE))
+            harness.expectEqual(okBack, okE)
+            let okJson = String(data: try ProtocolCodec.encode(okE), encoding: .utf8)!
+            harness.expect(!okJson.contains("error_code"))
+            harness.expect(!okJson.contains("safe_message"))
+            guard case .closeAppResult(let m) = okBack.payload else {
+                try harness.fail("expected the close_app_result payload")
+            }
+            harness.expect(m.errorCode.isEmpty)
+            harness.expect(m.safeMessage.isEmpty)
+            harness.expect(ProtocolValidation.validate(okBack).ok)
+        },
+        .case("closeAppValidationLimits") {
+            // session_id > 64 chars → invalid_session_id (the host's
+            // bound; the 65-char shape is the shared golden vector
+            // invalid_close_app_oversized_session_id.json).
+            let longSession = String(repeating: "a", count: 65)
+            let badSession = Envelope(kind: .closeApp, requestID: 1,
+                                      payload: .closeApp(CloseApp(
+                                          appID: "a0123456789abcdef",
+                                          applicationSessionID: longSession)))
+            let badSessionResult = ProtocolValidation.validate(badSession)
+            harness.expect(!badSessionResult.ok)
+            harness.expectEqual(badSessionResult.errorCode, "invalid_session_id")
+            // An EMPTY session id (present but empty) is also illegal
+            // (the host rule: non-empty, <= 64).
+            let emptySession = Envelope(kind: .closeApp, requestID: 1,
+                                        payload: .closeApp(CloseApp(
+                                            appID: "a0123456789abcdef",
+                                            applicationSessionID: "")))
+            harness.expectEqual(ProtocolValidation.validate(emptySession).errorCode,
+                                "invalid_session_id")
+            // A bad app_id (not ^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$).
+            let badApp = Envelope(kind: .closeApp, requestID: 1,
+                                  payload: .closeApp(CloseApp(appID: "-bad")))
+            harness.expectEqual(ProtocolValidation.validate(badApp).errorCode,
+                                "invalid_app_id")
+            // close_app is a request: request_id is required…
+            let noReq = Envelope(kind: .closeApp,
+                                 payload: .closeApp(CloseApp(appID: "a0123456789abcdef")))
+            harness.expectEqual(ProtocolValidation.validate(noReq).errorCode,
+                                "missing_request_id")
+            // …and close_app_result must ECHO one.
+            let noReqResult = Envelope(kind: .closeAppResult,
+                                       payload: .closeAppResult(CloseAppResult(
+                                           appID: "a0123456789abcdef", ok: true)))
+            harness.expectEqual(ProtocolValidation.validate(noReqResult).errorCode,
+                                "missing_request_id")
+            // result: error_code > 64 → invalid_error_code.
+            let badCode = Envelope(kind: .closeAppResult, requestID: 1,
+                                   payload: .closeAppResult(CloseAppResult(
+                                       appID: "a0123456789abcdef", ok: false,
+                                       errorCode: String(repeating: "x", count: 65))))
+            harness.expectEqual(ProtocolValidation.validate(badCode).errorCode,
+                                "invalid_error_code")
+            // result: safe_message > 256 code points →
+            // invalid_safe_message (the host's kMaxSafeMsg).
+            let badMsg = Envelope(kind: .closeAppResult, requestID: 1,
+                                  payload: .closeAppResult(CloseAppResult(
+                                      appID: "a0123456789abcdef", ok: false,
+                                      errorCode: "close_failed",
+                                      safeMessage: String(repeating: "y", count: 257))))
+            harness.expectEqual(ProtocolValidation.validate(badMsg).errorCode,
+                                "invalid_safe_message")
+        },
     ]
 }
 #endif

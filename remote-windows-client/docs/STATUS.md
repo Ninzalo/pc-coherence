@@ -1,5 +1,104 @@
 # macOS Client — STATUS
 
+Last updated: 2026-12-05 (FR-12 close_app CLIENT half — C-APPS — branch
+`agent/C-APPS/FR-12-CLOSE-APP`, base main @
+`e8ffff474504927755d28848478db7cce7188d3a` (== origin/main, clean
+tree)):
+
+**NOT MERGED** (branch head in the REPORT; a separate INTEGRATION child
+merges). FR-12 close_app client half (PROTOCOL §11, schema 0.2.0 —
+the host half is already merged to main, FR-12 host task @
+`e8ffff474504927755d28848478db7cce7188d3a`):
+- Codec mirror: `close_app` (K_REQUEST) + `close_app_result`
+  (K_RESULT) in `RemoteWindowsCore/Network/ProtocolTypes.swift`
+  (`CloseApp { appID, applicationSessionID? }` / `CloseAppResult {
+  appID, ok, errorCode, safeMessage }`), `ProtocolCodec.swift`
+  (presence semantics: `application_session_id` / `error_code` /
+  `safe_message` ABSENT when empty — mirrors host
+  `core/protocol_json.cpp:291-316`), `ProtocolValidation.swift`
+  (app_id format; session_id ≤ 64; error_code ≤ 64; safe_message
+  hygiene — mirrors host `core/protocol_validation.cpp:307-324`).
+- `SignalingClient.closeApp(appID:sessionID:)` — PAIRED-ONLY (unpaired
+  ⇒ nothing sent, the gate is paired-only: the host HELLO advertises
+  NO `close` capability), fresh `request_id` per call, NO sequence
+  (PROTOCOL §3), one click = one request, NO auto-retry (the RW-C-010
+  power discipline); `onCloseAppResult` callback routed paired-only in
+  `handleIncoming`.
+- `RemoteWindowsCore/Apps/AppCloseModel.swift` (new, Foundation-only,
+  unit-testable): per-app state machine `idle / pendingResult /
+  closing / failed(safeMessage)` — `close` gated on paired + app open
+  (the launch model's started/running phase is the "is it open"
+  source — the host is the source of truth) + not-already-pending;
+  on `close_app_result` ok=true ⇒ `closing` (the row is NOT cleared —
+  no optimistic clear; the EXISTING host `app_status` `closed` sweep
+  is the authoritative "the app is gone" signal and flips the row to
+  `idle`); on ok=false ⇒ `failed` with the host's safe_message
+  (fallback: the machine error code — never a raw code in resources
+  unless the host gave none) + the close is RETRYABLE (the button
+  re-enables — the app is still running); `reset()` on session
+  teardown (no in-flight close survives a re-pairing).
+- AppKit (NOT RUN headless — the CLT has no display; code-reviewed):
+  the catalog table gains a **Close column as the 2nd column (right
+  after Name)** — the user's request ("a table of already-opened apps
+  with a Close button in a 2nd column"). Per-row button enabled IFF
+  the session is paired AND the app is open (started/running) AND no
+  close is in flight (the model is the backstop); while pending /
+  awaiting the sweep ⇒ disabled. Row status: "Closing…" while pending
+  (and while `closing`, the row is kept as-is per the spec); a
+  failure surfaces the host's safe_message in the row status; the
+  sweep flips the row to idle (after which the button is simply
+  disabled — the app is no longer open). The app's video windows
+  close via the EXISTING `window_remove` path — NO window
+  teardown/close-button logic touched. Blocked/failed clicks surface
+  `catalog.closeBlocked` / `catalog.closeNotOpen` (no silent no-op).
+  Disconnect resets the close state (the `refreshUI` path).
+- L10n (6 new keys, `RemoteWindowsCore/Resources/Localizable.en.json`):
+  `catalog.column.close`, `catalog.close`, `catalog.closing`,
+  `catalog.closeBlocked`, `catalog.closeFailed`, `catalog.closeNotOpen`.
+- Shared golden vectors (the task that lands them — the CONTRACT +
+  host tasks deferred them): 3 NEW in
+  `remote-windows-host/protocol/test-vectors/` — `valid_close_app.json`
+  (with session id), `valid_close_app_result.json` (ok with the
+  `close_refused`-shaped optional fields, session id echoed in the
+  payload), `invalid_close_app_oversized_session_id.json` (65-char
+  session id → `field_length` — the host's
+  `protocol_validation.cpp:311-313` is the source of truth).
+  Verified on BOTH trees: the client `ProtocolVectorSuite` now
+  decodes+validates all 25 vectors (was 22) and the HOST
+  `protocol_json_test.cpp` vector expectation updated 22→25 (14 valid
+  / 8 invalid → 16 / 9) — the host ctest below is the host-side
+  proof. The proto file itself is UNCHANGED by this branch (schema
+  0.2.0 + the `CloseApp`/`CloseAppResult` messages came with the
+  merged FR-12 CONTRACT task).
+- Client pinned snapshot re-synced with
+  `tools/sync_protocol_from_host.sh` (SHA256SUMS + PROVENANCE + the 3
+  vector files; `shasum -a 256 -c SHA256SUMS` → 28 OK).
+- Evidence: `swift build` exit 0 (debug) + FULL `swift build -c
+  release` exit 0 (all targets; the `#if DEBUG` runner files stay out
+  of release, RW-C-017); `swift run RemoteWindowsAppTests` → EXACTLY
+  `TOTAL: 2482 checks across 26 suites, 0 failure(s)` (baseline 2366
+  + 116 new: 9 `AppCloseSuite` cases + 5 new `ProtocolCodecSuite`
+  cases — round-trips incl. presence semantics, validation limits,
+  paired-only gating, fresh request_id, no-retry, ok→sweep→idle,
+  failure→retryable, late-duplicate ignored, unpaired no-surface,
+  reset) — IDENTICAL across 6 consecutive runs (determinism, per the
+  tree's flake-history discipline). Host: `cmake --build
+  remote-windows-host/build -j && ctest --test-dir
+  remote-windows-host/build --output-on-failure` → 355/355 (unchanged
+  count — the vector suite's expectation now covers 25 vectors).
+  Protocol: canonical `remote_windows.proto` sha256
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  (schema 0.2.0) UNCHANGED by this branch in both trees. Host-tree
+  diff = test-vectors + the vector test's count expectation ONLY (no
+  host .cpp/.hpp logic). Favorites / window teardown / power
+  controls / dist packaging untouched (the integrator checks the
+  diff). FR-12 becomes USER-VISIBLE after the follow-up client UI
+  fix + packaging (`dist/` repackage) + live E2E against the host —
+  the AppKit Close column is implemented + code-reviewed here but
+  NOT RUN headless (HUMAN:DISPLAY).
+
+Previous header (HI-BOX-CLOSEOUT, merged) follows.
+
 Last updated: 2026-12-04 (HI-BOX-CLOSEOUT — ORCH — branch
 `agent/ORCH/HI-BOX-closeout`, base main @
 `82c450cd98e605a8ec99f8d8a80c755cd0bf017e` (== origin/main, clean
@@ -1301,10 +1400,39 @@ RW-C-005 @ `70b28656`, 905/905, RW-C-004 @ `8e812ae9`, 887/887,
 | Protocol adapter (`RemoteWindowsCore/Network/`): envelope JSON codec, semantic validation (1:1 port of Host `core/protocol_validation.cpp`, same error codes/bounds), framing (uint32 BE, 8 MiB cap, incremental `FrameReader`) — reused unchanged by the signaling client | `ProtocolCodecSuite` (20 cases), `ProtocolVectorSuite` (all 22 canonical vectors), `FramingSuite` (6 cases) pass |
 | Cross-language golden set | same 22 vectors execute in the Host C++ suite and the Swift suite |
 | No pairing secrets persisted (codes/keys are never written to disk or UserDefaults in this task; Keychain storage is a later task) | code review of the diff: no persistence of `one_time_code`/nonces/session material |
+| **FR-12 close_app client half (C-APPS — NOT MERGED, branch `agent/C-APPS/FR-12-CLOSE-APP`, base main @ `e8ffff474504927755d28848478db7cce7188d3a`; full evidence in the top entry)**: `close_app`/`close_app_result` in the Swift codec mirror (presence semantics + validation limits mirroring the host), `SignalingClient.closeApp` (paired-only — no `close` capability in the host HELLO, so paired-only IS the gate; fresh `request_id`, no sequence, no auto-retry), `AppCloseModel` (idle/pendingResult/closing/failed; ok keeps the row until the host's EXISTING `app_status` `closed` sweep — never optimistic; failure ⇒ safe_message surfaced + retryable), the AppKit **Close column (2nd, right after Name)** with per-row enable/disable (paired + open + not pending), 6 new L10n keys, 3 new shared golden vectors (25 total, verified on BOTH trees), snapshot re-synced | `AppCloseSuite` 9 cases + 5 new `ProtocolCodecSuite` cases (116 new checks): 2366 → 2482 checks, 26 suites, 0 failures, identical across 6 runs; host ctest 355/355; FULL `swift build -c release` exit 0; proto sha256 `48d844c6…` unchanged both trees; snapshot `shasum -a 256 -c SHA256SUMS` → 28 OK. UI NOT RUN headless (CLT) |
 
 ## Last successful build (this tree, Mac mini)
 
-Commands (merged main @
+Branch `agent/C-APPS/FR-12-CLOSE-APP` @ base main @
+`e8ffff474504927755d28848478db7cce7188d3a` (2026-12-05, this
+machine; FR-12 close_app client half — NOT MERGED, evidence in the
+top entry):
+```
+cd remote-windows-client
+swift build                                # exit 0 (debug)
+swift build -c release                     # exit 0 — FULL build, all targets ("Build complete!")
+swift run RemoteWindowsAppTests            # TOTAL: 2482 checks across 26 suites, 0 failure(s) (×6 runs, identical)
+shasum -a 256 -c Protocol/Contract/SHA256SUMS   # 28 OK
+cmake --build remote-windows-host/build -j && ctest --test-dir remote-windows-host/build --output-on-failure
+                                           # 355/355 (host tree; the vector suite now covers 25 vectors)
+```
+Result: client 2366 (main baseline) → 2482 checks, 26 suites, 0
+failures (+116: `AppCloseSuite` 9 cases + 5 `ProtocolCodecSuite`
+cases), deterministic across 6 consecutive runs. Protocol
+`remote_windows.proto` sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+(schema 0.2.0) unchanged in both trees (this branch adds no proto
+change — schema 0.2.0 + CloseApp/CloseAppResult landed with the
+merged FR-12 CONTRACT task); client snapshot re-synced (28 files OK).
+Host ctest 355/355 (unchanged count — the new shared vectors are
+covered by the existing vector test, whose expectation moved
+22→25). The AppKit Close column is NOT RUN headless (CLT, no
+display — HUMAN:DISPLAY). The app artifact in `dist/` was NOT
+repackaged (a later packaging task does that after all client fixes
+land).
+
+Previous record (merged main @
 `66ec87a23fd50d2dcf18171ec1df4a56673aadf3` == origin/main; the client
 tree is BYTE-IDENTICAL to the RW-C-017 merged revision — the later
 main commits are host-tree only; this machine 2026-12-03 — the

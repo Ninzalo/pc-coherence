@@ -24,6 +24,16 @@ final class AppController: NSObject, NSWindowDelegate,
     /// the model is unit-testable; this controller is the thin AppKit
     /// layer over it).
     private var model: CatalogLaunchModel!
+    /// The per-app close lifecycle (FR-12, PROTOCOL §11; the client
+    /// half of the Host's merged close_app support, schema 0.2.0):
+    /// the PAIRED-ONLY close control (one click, one `close_app`,
+    /// fresh request_id, NO auto-retry) + the result state machine
+    /// (ok → keep the row until the host's EXISTING `app_status`
+    /// `closed` sweep; failure → surface the host's safe message +
+    /// retryable). The model is unit-tested in RemoteWindowsCore; this
+    /// controller is the thin AppKit layer (the catalog table's Close
+    /// column — NOT RUN headless, the CLT has no display).
+    private var closeModel: AppCloseModel!
     /// Client-local per-host catalog favorites (task HI-BOX-FAV-01):
     /// the AppKit-free model over the JSON preference file (owned by
     /// this controller — the thin AppKit layer is the same pattern as
@@ -212,6 +222,7 @@ final class AppController: NSObject, NSWindowDelegate,
     private var hostForgetButtons: [NSButton] = []
 
     private static let catalogNameColumnID = NSUserInterfaceItemIdentifier("catalog.name")
+    private static let catalogCloseColumnID = NSUserInterfaceItemIdentifier("catalog.close")
     private static let catalogStatusColumnID = NSUserInterfaceItemIdentifier("catalog.status")
     private static let catalogFavoritesColumnID = NSUserInterfaceItemIdentifier("catalog.favorites")
 
@@ -228,6 +239,13 @@ final class AppController: NSObject, NSWindowDelegate,
         // RemoteWindowsCore so the gates are unit-testable; the
         // capability gate reads the Host's HELLO through the client).
         self.model = CatalogLaunchModel(client: wiredClient)
+        // FR-12 (close_app, PROTOCOL §11): the per-app close model —
+        // the "is it open" check reads the launch model's phase (the
+        // host is the source of truth); the paired-only gate + the
+        // no-retry discipline live in the model + the client's
+        // paired-only `closeApp` send (the backstop — unpaired,
+        // nothing is ever sent).
+        self.closeModel = AppCloseModel(client: wiredClient, launchModel: self.model)
         // HI-BOX-FAV-01: the client-local favorites (JSON preference
         // file — read on launch, so the per-host lists survive app
         // restarts and re-pairings with the same host).
@@ -278,6 +296,11 @@ final class AppController: NSObject, NSWindowDelegate,
             DispatchQueue.main.async {
                 self?.model.applyLaunchResult(result)
                 self?.refreshCatalogUI()
+            }
+        }
+        wiredClient.onCloseAppResult = { [weak self] result in
+            DispatchQueue.main.async {
+                self?.handleCloseAppResult(result)
             }
         }
         wiredClient.onAppStatus = { [weak self] status in
@@ -540,6 +563,19 @@ final class AppController: NSObject, NSWindowDelegate,
         nameColumn.title = L10n.t("catalog.column.name")
         nameColumn.width = 300
         nameColumn.minWidth = 120
+        // FR-12 (close_app, PROTOCOL §11): the per-row Close button —
+        // the 2nd column, right after Name (the user's request: "a
+        // table of already-opened apps with a Close button in a 2nd
+        // column"). Enabled IFF the app is open (started/running per
+        // the launch model) AND the session is paired AND no close is
+        // in flight (the model is the backstop — unpaired / not open /
+        // pending, nothing is ever sent). NOT RUN headless (the CLT
+        // has no display).
+        let closeColumn = NSTableColumn(identifier: Self.catalogCloseColumnID)
+        closeColumn.title = L10n.t("catalog.column.close")
+        closeColumn.width = 70
+        closeColumn.minWidth = 60
+        closeColumn.maxWidth = 100
         let statusColumn = NSTableColumn(identifier: Self.catalogStatusColumnID)
         statusColumn.title = L10n.t("catalog.column.status")
         statusColumn.width = 170
@@ -553,6 +589,7 @@ final class AppController: NSObject, NSWindowDelegate,
         favoritesColumn.minWidth = 32
         favoritesColumn.maxWidth = 40
         catalogTable.addTableColumn(nameColumn)
+        catalogTable.addTableColumn(closeColumn)
         catalogTable.addTableColumn(statusColumn)
         catalogTable.addTableColumn(favoritesColumn)
         catalogTable.usesAlternatingRowBackgroundColors = true
@@ -1069,6 +1106,57 @@ final class AppController: NSObject, NSWindowDelegate,
         }
     }
 
+    // MARK: Catalog close (FR-12, PROTOCOL §11)
+
+    /// The per-row Close button (2nd column): asks the Host to
+    /// gracefully close the row's app (the Host posts a normal close —
+    /// the application decides how to quit; v1 is graceful-only, no
+    /// force-terminate). The MODEL is the gate (paired-only + the app
+    /// open + no close in flight): one click, one `close_app` (a fresh
+    /// `request_id` each click) — no retry, no auto-resend (PROTOCOL
+    /// §10 discipline, the same as launch / power). On the host's
+    /// `ok` the row is KEPT until the host's existing `app_status`
+    /// `closed` sweep (no optimistic clear); on failure the host's
+    /// safe message is surfaced in the row status and the button is
+    /// re-enabled (the app is still running). The app's video windows
+    /// close automatically via the EXISTING `window_remove` path once
+    /// the app exits — this handler touches no window (one writer).
+    /// NOT RUN headless (AppKit; the CLT has no display).
+    @objc private func closeAction(_ sender: NSButton) {
+        let row = sender.tag
+        guard row >= 0, row < visibleCatalogEntries.count else { return }
+        let appID = visibleCatalogEntries[row].appID
+        switch closeModel.close(appID: appID) {
+        case .sent:
+            refreshCatalogUI()
+        case .gated:
+            // The session dropped between the refresh and the click:
+            // surface the state instead of a silent no-op (rule 6).
+            catalogStatusLabel.stringValue = L10n.t("catalog.closeBlocked")
+            NSSound.beep()
+        case .notOpen:
+            // The app closed (or was never started) between the
+            // refresh and the click (the model is the backstop).
+            catalogStatusLabel.stringValue = L10n.t("catalog.closeNotOpen")
+            NSSound.beep()
+        case .alreadyPending:
+            // One request, one result: nothing is resent.
+            refreshCatalogUI()
+        }
+    }
+
+    /// Host `close_app_result` (FR-12, PROTOCOL §11): the typed reply
+    /// to our `close_app` — applied to the close model (ok keeps the
+    /// row until the authoritative `app_status` `closed` sweep; a
+    /// failure is surfaced in the row status + the close is
+    /// retryable). The row status + the Close button's enabled state
+    /// are re-mirrored by the catalog refresh (the view-for pass reads
+    /// the close model per row).
+    private func handleCloseAppResult(_ result: CloseAppResult) {
+        closeModel.applyCloseResult(result)
+        refreshCatalogUI()
+    }
+
     // MARK: Catalog favorites (HI-BOX-FAV-01)
 
     /// The host identity for favorites: the SAME key the Remembered
@@ -1367,6 +1455,9 @@ final class AppController: NSObject, NSWindowDelegate,
             model.searchText = ""
             searchField.stringValue = ""
             catalogStatusLabel.stringValue = ""
+            // FR-12 (close_app): no in-flight close survives a
+            // re-pairing (the same hygiene as the launch state above).
+            closeModel.reset()
             // Power state goes with the session (task RW-C-010): no
             // pending power request survives a re-pairing.
             powerModel.reset()
@@ -1509,6 +1600,12 @@ final class AppController: NSObject, NSWindowDelegate,
                 entry.displayName + ": " + L10n.t("catalog.closed")
         }
         model.applyAppStatus(status)
+        // FR-12: the SAME sweep is the authoritative "the app is gone"
+        // signal for the close state machine (PROTOCOL §11) — it
+        // clears the in-flight close (the row flips to idle, after
+        // which the Close button is simply disabled: the app is no
+        // longer open).
+        closeModel.applyAppStatus(status)
         refreshCatalogUI()
     }
 
@@ -1548,6 +1645,32 @@ final class AppController: NSObject, NSWindowDelegate,
                                    accessibilityDescription: L10n.t("catalog.favorites"))
             return button
         }
+        // FR-12 (close_app, PROTOCOL §11): the per-row Close button
+        // (2nd column). The tag carries the row (view reuse re-points
+        // it every pass, like the star cell). The ENABLED state comes
+        // from the close model (paired + the app open + no close in
+        // flight); while a close is pending or the host's ok is
+        // awaiting the `app_status` closed sweep the button is
+        // disabled — the sweep then flips the row to idle, after which
+        // it is simply disabled again (the app is no longer open).
+        if tableColumn.identifier == Self.catalogCloseColumnID {
+            let identifier = NSUserInterfaceItemIdentifier("catalog.closecell")
+            let button: NSButton
+            if let reused = tableView.makeView(withIdentifier: identifier, owner: self)
+                as? NSButton {
+                button = reused
+            } else {
+                let fresh = NSButton(title: L10n.t("catalog.close"),
+                                     target: self,
+                                     action: #selector(closeAction(_:)))
+                fresh.identifier = identifier
+                button = fresh
+            }
+            button.tag = row
+            button.title = L10n.t("catalog.close")
+            button.isEnabled = closeModel.closeEnabled(appID: entry.appID)
+            return button
+        }
         let identifier = NSUserInterfaceItemIdentifier("catalog.cell")
         let label: NSTextField
         if let reused = tableView.makeView(withIdentifier: identifier, owner: self)
@@ -1573,11 +1696,25 @@ final class AppController: NSObject, NSWindowDelegate,
     }
 
     /// Per-row availability + launch state (FR-01/FR-02). The client
-    /// shows what the host reports — `started` stays `started` until the
-    /// host says more; nothing is invented.
+    /// shows what the host reports — `started` stays `started` until
+    /// the host says more; nothing is invented. While a close is in
+    /// flight (FR-12) the close state machine takes over the row
+    /// status: `pendingResult` shows "Closing…", a failure shows the
+    /// host's safe message (the app is still running — the Close
+    /// button is re-enabled), and the host's `ok` KEEPS the row as-is
+    /// until the existing `app_status` `closed` sweep flips it to
+    /// idle (no optimistic clear).
     private func statusDisplay(for entry: AppEntry) -> (String, NSColor) {
         guard entry.available else {
             return (L10n.t("catalog.unavailable"), .secondaryLabelColor)
+        }
+        switch closeModel.closeState(for: entry.appID) {
+        case .pendingResult:
+            return (L10n.t("catalog.closing"), .labelColor)
+        case .failed(let message):
+            return (String(format: L10n.t("catalog.closeFailed"), message), .labelColor)
+        case .idle, .closing:
+            break // .closing (ok, awaiting the sweep) keeps the row as-is
         }
         switch model.launchState(for: entry.appID) {
         case .idle:

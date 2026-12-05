@@ -1,0 +1,17 @@
+{
+  "id": "valid_close_app_result",
+  "description": "close_app_result echoing the request id with a typed error (FR-12, schema 0.2.0, PROTOCOL 11)",
+  "envelope": {
+    "schema_major": 1,
+    "schema_minor": 0,
+    "kind": "close_app_result",
+    "payload": {
+      "app_id": "a0123456789abcdef",
+      "ok": false,
+      "error_code": "close_refused",
+      "safe_message": "The application did not exit within the close wait"
+    },
+    "request_id": 11
+  },
+  "expected": "valid"
+}

@@ -378,6 +378,19 @@ public enum ProtocolCodec {
                 droppedFrames: UInt32(truncatingIfNeeded: try j.optInt("dropped_frames", in: u32) ?? 0),
                 captureToEncodeMs: UInt64(truncatingIfNeeded: try j.optInt("capture_to_encode_ms", in: 0...Int64.max) ?? 0),
                 encodeMs: UInt64(truncatingIfNeeded: try j.optInt("encode_ms", in: 0...Int64.max) ?? 0)))
+        case .closeApp:
+            // Presence semantics (proto comment): the session id stays
+            // ABSENT (nil) when the host/client did not send it —
+            // absence is a value (no constraint), not an empty string.
+            return .closeApp(CloseApp(
+                appID: try j.string("app_id"),
+                applicationSessionID: try j.optString("application_session_id")))
+        case .closeAppResult:
+            return .closeAppResult(CloseAppResult(
+                appID: try j.string("app_id"),
+                ok: try j.bool("ok"),
+                errorCode: try j.optString("error_code") ?? "",
+                safeMessage: try j.optString("safe_message") ?? ""))
         }
     }
 
@@ -541,6 +554,18 @@ public enum ProtocolCodec {
             if m.droppedFrames != 0 { o["dropped_frames"] = m.droppedFrames }
             if m.captureToEncodeMs != 0 { o["capture_to_encode_ms"] = m.captureToEncodeMs }
             if m.encodeMs != 0 { o["encode_ms"] = m.encodeMs }
+            return o
+        case .closeApp(let m):
+            var o: [String: Any] = ["app_id": m.appID]
+            // Presence semantics (proto comment): emitted only when
+            // present — absent on the wire when the client does not
+            // know the session (no constraint).
+            if let v = m.applicationSessionID { o["application_session_id"] = v }
+            return o
+        case .closeAppResult(let m):
+            var o: [String: Any] = ["app_id": m.appID, "ok": m.ok]
+            if !m.errorCode.isEmpty { o["error_code"] = m.errorCode }
+            if !m.safeMessage.isEmpty { o["safe_message"] = m.safeMessage }
             return o
         }
     }

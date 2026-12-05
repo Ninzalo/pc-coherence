@@ -8,7 +8,7 @@
 import Foundation
 @testable import RemoteWindowsCore
 
-/// The 22 canonical test vectors (shared golden set with the Host) are the
+/// The 25 canonical test vectors (shared golden set with the Host) are the
 /// cross-language compatibility contract. Every `valid` vector must decode
 /// AND validate clean; every `invalid` vector must be rejected with the
 /// exact `violation` code — at the codec or the validation stage.
@@ -40,8 +40,8 @@ enum ProtocolVectorSuite {
             }
             let files = try FileManager.default.contentsOfDirectory(
                 atPath: dir.path).filter { $0.hasSuffix(".json") }.sorted()
-            harness.expect(files.count >= 22,
-                           "expected the full canonical vector set (22), got \(files.count)")
+            harness.expect(files.count >= 25,
+                           "expected the full canonical vector set (25), got \(files.count)")
             var checked = 0
             for name in files {
                 let path = dir.appendingPathComponent(name).path

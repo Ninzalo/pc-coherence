@@ -176,6 +176,18 @@ public final class SignalingClient {
     /// `FrameRateControlModel`) feeds it to the readout + the
     /// automatic policy. Same delivery contract as `onCatalog`.
     public var onStreamStatus: ((StreamStatus) -> Void)?
+    /// Host `close_app_result` (control kind, paired-only): the typed
+    /// reply to a `close_app` this client sent (`closeApp`, FR-12;
+    /// host half merged in schema 0.2.0, PROTOCOL §11) — ok + error
+    /// code + host safe message (§11 codes: not_found / not_running /
+    /// close_refused / close_failed; the host's §6 authorization gate
+    /// also answers unpaired requests `not_paired`). One request →
+    /// one result: no auto-retry. The caller (AppController /
+    /// `AppCloseModel`) applies the result semantics: ok keeps the
+    /// row until the authoritative `app_status` `closed` sweep; a
+    /// failure is surfaced and the close is retryable. Same delivery
+    /// contract as `onCatalog`.
+    public var onCloseAppResult: ((CloseAppResult) -> Void)?
 
     // MARK: Internals
 
@@ -306,6 +318,36 @@ public final class SignalingClient {
             guard _state == .paired else { return false }
             sendEnvelope(Envelope(kind: .launchApp, requestID: nextRequestID(),
                                   payload: .launchApp(LaunchApp(appID: appID))))
+            return true
+        }
+    }
+
+    /// Send a graceful close request for an app the Host launched and
+    /// is tracking (FR-12, PROTOCOL §11; host half merged, schema
+    /// 0.2.0): the Host posts a normal close to the app's main window
+    /// — the application decides how to quit (v1 is graceful-only, no
+    /// force-terminate). PAIRED-ONLY — unpaired (or any other state)
+    /// sends nothing and returns `false` (PROTOCOL §6: `close_app` is
+    /// a gated control kind — the host would answer with a typed
+    /// `not_paired` anyway; the client gate keeps the UI honest and
+    /// the wire quiet). Carries a fresh `request_id` (required per
+    /// PROTOCOL §3; NO sequence — close_app is not in the
+    /// sequence-required kind list). The payload is `app_id` +
+    /// optionally `application_session_id` (the stale-session guard —
+    /// ABSENT on the wire when nil, presence semantics per the proto
+    /// comment). The host replies with ONE typed `close_app_result`
+    /// (echoes the `request_id`; routed to `onCloseAppResult`). NO
+    /// auto-retry: one request → at most one result — a failure is
+    /// reported (the app is still running) and the user retries
+    /// explicitly (one more fresh request). The Client never sends
+    /// paths, commands, PIDs, or window handles (PROTOCOL §4/§10).
+    @discardableResult
+    public func closeApp(appID: String, sessionID: String? = nil) -> Bool {
+        return withSyncResult {
+            guard _state == .paired else { return false }
+            sendEnvelope(Envelope(kind: .closeApp, requestID: nextRequestID(),
+                                  payload: .closeApp(CloseApp(appID: appID,
+                                                              applicationSessionID: sessionID))))
             return true
         }
     }
@@ -627,6 +669,15 @@ public final class SignalingClient {
             if _state == .paired {
                 pendingCallbacks.append { [weak self] in
                     self?.onStreamStatus?(status)
+                }
+            }
+        case .closeAppResult(let result):
+            // Typed reply to a `close_app` this client sent (FR-12,
+            // PROTOCOL §11; host half merged, schema 0.2.0).
+            // Paired-only, like the other control-result kinds.
+            if _state == .paired {
+                pendingCallbacks.append { [weak self] in
+                    self?.onCloseAppResult?(result)
                 }
             }
         default:

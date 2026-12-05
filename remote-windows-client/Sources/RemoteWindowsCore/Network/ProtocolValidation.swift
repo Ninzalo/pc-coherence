@@ -301,6 +301,19 @@ public enum ProtocolValidation {
             break
         case .performanceStats(let m):
             guard isUuid(m.windowID) else { return fail("invalid_uuid", m.windowID) }
+        case .closeApp(let m):
+            guard isAppId(m.appID) else { return fail("invalid_app_id", m.appID) }
+            if let s = m.applicationSessionID, s.isEmpty || s.utf8.count > 64 {
+                return fail("invalid_session_id", s)
+            }
+        case .closeAppResult(let m):
+            guard isAppId(m.appID) else { return fail("invalid_app_id", m.appID) }
+            if !m.errorCode.isEmpty, m.errorCode.utf8.count > 64 {
+                return fail("invalid_error_code", m.errorCode)
+            }
+            if !m.safeMessage.isEmpty, !safeMsgOk(m.safeMessage) {
+                return fail("invalid_safe_message", m.safeMessage)
+            }
         }
         return Result(ok: true)
     }
