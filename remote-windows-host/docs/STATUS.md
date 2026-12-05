@@ -1,10 +1,124 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-05 (FR-12-CLOSE-APP integration — INTEGRATION —
+MERGED (FF) @ `255b06ae73a75a9f8ae9818270226fd2b87e75d5`: main
+fast-forwarded from `193263b843ac3073d092cb9035a709af31f15d4b` to
+`255b06ae73a75a9f8ae9818270226fd2b87e75d5` — exact (merge-base == pre-merge
+main; zero conflicts). Branch = 2 commits (`aa71117` code, `255b06a`
+docs entry), 17 files, +1483/-16, host tree only. Non-CONTRACT task —
+the protocol sha256 MUST be unchanged: confirmed
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f` in
+BOTH trees at the merged head (below).
+
+Review gates — all PASS: (1) scope — diff touches ONLY the host tree
+(core/, app/, win32/, tests/, CMake files, docs/STATUS.md); no
+protocol/ dir, no client tree, no snapshot, no shared test-vectors;
+(2) contract integrity — protocol byte-identical to main in both trees
+(sha256 `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`);
+(3) security + design — (a) the close path NEVER calls TerminateProcess
+or any hard-kill: every TerminateProcess occurrence in the diff is a
+comment stating "never a TerminateProcess"; graceful WM_CLOSE via the
+existing IWindowControl seam + bounded process wait only (spec §11
+graceful-only, no force in v1); (b) unpaired peers get `not_paired`
+and NOTHING executes (no seam call at all — tested:
+UnpairedCloseAppDeniedTypedAndNothingExecutes); (c) launch-registry
+scoping: the handler resolves app_id (+ optional session id) against
+its own LaunchService registry only — the wire request carries app_id
++ optional application_session_id, never a pid/hwnd/path/command;
+(d) safe_message is stable user-safe prose (no hwnd/pid/paths/HRESULT);
+(e) the session.close_app audit event logs app_id + stable result code
+only (no secrets); (f) the budget invariant (requestClose decision
+wait + process wait <= one close_wait_ms) is real (remaining-budget
+math in core/app_close_service.cpp) and tested
+(CloseWaitBudgetIsNeverExceeded); (g) no secrets anywhere in the diff;
+(4) mangled-file confirmation — the implementer flagged a mid-session
+fuzzy-patch incident on core/protocol_types.cpp (resolved there by full
+rewrite + byte-level verification); CONFIRMED CLEAN on a fresh
+checkout of the head (below); (5) SHA citations — every 40-hex token in
+the changed docs resolves via `git rev-parse --verify` (`193263b8`,
+`aa711174`, `b4a22a48`, `b8d64398`) and the protocol sha256 is cited in
+full 64-hex; no 37-39-hex tokens introduced by this branch (the known
+pre-existing 37-hex flag on the old RW-H-011 line is untouched, not
+introduced here); (6) ownership — file-level adjudication, verdict
+below.
+
+Independent integration re-verify at the EXACT merged head
+`255b06ae73a75a9f8ae9818270226fd2b87e75d5` (fresh clean checkout;
+verified, not trusted from the branch's own claims):
+
+**macOS host tree:** `cmake --build remote-windows-host/build -j` clean
+(build current at the head) + ctest verbatim `100% tests passed out of
+355` (355/355 = 330 pre-merge main baseline + 25 new host tests; all 25
+new `AppCloseService.*` / `CloseAppDispatch.*` / `ProtocolJson.CloseApp*`
+cases present in the suite and passing). **Client:** `swift build` ->
+`Build complete! (4.52 sec)` (exit 0; diff is host-only, client stays
+clean).
+
+**Windows runner at 255b06a** (DESKTOP-PC, C:\rwh\pc-coherence detached
+@ 255b06a, clean tree; `package` NOT run; C:\rwh\release untouched;
+checkout left at 255b06a, clean; runner left healthy). This was the
+FIRST MSVC compile of the new Win32ProcessWaiter + the AppController
+WIN32 wiring — no Windows-only compile errors. Key lines verbatim:
+- build: `RWH sha=255b06ae73a75a9f8ae9818270226fd2b87e75d5` +
+  `RWH status=build_ok`
+- unit-tests: `RWH ctest_exit=0` + `RWH status=tests_ok`, ctest
+  `100% tests passed out of 401` (401 = 376 pre-merge main baseline +
+  25 new portable tests, which run on both trees)
+- selftest: `RWH selftest_exit=0` + `RWH status=selftest_ok`, selftest
+  JSON verbatim `{"selftest":true,"passed":true,"stage":"","port":47987,"reply_kind":"launch_result","envelopes":5,"pairing":"accepted","reply_kinds":"hello;pairing_challenge;pairing_result;app_catalog;launch_result;launch_result","error":"","catalog_entries":3,"launch":"started","launch_unknown":"rejected","media_handshake":"accepted","media_handshake_reject":"rejected","media_keyframe":"received","media_packets":3}`
+
+**Protocol sha256 at the head, both trees:**
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f` —
+host canonical + client pinned snapshot byte-identical in the Mac LF
+tree; the Windows CRLF checkout normalizes to the same hash
+(line-ending artifact only, no contract drift).
+
+**Mangled-file confirmation (CONFIRMED CLEAN):** fresh checkout of the
+head: `core/protocol_types.cpp` present, complete, 136 lines,
+braces/parens balanced (42/42, 45/45); the KindInfo registry is intact
+and consistent with the JSON codec — kindTable 24 -> 26 entries,
+index-aligned with the 25-member Payload variant (`close_app` =
+K_REQUEST / `close_app_result` = K_RESULT at payload indexes 24/25; all
+pre-existing indexes unchanged). The codec round-trip tests + the FULL
+355-test Mac suite + the 401-test Windows suite green at the head are
+the proof. Cosmetic residue only: the file now ends without a trailing
+newline (the pre-rewrite file had one) — no functional impact; left as
+is to keep the merge FF-untouched.
+
+**Ownership adjudication (file-level, from `git log --follow`):**
+VERDICT — no ownership conflict; the branch is H-APPS-owned work
+landing in H-APPS-owned files. (a) `app/SessionAuth.cpp` — single-owner
+lineage: every prior commit is the same role's paired-dispatch work
+(RW-H-018 input, RW-H-019 window_action, RW-H-020 resize, RW-H-021
+frame_rate, RW-H-022 hardening) — the H-APPS app-layer dispatch file;
+(b) `app/AppController.cpp` — shared assembly point with multi-owner
+history (H-MEDIA encoder, H-NET hardening, H-APPS wiring) — the FR-12
+change lands in the H-APPS service-wiring band exactly as every prior
+FR host half did (window/resize/frame_rate wiring blocks); (c)
+`core/protocol_types.{hpp,cpp}`, `core/protocol_json.cpp`,
+`core/protocol_validation.cpp` — single origin (f19abf2 "portable core
+protocol stack"); the host codec mirrors are extended the same way by
+every FR host half while the canonical .proto stays byte-identical
+(non-CONTRACT rule held); (d) `core/app_close_service.{hpp,cpp}`,
+`win32/catalog/Win32ProcessWaiter.{hpp,cpp}`,
+`tests/app_close_service_test.cpp` — NEW files, owned by this branch
+from birth (no conflict); the win32/catalog siblings
+(Win32Launcher/Win32ProcessProbe) are the same catalog line (RW-H-009)
+this feature extends; (e) `tests/session_auth_test.cpp` +
+`tests/protocol_json_test.cpp` — the same single-lineage test files as
+(a)/(c). The AGENTS.md directory table remains untouched (house rule).
+
+Follow-up (separate CLIENT task, MUST land before FR-12 is user-
+visible): the CLIENT half — client codec support + Close-column UI +
+the shared golden test vectors (the client's ProtocolVectorSuite
+requires every "valid" vector to decode on BOTH trees).
+
 Last updated: 2026-12-05 (FR-12-CLOSE-APP — HOST half — H-APPS — branch
 `agent/H-APPS/FR-12-CLOSE-APP` @
 `aa711174af7cf60f262d6697f1aaf5414d1fbd29` (code commit; this docs entry
-is the branch head) — **NOT MERGED** (separate INTEGRATION child
-merges; the Windows runner runs at integration, on the merged SHA)).
+is the branch head) — **MERGED (FF) @
+`255b06ae73a75a9f8ae9818270226fd2b87e75d5`** (INTEGRATION child merged;
+re-verify record above)).
 Implements the HOST half of FR-12 (graceful close of a launched app)
 against the ALREADY-MERGED protocol schema 0.2.0 (CONTRACT half merged
 to main FF @
@@ -126,11 +240,14 @@ not know the new kinds yet; the vectors land with that task). No
 capability/hello change (the CONTRACT task deliberately added none —
 the client gates on launch_result session knowledge).
 
-**NOT MERGED.** Branch `agent/H-APPS/FR-12-CLOSE-APP` (code commit
-`aa711174af7cf60f262d6697f1aaf5414d1fbd29` + this docs entry) is
-pushed to origin and awaits the INTEGRATION child (review + FF-merge
-to main + re-verify at the exact merged SHA, incl. the Windows
-runner).
+**MERGED (FF).** Commits `aa711174af7cf60f262d6697f1aaf5414d1fbd29` +
+this docs entry (`255b06ae73a75a9f8ae9818270226fd2b87e75d5`) on branch
+`agent/H-APPS/FR-12-CLOSE-APP` were fast-forward-merged to main @
+`255b06ae73a75a9f8ae9818270226fd2b87e75d5` on 2026-12-05 — see the
+integration record immediately above (re-verified at the exact merged
+head; protocol sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f` in
+both trees).
 
 Last updated: 2026-12-05 (FR-12-CLOSE-APP CONTRACT integration — INTEGRATION —
 MERGED (FF) @ `b4a22a48e08c3518024e48f0dd3086732cf5b95a`: main
