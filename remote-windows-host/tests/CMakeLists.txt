@@ -28,6 +28,12 @@ set(RWH_TESTS
   pairing_test
   power_policy_test
   power_adapter_test
+  # FR-08 / ADR-0004 (H-POWER, 2026-12-04 first-request denial fix):
+  # the portable decision component behind the SE_SHUTDOWN_NAME gate
+  # (core/power_privilege_decision.hpp) — raw Win32 facts in, typed
+  # verdict out (PASS / privilege_denied / privilege_error:<internal>),
+  # incl. THE REGRESSION: first-call held-but-disabled now passes.
+  power_privilege_decision_test
   authorization_test
   framing_test
   signaling_e2e_test

@@ -60,4 +60,37 @@ TEST(Win32PowerSmoke, PowerActionConstructsAndBindsExecutor) {
   EXPECT_TRUE(static_cast<bool>(exec.execute));
 }
 
+// Regression guard for the 2026-12-04 first-request denial (user E2E:
+// sleep denied on each process's first power request, shutdown
+// accepted on the second — host.log 09:14:43Z / 09:15:44Z / 09:18:01Z).
+// Runs the REAL check twice on the TEST process token — a token query
+// + the documented enable step only; NO power action is triggered.
+//
+// The old code's signature on a held-but-disabled privilege: the
+// first call denied (privilege_denied — it read the PRE-call state)
+// while the second passed (the first call's enable side effect). That
+// exact (denied, pass) pattern is what this test catches. If the
+// token genuinely lacks the privilege in this session, BOTH calls
+// return the same typed denial: an honest environment skip
+// (GTEST_SKIP — the tree's env-skip idiom), never a failure.
+TEST(Win32PowerSmoke, FirstCallNotWronglyDenied) {
+  win32::Win32PrivilegeChecker checker;
+  std::string err1, err2;
+  const bool first = checker.hasShutdownPrivilege(err1);
+  const bool second = checker.hasShutdownPrivilege(err2);
+  if (!first && err1 == "privilege_denied" && !second &&
+      err2 == "privilege_denied") {
+    GTEST_SKIP() << "token lacks SeShutdownPrivilege in this session "
+                   "(environment); typed denial twice — not the bug";
+  }
+  EXPECT_FALSE((err1 == "privilege_denied") && second)
+      << "first call denied (privilege_denied) but the second passed — "
+         "the pre-call-state misread regression (2026-12-04)";
+  if (first) {
+    EXPECT_TRUE(err1.empty());
+    EXPECT_TRUE(second) << "second call failed after a passing first: "
+                          << err2;
+  }
+}
+
 }  // namespace

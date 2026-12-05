@@ -16,6 +16,8 @@
 
 #include <string>
 
+#include "core/power_privilege_decision.hpp"
+
 namespace remotewindows::core {
 
 class PrivilegeChecker {
@@ -24,7 +26,12 @@ class PrivilegeChecker {
   // True when SE_SHUTDOWN_NAME is held by the current process token and
   // is (or has just been) enabled. On false, error_code is machine
   // stable: "privilege_denied" (not held / ERROR_NOT_ALL_ASSIGNED) or
-  // "privilege_error:<win32 code>" (token API failure).
+  // an internal failure "privilege_error:<win32 code>" (token API
+  // failure or other enable-step error) /
+  // "privilege_error:reverify" (post-call state contradicted the
+  // enable-step success — fail closed). Internal failures are
+  // deliberately distinct from the typed denial ("cannot determine"
+  // is not "denied"); see power_privilege_decision.hpp.
   virtual bool hasShutdownPrivilege(std::string& error_code) = 0;
 };
 
