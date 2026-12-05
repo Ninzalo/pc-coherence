@@ -1,5 +1,125 @@
 # macOS Client — STATUS
 
+Last updated: 2026-12-05 (HI-BOX-CLIENT-FIXES C-WINDOWS — two
+user-reported E2E client defects — **NOT MERGED**: branch
+`agent/C-WINDOWS/HI-BOX-CLIENT-FIXES` off main @
+`e5c6cf36fd532918b91b40d591bb3298a85d7ee9`, code @
+`a14328390c269df04db71ac6252581fe6a50c905` (1 commit); a separate
+INTEGRATION child merges later; live verification happens in the
+queued E2E re-run):
+- Defect 1 (user E2E item 2 — the video window's Close button does
+  nothing visible): root cause — the HOST contract for a MAIN
+  window's close is stop-streaming-only BY DESIGN (host
+  `core/window_control.cpp` ~:149-170: "the window stays on the
+  desktop; only its stream stops, so the client tears down its
+  presentation") and the host registry emits `window_remove` ONLY
+  when the PC window is actually destroyed — which it is not — while
+  the client's `RemoteWindowDismissalCoordinator.applyResult` (before:
+  `Sources/RemoteWindowsCore/Windows/
+  RemoteWindowDismissalCoordinator.swift:79-97`) treated `ok` as
+  "keep waiting for the authoritative `window_remove`": the pending
+  marker stayed forever, the close button stayed disabled, the window
+  stayed open (the host did receive the 18× `stop_streaming` — per
+  contract; the client was the side that never honored it).
+- Defect 2 (user E2E item 7 — the app window is not resizable and is
+  too wide): root cause — `AppController.showMainWindow` (before:
+  `Sources/RemoteWindowsApp/App/AppController.swift:357-363`) created
+  the NSWindow WITHOUT `.resizable`, and the 284-char
+  `video.fps.hint` — measured 1679pt single-line at the system font
+  vs the 520pt content column, the widest label in the column (the
+  153-char `video.resize.hint`, 932pt, was the second width driver;
+  the `hosts.hint` driver was already wrapped) — sat in a single-line
+  non-wrapping `NSTextField(labelWithString:)` label and dragged the
+  window wide.
+- What changed (client tree ONLY; the host stop-streaming-only MAIN
+  contract is unchanged — the client is the side that must honor it):
+  - `RemoteWindowDismissalCoordinator` (model, unit-tested
+    headless): `ok` on a pending `stop_streaming` (MAIN) now clears
+    the pending marker and queues EXACTLY ONE teardown — new
+    `takeTeardownWindowIDs()` (drain-once); `resolve(windowID:)`
+    (the `window_remove` path) removes a queued teardown ⇒ a late
+    `window_remove` after the ok-triggered teardown (e.g. the PC app
+    was ALSO closed via the FR-12 catalog Close column) is a clean
+    idempotent no-op, never a double teardown; `reset()` drops queued
+    teardowns. `ok` on a pending `request_close` (AUXILIARY) still
+    keeps pending — `window_remove` remains authoritative there
+    (behavior unchanged); `denied`/`failed` unchanged (pending
+    cleared, failure reported, no teardown).
+  - `AppController`: the `window_remove` body is extracted verbatim
+    into the shared idempotent `teardownPresentation(windowID:)`
+    (`AppController.swift:2119-2140`), now called from BOTH
+    `handleWindowRemove` (`:2087`) and `handleWindowActionResult`
+    (`:2251`, drains `takeTeardownWindowIDs()` at `:2265` after
+    `applyResult`) — the ok-MAIN teardown runs the SAME path
+    `window_remove` uses (stream/graph/dismissal/status/surfaces/
+    full-screen/frame-rate removal + `pipeline.remove` closes the
+    NSWindow + presentation-plan re-apply). Idempotency mechanism:
+    every per-state removal in that path is dict/lock removal
+    (documented idempotent) + `NSWindow.close` on an already-closed
+    window is a no-op, and `dismissal.resolve` removes the queued
+    teardown — so the second call is a clean no-op. The error path
+    is byte-identical in behavior. `windowShouldClose` (`:2291` —
+    the ONLY close affordance on a video window; no toolbar exists)
+    is unchanged (still returns false while in flight).
+  - `AppController.showMainWindow`: styleMask gains `.resizable`
+    (`:360`) + `contentMinSize = 560×240` (`:371` — the 520pt catalog
+    column + 20pt margins: the window cannot resize below the
+    content column's natural minimum); the fps hint label
+    (`:721-724`) and the resize hint label (`:676-680`) now wrap
+    within the column: `.byWordWrapping` + `maximumNumberOfLines = 0`
+    + `preferredMaxLayoutWidth = 480` (the file's established hint
+    idiom, cf. the remembered-hosts hint at `:1009-1010`). Only those
+    two hint labels changed — no other label was made wrapping.
+  - `video.fps.hint` L10n string: KEPT UNCHANGED (all facts intact:
+    per-window/global target, auto-adjust queue/latency policy,
+    explicit-set pause; the wrap makes it ~4 lines at the default
+    size). Zero L10n resource changes in this branch.
+- Tests (model-level — the test runner executable target depends
+  ONLY on RemoteWindowsCore): 6 NEW `WindowDismissalSuite` cases
+  (`okOnMainStopStreamingIsTheTeardownSignalExactlyOnce`,
+  `okOnMainThenWindowRemoveIsIdempotentNoOp`,
+  `okOnAuxiliaryStillWaitsForWindowRemoveUnchanged`,
+  `windowRemoveWithoutPriorCloseIsACleanNoOpAtTheModel`,
+  `errorOnMainStopStreamingClearsPendingNoTeardown`,
+  `resetDropsQueuedMainTeardownsToo`) + the main-window lifecycle
+  case extended (ok queues exactly one teardown; the late
+  `window_remove` re-signals nothing) + one existing assertion
+  updated to the new ok-MAIN semantics — client 2482 → 2515 checks
+  (+33), 26 suites, 0 failures.
+- NOT RUN headless (CLT, no display — project convention;
+  code-reviewed only): the ok-MAIN AppKit teardown wiring
+  (`handleWindowActionResult` → `teardownPresentation` → the
+  NSWindow close), the `.resizable` window + the hint-label wrapping
+  at the default size. Live verification happens in the queued E2E
+  re-run (user items 2 + 7 re-tested on the display).
+- Host untouched: `git diff --name-only main -- remote-windows-host`
+  = 0 files (diff-only proof — no host file changed; the host ctest
+  baseline 362/362 was not re-run on this ground). Protocol
+  `remote_windows.proto` sha256
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  (schema 0.2.0) UNCHANGED in BOTH trees (host canonical + client
+  pinned snapshot); the snapshot `shasum -a 256 -c SHA256SUMS` (run
+  from `Protocol/Contract/`) → 30/30 OK.
+- Evidence (this Mac mini, branch head `a14328390c269df04db71ac6252581fe6a50c905`):
+  `swift build` exit 0 (debug) + FULL `swift build -c release` exit 0
+  (all targets — the `#if DEBUG` runner files stay out of release);
+  `swift run RemoteWindowsAppTests` → verbatim `TOTAL: 2515 checks
+  across 26 suites, 0 failure(s)` — IDENTICAL across 10 consecutive
+  runs (determinism bar: 6-10×; a further 8/8 clean loop preceded
+  it, 18 clean full-suite runs total). All 28 input/dismissal cases
+  PASS on every run — the new coordinator cases are pure in-memory
+  state machines (no I/O, no timers, no fixed sleeps; they mirror
+  the existing bounded-wait-free idioms), deterministic by
+  construction. Flake note (honest record): an earlier 8-run loop
+  run IMMEDIATELY after several back-to-back suite executions
+  flaked 4/8 — exclusively in the pre-existing loopback case
+  `loopbackDecryptRouteGapAndMalformedClose` (`MediaStreamSuite`, a
+  live NWConnection test this branch does NOT touch, which runs
+  BEFORE the changed suites in the sequential harness) — an
+  environmental loopback-timing flake (backlog cleared ⇒ 0 flake in
+  the 18 subsequent runs); main control loop 16/16 clean at
+  `e5c6cf36fd532918b91b40d591bb3298a85d7ee9` (2482/2482).
+
 Last updated: 2026-12-05 (FR-12 close_app CLIENT half integration —
 INTEGRATION — MERGED (FF) @
 `413ab9eee26056813a13344682aa603ac69c4f26`: main fast-forwarded from
@@ -1535,6 +1655,37 @@ RW-C-005 @ `70b28656`, 905/905, RW-C-004 @ `8e812ae9`, 887/887,
 | **Power controls — SHUTDOWN request path on the real PC (client RW-C-010 / host RW-H-015 — the implementation rows are above; this row is the live-E2E verification of the request path)**: the client's Shut Down control (the confirmation dialog names the PC) sent exactly one typed `system_power_request` (action SHUTDOWN) to DESKTOP-PC; the host accepted it and raised the 10-second cancelable Windows shutdown dialog (`InitiateSystemShutdownExW` 10 s grace) — host.log 2026-12-04T09:18:01Z `action="shutdown" state="accepted"`. The user CANCELLED the dialog, so the PC kept running: the REQUEST PATH is user-verified (confirm → one request → host accepted → the OS dialog was shown); the dialog-completion power-off was NOT observed. SLEEP is NOT claimed working — the sleep path is currently broken with a queued fix (a separate task); this row covers the shutdown request path only. (The 2026-12-04 ~04:22 MSK PC shutdown recorded in the closeout entry was a direct ops `shutdown /s /t 15` via SSH — a different event, not this path.) | **USER-VERIFIED in the live E2E 2026-12-04** (user confirmation recorded 2026-12-05) |
 
 ## Last successful build (this tree, Mac mini)
+
+Branch `agent/C-WINDOWS/HI-BOX-CLIENT-FIXES` @ base main @
+`e5c6cf36fd532918b91b40d591bb3298a85d7ee9` (2026-12-05, this
+machine; MAIN-window close + resizable window fixes — NOT MERGED,
+code @ `a14328390c269df04db71ac6252581fe6a50c905`, evidence in the
+top entry):
+```
+cd remote-windows-client
+swift build                                # exit 0 (debug)
+swift build -c release                     # exit 0 — FULL build, all targets ("Build complete!")
+swift run RemoteWindowsAppTests            # TOTAL: 2515 checks across 26 suites, 0 failure(s) (×10 runs, identical)
+cd Protocol/Contract && shasum -a 256 -c SHA256SUMS   # 30 OK
+```
+Result: client 2482 (main baseline) → 2515 checks, 26 suites, 0
+failures (+33: 6 new `WindowDismissalSuite` cases + the extended
+main-window lifecycle case + the updated ok-MAIN assertion),
+deterministic across 10 consecutive runs (a further 8/8 clean loop
+preceded it; the 4/8 loopback flake in the pre-existing, untouched
+`MediaStreamSuite` loopback case immediately after back-to-back runs
+is recorded in the top entry — 0 flake in the 18 subsequent runs).
+Protocol `remote_windows.proto` sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+(schema 0.2.0) unchanged in both trees; host tree diff = 0 files
+(diff-only proof — no host ctest re-run on this ground). The AppKit
+wiring (ok-MAIN teardown, `.resizable` window, hint wrapping) is NOT
+RUN headless (CLT, no display — HUMAN:DISPLAY; the queued E2E re-run).
+The app artifact in `dist/` was NOT repackaged (a later packaging
+task does that after all client fixes land).
+
+Previous record (FR-12 close_app client half — MERGED (FF) @
+`413ab9eee26056813a13344682aa603ac69c4f26`; the record below stands):
 
 Branch `agent/C-APPS/FR-12-CLOSE-APP` @ base main @
 `e8ffff474504927755d28848478db7cce7188d3a` (2026-12-05, this
