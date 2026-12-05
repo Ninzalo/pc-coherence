@@ -1,5 +1,80 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-05 (H-POWER — FR-08 first-power-request denial
+fix — branch `agent/H-POWER/SLEEP-FIX` @ code commit
+`38b5904e00d248721102fcdc7517587a3d05d8bd`; this docs entry is the
+branch head) — **NOT MERGED** (INTEGRATION child merges later). Pure
+host power-path fix; no protocol change, no new request kinds, client
+tree untouched.
+
+**Root cause (one line):**
+`win32/power/Win32PrivilegeChecker.cpp:38-61` read the
+pPreviousPrivileges/ReturnLength outputs of AdjustTokenPrivileges —
+the PRE-call state — as "the updated privilege list", so a token
+holding SeShutdownPrivilege but with it DISABLED (the normal
+pre-first-use state) was wrongly denied (`privilege_denied`) on the
+FIRST power request of every host process, while the first call's
+enable side effect made the SECOND request pass. sleep and shutdown
+go through the SAME gate (`core/power_policy.cpp:31-42`;
+SetSuspendState `win32/power/Win32PowerAction.cpp:52`,
+InitiateSystemShutdownExW `:79`) — there was no API asymmetry, only
+call order.
+
+**Log evidence (host.log, verbatim, user E2E 2026-12-04):**
+- `09:14:43Z session.power action="sleep" state="denied"
+  error="privilege_denied"` (that host process's FIRST power request)
+- `09:15:44Z session.power action="sleep" state="denied"
+  error="privilege_denied"` (the NEXT process's first request)
+- `09:18:01Z session.power action="shutdown" state="accepted"`
+  (that process's SECOND request; the 10 s cancelable dialog
+  appeared; the user cancelled it)
+
+**Fix:** the decision is now portable + testable. New
+`core/power_privilege_decision.hpp`: raw Win32 facts in
+(`core::PrivilegeCheckFacts`: AdjustTokenPrivileges return +
+GetLastError + the post-call token state), typed verdict out —
+TRUE => PASS (enabling, or finding it already enabled, is
+authoritative); FALSE + ERROR_NOT_ALL_ASSIGNED (1300) => typed
+`privilege_denied`; FALSE + any other error => internal
+`privilege_error:<code>` (distinct from denial — "cannot determine"
+is not "denied"); post-call re-verification contradiction => fail
+closed with `privilege_error:reverify` (surfaces in the unchanged
+session.power audit line — app/SessionAuth.cpp:705-718).
+`win32/power/Win32PrivilegeChecker.cpp` is now raw-fact collection
+only: it reads the CURRENT state via GetTokenInformation
+(TokenPrivileges) AFTER the enable step and deliberately passes
+nullptr/0 for pPreviousPrivileges (the wrong comments are fixed in
+both the .cpp and the .hpp). Untouched: power_policy gating, the
+SetSuspendState / InitiateSystemShutdownExW calls, the 10 s
+cancelable shutdown dialog, request/response shapes, logging
+formats, the paired-only gating.
+
+**Tests (portable, deterministic, no fixed sleeps):** 7 new
+`PowerPrivilegeDecision.*` cases in
+`tests/power_privilege_decision_test.cpp` — incl. THE REGRESSION
+(FirstCallHeldButDisabledNowPasses: enable-step success +
+post-call state enabled => PASS, the exact first-call scenario that
+the old decision failed), NOT_ALL_ASSIGNED => privilege_denied,
+other-error => internal-not-denied, contradiction => fail closed,
+plus the pre-call-state-is-not-an-input pin. The 13 existing power
+cases (5 PowerPolicy + 8 PowerAdapter) are unchanged and green —
+none asserted the buggy behavior. Windows-only
+`Win32PowerSmoke.FirstCallNotWronglyDenied` added to
+`tests/win32_power_smoke_test.cpp` (real token, real check twice on
+the test process; GTEST_SKIP — the tree's env-skip idiom — when the
+session token lacks the privilege; catches the exact
+denied-then-pass signature). macOS ctest: `100% tests passed out of
+362` (362 = 355 main baseline + 7 new; 355 verified on a clean
+stash of the changes at main). Power subset (20 cases) run 20/20
+iterations, all `100% tests passed out of 20` (determinism).
+Client: `swift build` -> `Build complete!` (diff is host-only).
+Protocol sha256 `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+byte-identical in both trees. Win32 adapter compilation + the new
+Windows smoke test = NOT RUN on macOS by design (the Windows runner
+runs them at integration on the merged SHA; expected 402 = 401
+baseline + 1 new). **The LIVE sleep re-run from the macOS client is
+a USER/E2E action post-merge** (this branch is unmerged).
+
 Last updated: 2026-12-05 (FR-12-CLOSE-APP integration — INTEGRATION —
 MERGED (FF) @ `255b06ae73a75a9f8ae9818270226fd2b87e75d5`: main
 fast-forwarded from `193263b843ac3073d092cb9035a709af31f15d4b` to
