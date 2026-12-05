@@ -281,7 +281,9 @@ procedure (power on the PC → start the NEW host image at the PC
 CONSOLE → re-pair → launch app → answer the one-time WGC consent
 prompt → video + input) is in `USER-ACTIONS.md` (repo root, "Re-run
 procedure" section). The favorites UI (client-local; first use = star
-an app) is exercised in the same re-run.
+an app) is USER-VERIFIED in the live E2E of 2026-12-04 (user
+confirmation recorded 2026-12-05: the favorites star works as
+intended — see the "Implemented and verified" table below).
 
 Last updated: 2026-12-04 (HI-BOX-FAV-01 C-FOUND — user-requested feature:
 "make a 'favorites' filter to the applications list (and add a button to
@@ -442,14 +444,17 @@ additive (one new `FavoritesStore.swift` + 2 JSON resource-data lines;
 ZERO edits to any existing Core source); the alternative (a new
 library target + Package.swift edit) is heavier and touches build
 config; all UI wiring stays in the C-FOUND-owned
-`AppController.swift`. HUMAN:DISPLAY re-run PENDING — the favorites
-UI (checkbox wiring, star column cells, count-label/visibility refresh
-paths) is verified only by the user's human-in-the-box re-run of
-`dist/RemoteWindows.app`; it rides the SAME pending user re-run as the
+`AppController.swift`. HUMAN:DISPLAY re-run — the favorites UI
+(checkbox wiring, star column cells, count-label/visibility refresh
+paths) is USER-VERIFIED: the user's live E2E of 2026-12-04 (user
+confirmation recorded 2026-12-05) exercised it in
+`dist/RemoteWindows.app` and the user confirmed the favorites star
+works as intended (see the "Implemented and verified" table below).
+The remaining items of that same re-run are STILL PENDING — the
 HI-BOX-VIDEO-FIX consent run (host tree, base main @ `45755796…` — the
 live WGC capture-share verification) and the HI-BOX-UI-FIX entry
 above (video-channel label + scroll reachability + catalog launch of
-Notepad) — one re-run covers all of it.)
+Notepad).)
 
 ---
 
@@ -1512,6 +1517,8 @@ RW-C-005 @ `70b28656`, 905/905, RW-C-004 @ `8e812ae9`, 887/887,
 | Cross-language golden set | same 22 vectors execute in the Host C++ suite and the Swift suite |
 | No pairing secrets persisted (codes/keys are never written to disk or UserDefaults in this task; Keychain storage is a later task) | code review of the diff: no persistence of `one_time_code`/nonces/session material |
 | **FR-12 close_app client half (C-APPS — MERGED (FF) @ `413ab9eee26056813a13344682aa603ac69c4f26`, branch `agent/C-APPS/FR-12-CLOSE-APP`, base main @ `e8ffff474504927755d28848478db7cce7188d3a`; full evidence in the top entry)**: `close_app`/`close_app_result` in the Swift codec mirror (presence semantics + validation limits mirroring the host), `SignalingClient.closeApp` (paired-only — no `close` capability in the host HELLO, so paired-only IS the gate; fresh `request_id`, no sequence, no auto-retry), `AppCloseModel` (idle/pendingResult/closing/failed; ok keeps the row until the host's EXISTING `app_status` `closed` sweep — never optimistic; failure ⇒ safe_message surfaced + retryable), the AppKit **Close column (2nd, right after Name)** with per-row enable/disable (paired + open + not pending), 6 new L10n keys, 3 new shared golden vectors (25 total, verified on BOTH trees), snapshot re-synced | `AppCloseSuite` 9 cases + 4 new `ProtocolCodecSuite` cases (116 new checks): 2366 → 2482 checks, 26 suites, 0 failures, identical across 6 runs; host ctest 355/355; FULL `swift build -c release` exit 0; proto sha256 `48d844c6…` unchanged both trees; snapshot `shasum -a 256 -c SHA256SUMS` → 30 OK. UI NOT RUN headless (CLT) |
+| **Per-host favorites filter + per-row star toggle (C-FOUND, task HI-BOX-FAV-01 — merged @ `a0bdc1dbcb14603eb0cdbc40a3703849b34f24c4`, integration record @ `82c450cd98e605a8ec99f8d8a80c755cd0bf017e`; full evidence in the HI-BOX-FAV-01 entry)**: the Applications catalog section gains (a) a "Favorites" filter checkbox that, when checked, restricts the table to favorited apps COMBINED with the search text (favorites ∩ search) and (b) a per-row star toggle in a narrow icon column (filled = favorited for the CURRENT host) that adds/removes the row's app for the current host; client-local persistence per host (`~/Library/Application Support/RemoteWindows/favorites.json`), sends NOTHING to the Host (works regardless of the `launch` capability gate); +49 test checks (2317 → 2366) | UI rendering NOT RUN headless (CLT, no display — model unit-tested, wiring code-reviewed). **USER-VERIFIED in the live E2E 2026-12-04/05**: the user exercised the favorites star in the live run against DESKTOP-PC and confirmed the favorites star works as intended (user confirmation recorded 2026-12-05) |
+| **Power controls — SHUTDOWN request path on the real PC (client RW-C-010 / host RW-H-015 — the implementation rows are above; this row is the live-E2E verification of the request path)**: the client's Shut Down control (the confirmation dialog names the PC) sent exactly one typed `system_power_request` (action SHUTDOWN) to DESKTOP-PC; the host accepted it and raised the 10-second cancelable Windows shutdown dialog (`InitiateSystemShutdownExW` 10 s grace) — host.log 2026-12-04T09:18:01Z `action="shutdown" state="accepted"`. The user CANCELLED the dialog, so the PC kept running: the REQUEST PATH is user-verified (confirm → one request → host accepted → the OS dialog was shown); the dialog-completion power-off was NOT observed. SLEEP is NOT claimed working — the sleep path is currently broken with a queued fix (a separate task); this row covers the shutdown request path only. (The 2026-12-04 ~04:22 MSK PC shutdown recorded in the closeout entry was a direct ops `shutdown /s /t 15` via SSH — a different event, not this path.) | **USER-VERIFIED in the live E2E 2026-12-04** (user confirmation recorded 2026-12-05) |
 
 ## Last successful build (this tree, Mac mini)
 

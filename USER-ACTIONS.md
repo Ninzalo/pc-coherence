@@ -96,9 +96,10 @@ and MERGED. This single run now exercises the whole chain:
    opens — UI fix).
 7. **Scroll to the Applications section** (the main window content
    scrolls now — UI fix). The search field, the **Favorites**
-   filter, and the **star column** are present. Optional: star an
-   app (client-local favorite, per host — first use = add an app via
-   the star button).
+   filter, and the **star column** are present (verified
+   2026-12-04/05 — see client STATUS.md features list). Optional:
+   star an app (client-local favorite, per host — first use = add an
+   app via the star button).
 8. **Pick an app — UGREEN NAS recommended** (it is in the catalog
    and its window tracking was verified working in the 2026-12-03/04
    run) → **Launch**.
@@ -221,7 +222,8 @@ and item 6 — second Mac — are independent.)
      parents, modality); scroll the main window (Applications is
      below the fold on short screens); exercise the favorites filter
      (check "Favorites" → the table shows favorites ∩ search; star a
-     row to add it — client-local, per host).
+     row to add it — client-local, per host) (verified
+     2026-12-04/05 — see client STATUS.md features list).
 - **EXPECTED.** Live video visible in the macOS window (the "Video
   channel" line reaches `video.channel.open`); keyboard/mouse input
   round-trips to the focused remote window.
