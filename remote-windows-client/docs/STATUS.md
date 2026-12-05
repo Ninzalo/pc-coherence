@@ -2,11 +2,16 @@
 
 ## CURRENT STATE (2026-12-05, latest version — LATEST-VERSION-FINAL docs pass)
 
-main == origin/main == `7ce7ffcb00c8a6b452fe59418b785b991113e98b`
-(clean tree). This section is the single current-state reference for
-the client tree; the dated entries below remain the historical record.
-LIVE E2E for the current image is PENDING — see the pointer at the end
-of this section (no live behavior is claimed verified here).
+Branch `agent/DOCS/LATEST-VERSION-FINAL` — **MERGED (FF) @
+`0e4193ee78a6a0ac148774f8565a05ecd59a0e69`** (INTEGRATION, 2026-12-05):
+main fast-forwarded from `7ce7ffcb00c8a6b452fe59418b785b991113e98b`
+to `0e4193ee78a6a0ac148774f8565a05ecd59a0e69` — exact (merge-base ==
+pre-merge main; zero conflicts; 4 docs files, +632/-230, zero source
+files). This section is the single current-state reference for the
+client tree (written at pre-merge main `7ce7ffc…`); the dated entries
+below remain the historical record. LIVE E2E for the current image is
+PENDING — see the pointer at the end of this section (no live
+behavior is claimed verified here).
 
 **2026-12-05 session — the 7 merges on main (each: branch head →
 integration record):**
@@ -107,6 +112,47 @@ NOT cancel), PC ends OFF. Until it runs: no live video / close button
 baselines above; the user verified favorites + the 10 s cancelable
 shutdown dialog live on 2026-12-04/05 — that shutdown was CANCELLED
 and did not complete).
+
+**INTEGRATION (2026-12-05) — docs-only re-verification at the exact
+merged HEAD `0e4193ee78a6a0ac148774f8565a05ecd59a0e69` (clean tree,
+`git rev-parse` verified; no suites run — docs-only, baselines quoted
+from the records above):**
+- Scope: `git diff --name-only main..HEAD` (pre-merge main → head) =
+  exactly `USER-ACTIONS.md`, `remote-windows-client/docs/STATUS.md`,
+  `remote-windows-host/docs/STATUS.md`,
+  `remote-windows-host/docs/TROUBLESHOOTING.md` — 4 docs files,
+  +632/-230, zero source files.
+- Protocol sha256
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  byte-identical in BOTH trees at the HEAD; client pinned snapshot:
+  `shasum -a 256 -c SHA256SUMS` → **30/30 OK**.
+- Client dist re-verified at the HEAD: inner binary
+  `Contents/MacOS/RemoteWindowsApp` sha256
+  `c2688605e59f9be7693f3a6bbb169efd87d9324f15ee7ca73e7c57377a45c24e`;
+  `RemoteWindows-7ce7ffcb00c8a6b452fe59418b785b991113e98b.app.zip`
+  sha256 `0fb6d5ac24984a3a203398469febb6f8efc732c5ecebafdba558953ea5a5ec42`.
+- Live PC re-check (ssh, 2026-12-05): staged exe `Get-FileHash` →
+  `D3C81209C23641B737881ED313C89D06DEAE61C66040CED000A3FBEBFBE902A3`
+  (3,149,824 bytes; path exists; `Get-Process rwh-host` → NOT
+  RUNNING); the 4 staged doc hashes re-verified verbatim (host CRLF
+  copies — differ from the Mac-tree hashes, expected); full evidence
+  block: host `docs/STATUS.md` CURRENT STATE, same section.
+- Smoke-test evidence audit: `Win32PowerSmoke.FirstCallNotWronglyDenied`
+  = `[       OK ]` at 393/409 in the runner log (real token, NOT
+  skipped; 0 `[  SKIPPED  ]` lines; NO `action="sleep"` line exists in
+  it — the smoke test performs only the real privilege check, no
+  SetSuspendState / InitiateSystemShutdown / ELECTIVE call), so the
+  client-driven sleep E2E stays PENDING (re-run step (g)8).
+- Ownership adjudication (file-level via `git log --follow`; house
+  rule: file ownership wins over the AGENTS.md directory table): all
+  4 files are docs — recent writers are docs/integration-role
+  commits. No code-owner paths touched (zero source files).
+  **Verdict: in-ownership; no cross-owner edits.**
+- **NEXT ACTION (human-gated):** the re-run procedure in
+  `USER-ACTIONS.md` is the SINGLE SOURCE OF TRUTH — the human
+  power-cycle + console launch is the next action, after which the
+  agent E2E (cua-driver + screen vision) executes the checklist and
+  records results here.
 
 ---
 

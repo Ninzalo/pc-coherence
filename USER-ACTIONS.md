@@ -1,7 +1,15 @@
 # pc-coherence — Human-Gated Acceptance Actions (USER-ACTIONS)
 
 **Current state (updated 2026-12-05, LATEST-VERSION-FINAL docs pass).**
-main `7ce7ffcb00c8a6b452fe59418b785b991113e98b` (== origin/main, clean
+The docs pass landed on main via branch
+`agent/DOCS/LATEST-VERSION-FINAL` — **MERGED (FF) @
+`0e4193ee78a6a0ac148774f8565a05ecd59a0e69`** (INTEGRATION, 2026-12-05;
+exact FF from pre-merge main `7ce7ffcb00c8a6b452fe59418b785b991113e98b`;
+4 docs files, zero source files; re-verification evidence: the
+CURRENT STATE sections of both trees' `docs/STATUS.md`). This
+file's re-run procedure is unchanged by the merge and remains the
+single source of truth. Written at pre-merge main
+`7ce7ffcb00c8a6b452fe59418b785b991113e98b` (== origin/main, clean
 tree). The 2026-12-05 session merged 7 tasks (table below); this
 file's "Re-run procedure" is the SINGLE SOURCE OF TRUTH for the re-run
 against the NEW staged image (host exe sha256
