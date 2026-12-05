@@ -1,9 +1,90 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-05 (FR-12-CLOSE-APP CONTRACT integration — INTEGRATION —
+MERGED (FF) @ `b4a22a48e08c3518024e48f0dd3086732cf5b95a`: main
+fast-forwarded from `b8d64398507f46844d7ba8749c9d1a03c3f3ca9c` to
+`b4a22a48e08c3518024e48f0dd3086732cf5b95a` — exact (merge-base == pre-merge
+main; zero conflicts). Branch = 3 commits (`ecd8819` protocol, `4f89d8b`
+client snapshot sync, `b4a22a4` this docs entry), 10 files, +197/-29.
+CONTRACT task — the protocol sha256 change is EXPECTED; the gate is that
+the host canonical proto and the client pinned snapshot are
+byte-identical to each other: NEW protocol sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+(`protocol/VERSION` 0.1.0 -> 0.2.0, both trees), re-verified at the
+merged head (below). Client `shasum -a 256 -c SHA256SUMS`: all 27 files
+OK; PROVENANCE = `single-repo:ecd881989c84b3ebca6e29340188bb2403f6bf47`
+(single-repo form, pins the protocol change commit; that commit's proto
+content hashes to the new sha256).
+
+Review gates — all PASS: (1) scope — diff touches ONLY `protocol/`,
+`docs/`, and the client `Protocol/Contract/` snapshot (no host logic, no
+client Swift logic, no other test vectors); (2) additive-only — new
+Envelope oneof members `close_app = 29` / `close_app_result = 30` + 2 new
+messages; all 29 deleted lines are comments/prose/version strings; no
+existing field number reassigned or renamed; (3) contract integrity —
+sha256 + SHA256SUMS + PROVENANCE + VERSION 0.2.0 as above; (4) spec
+sanity — `docs/PROTOCOL.md` kind table lists 25 kinds incl.
+close_app/close_app_result; §11 states graceful-only in v1 (no force),
+launch-registry scoping (NOT a generic process kill, no arbitrary remote
+command execution), error codes `not_found` / `not_running` /
+`close_refused` / `close_failed` (self-consistent with the proto's
+`ok` + `error_code` fields), and points to the existing `app_status`
+CLOSED sweep (RW-H-008) as the "app is gone" signal; the
+schema_minor-is-informational note matches the code (`core/protocol_validation.cpp`
+enforces `schema_major` only — verified: `schema_minor` is parsed/emitted
+but never checked anywhere in the host tree); (5) security — no secrets,
+pairing codes, nonces, or keys in the diff; (6) SHA citations — every
+40-hex token in the changed docs resolves via `git rev-parse --verify`
+(commit citations) or is the protocol sha256 (verified by
+`shasum -a 256` against both protos); one 37-hex token
+`f397e5329140243c102c1ef49bd3d46bf277a` on the pre-existing RW-H-011
+line remains FLAGGED (present on main before this branch; not introduced
+here).
+
+Independent integration re-verify at the EXACT merged head
+`b4a22a48e08c3518024e48f0dd3086732cf5b95a` (clean tree; verified, not
+trusted from the branch's own claims):
+
+**macOS host tree:** `cmake --build remote-windows-host/build -j` ->
+`ninja: no work to do` (branch head is code-identical to `4f89d8b`;
+`b4a22a4` is docs-only) + ctest verbatim `100% tests passed out of
+330` (330/330 = main baseline — no new tests in this CONTRACT change;
+the new kinds are intentionally absent from both codecs until the
+follow-up work).
+
+**Client:** `swift build` -> `Build complete!` (exit 0); `swift run
+RemoteWindowsAppTests` verbatim `TOTAL: 2366 checks across 26 suites,
+0 failure(s)` (main baseline — unchanged, as expected).
+
+**Windows runner at b4a22a4** (DESKTOP-PC, C:\rwh\pc-coherence detached
+@ b4a22a4, clean tree; `package` NOT run — no release in this CONTRACT
+merge — and C:\rwh\release untouched; checkout left at the merged head,
+clean; runner left healthy). Key lines verbatim:
+- build: `RWH sha=b4a22a48e08c3518024e48f0dd3086732cf5b95a` +
+  `RWH status=build_ok`
+- unit-tests: `RWH ctest_exit=0` + `RWH status=tests_ok`, ctest
+  `100% tests passed out of 376` (376 = main baseline; 7 honest
+  session-0 skips — consent-gated WGC, encoder-unavailable
+  H264EncoderMf, consent-gated MediaE2E — same set as pre-merge main)
+- selftest: `RWH selftest_exit=0` + `RWH status=selftest_ok`
+
+Deviation found in review (no content impact): the branch entry below
+said `shasum -a 256 -c SHA256SUMS`: "all 28 files OK" — SHA256SUMS lists
+27 entries, all OK at this head; corrected in place in this commit.
+
+The branch's own pre-merge entry (immediately below) is superseded only
+in its "NOT MERGED" marker (updated to MERGED (FF) @ b4a22a4) and the
+27-file count; its portable-path verification at `4f89d8b` is confirmed
+by this re-verify at the exact merged head. Follow-up (separate tasks,
+MUST land before FR-12 is user-visible): host `close_app` handler +
+client codec support + shared golden vectors land in the follow-up
+FR-12 host/client tasks.
+
 Last updated: 2026-12-05 (FR-12-CLOSE-APP — CONTRACT half — CONTRACT —
 branch agent/CONTRACT/FR-12-CLOSE-APP @
 `4f89d8b5c854b2254faaaeaef95a13b2f8a8f289`, protocol change at
-`ecd881989c84b3ebca6e29340188bb2403f6bf47` — **NOT MERGED**).
+`ecd881989c84b3ebca6e29340188bb2403f6bf47` —
+**MERGED (FF) @ `b4a22a48e08c3518024e48f0dd3086732cf5b95a`**).
 ADDITIVE protocol schema **0.1.0 -> 0.2.0** for FR-12 (graceful close
 of a launched app): new Envelope kinds `close_app` (client->host,
 request_id required) / `close_app_result` (host->client, echo) as
@@ -31,7 +112,8 @@ protocol-change workflow), `protocol/test-vectors/invalid_unknown_kind.json`
 close_app spec + kind table/2/5/6/8 updates), and the client pinned
 snapshot via `tools/sync_protocol_from_host.sh`
 (PROVENANCE = `single-repo:ecd881989c84b3ebca6e29340188bb2403f6bf47`;
-`shasum -a 256 -c SHA256SUMS`: all 28 files OK). No NEW golden vectors
+`shasum -a 256 -c SHA256SUMS`: all 27 files OK — corrected at
+integration, see the record above). No NEW golden vectors
 in this change: both peers' codecs (Host `core/protocol_json.cpp`,
 Client `ProtocolCodec.swift`) do not know the new kinds yet and the
 shared golden set requires every "valid" vector to decode on BOTH
@@ -57,6 +139,14 @@ visible): Host handler (launch-registry check, WM_CLOSE posting, close
 wait, `close_app_result` emission) in core/app; client codec support
 + UI. Host core/app/win32 and client Swift logic are intentionally
 untouched in this CONTRACT change.
+
+**MERGED (FF).** Commits ecd8819 + 4f89d8b + this docs entry (b4a22a4)
+on branch `agent/CONTRACT/FR-12-CLOSE-APP` were fast-forward-merged to
+main @ `b4a22a48e08c3518024e48f0dd3086732cf5b95a` on 2026-12-05 — see
+the integration record immediately above (re-verified at the exact
+merged head; new protocol sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f` in
+both trees).
 
 Last updated: 2026-12-05 (HI-BOX-ENC-FIX integration — INTEGRATION —
 MERGED (FF) @ `6e7fef44b4e60165379f99c3c4e121d43d64c4ef`: main
