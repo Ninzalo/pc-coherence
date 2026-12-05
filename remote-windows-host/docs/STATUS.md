@@ -1,5 +1,137 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-05 (FR-12-CLOSE-APP — HOST half — H-APPS — branch
+`agent/H-APPS/FR-12-CLOSE-APP` @
+`aa711174af7cf60f262d6697f1aaf5414d1fbd29` (code commit; this docs entry
+is the branch head) — **NOT MERGED** (separate INTEGRATION child
+merges; the Windows runner runs at integration, on the merged SHA)).
+Implements the HOST half of FR-12 (graceful close of a launched app)
+against the ALREADY-MERGED protocol schema 0.2.0 (CONTRACT half merged
+to main FF @
+`b4a22a48e08c3518024e48f0dd3086732cf5b95a`, integration record at
+`193263b843ac3073d092cb9035a709af31f15d4b` = this branch's base — the
+Envelope oneof `close_app = 29` / `close_app_result = 30` is consumed
+as-is; the protocol dir is byte-identical, sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`,
+verified in BOTH trees at this head). Semantics per `docs/PROTOCOL.md`
+§11: paired-only, launch-registry scoped (NOT a generic process kill,
+no path/PID/window-handle/command on the wire), GRACEFUL-ONLY in v1
+(NO force-terminate), and the existing `app_status` CLOSED sweep
+(heartbeat piggyback, RW-H-008) stays the client's "app is gone"
+signal — no new signal.
+
+What landed (16 files, +1351/-16, host tree only):
+- CODEC mirrors (the hand-written schema, no protoc):
+  `core/protocol_types.{hpp,cpp}` — `CloseApp {app_id,
+  application_session_id?}` / `CloseAppResult {app_id, ok, error_code,
+  safe_message}` appended to the `Payload` variant TAIL (indexes 24/25;
+  all existing `kPayloadIndex*` stay aligned), kindTable 24 -> 26
+  kinds: `close_app` = K_REQUEST (request_id required; NOT
+  sequence-required — §11 sequence list is input_event /
+  resize_request / window_action / system_power_request only),
+  `close_app_result` = K_RESULT. `core/protocol_json.cpp` —
+  encode/decode with optional-string PRESENCE semantics (absent
+  `application_session_id` stays absent after decode; empty
+  `error_code` / `safe_message` omitted). `core/protocol_validation.cpp`
+  — semantic rules (app_id via isAppId; session_id non-empty, <= 64;
+  error_code <= 64; safe_message user-safe only).
+- `core/app_close_service.{hpp,cpp}` (NEW, portable): `AppCloseService`
+  acts ONLY on its own launch registry (`LaunchService::sessions()`,
+  keyed by app_id): unknown app_id OR a non-matching optional
+  `application_session_id` (stale-session guard) -> `not_found`;
+  session already closed (sweep flag) or dead by point-in-time probe
+  liveness -> `not_running` (conservative: an unverifiable process is
+  never reported dead); then the REAL graceful close -> `ok` /
+  `close_refused` / `close_failed`. Unpaired (`paired == false`) ->
+  `not_paired`, NOTHING executed (no seam call at all). Null launch
+  service -> legacy `not_implemented` (byte-identical pre-injection
+  behavior).
+- SEAM DESIGN DECISION (existing vs new): the WM_CLOSE post REUSES the
+  EXISTING `core::IWindowControl::requestClose(hwnd, bounded_wait_ms)`
+  seam — the SAME PostMessage WM_CLOSE path `window_action`'s
+  REQUEST_CLOSE uses for auxiliary windows (the app decides how to
+  quit; its own unsaved-data dialog works; the seam has NO
+  destroy/terminate surface, so "never force-kill" is structural).
+  `window_action`'s MAIN-window stop-streaming policy (the
+  source-side-unshare behavior in `core/window_control.cpp`) is a
+  DIFFERENT, unchanged behavior of WindowActionService and is NOT
+  used here — `close_app` ALWAYS asks the application to quit. The
+  bounded PROCESS-EXIT wait ("did the app actually exit?" behind
+  `ok = true`) had no existing seam, so a NEW portable one was added:
+  `core::IProcessWaiter::waitExit(pid, process_handle, timeout_ms)`
+  (same injectable-seam pattern as `core/power_privilege.hpp`) with the
+  Win32 adapter `win32/catalog/Win32ProcessWaiter.{hpp,cpp}` (NEW):
+  `WaitForSingleObjectEx` on the RETAINED launch handle (it stays
+  queryable after termination — a reaped pid alone would be
+  unopenable, a reused pid could look dead), `OpenProcess(PROCESS_
+  QUERY_LIMITED_INFORMATION)` fallback by pid; WAIT_TIMEOUT / WAIT_
+  FAILED / OpenProcess failure -> conservative `StillRunning`; NEVER a
+  TerminateProcess. Budget split (invariant, tested): the requestClose
+  decision wait + the process-exit wait TOGETHER never exceed one
+  `close_wait_ms` (default 300, same budget class as
+  WindowActionService); the process wait gets only the REMAINING
+  budget.
+- Dispatch: `app/SessionAuth.{hpp,cpp}` — `close_app` added to the
+  paired-only gated allow-list + typed dispatch (unpaired -> typed
+  `close_app_result` with `error_code = not_paired` + request_id echo;
+  paired + service -> `AppCloseService::handle`; paired + null
+  service -> `not_implemented` placeholder) + `session.close_app`
+  audit event (app_id + stable code only — never codes/nonces/keys,
+  never PID/handle/path). `app/AppController.cpp` — production wiring
+  (WIN32 block): service constructed after its dependencies (launch
+  service, window registry, Win32WindowControl, Win32ProcessProbe,
+  new Win32ProcessWaiter) so local destruction order keeps them alive.
+- CMake: `core/app_close_service.cpp` -> `rwh_core`; `win32/catalog/
+  Win32ProcessWaiter.cpp` -> `rwh_win32_catalog` (WIN32-only).
+- Tests (portable, recorded fakes, no fixed sleeps):
+  `tests/app_close_service_test.cpp` (NEW; 20 cases — 16 service:
+  unpaired-denied-nothing-executed, missing-service-not_implemented,
+  not_found (unknown app_id + stale session id), matching-session-id
+  accepted, not_running (sweep-closed + dead-process + no-false-
+  not_running without a probe), ok (window closed + process exited;
+  MAIN anchor target, never a wild handle), close_refused (process
+  survived the wait; window decision refused), close_failed (post
+  failed; no tracked window), missing-waiter-never-ok, budget-split
+  never-exceeds-close_wait_ms, sweep-reports-CLOSED-after-close
+  exactly once, safe-message hygiene by exact value; 4 SessionAuth
+  dispatch: unpaired typed deny + nothing executed, paired executed +
+  request_id echo + MAIN window via seam, paired not_found typed,
+  paired-without-service legacy not_implemented) +
+  `tests/protocol_json_test.cpp` (+3 round-trip cases incl.
+  presence-absent semantics) + `tests/session_auth_test.cpp`
+  (gated-kind list now includes `close_app`, reply kind
+  `close_app_result`, `not_paired` while unpaired).
+
+Verification at `aa711174af7cf60f262d6697f1aaf5414d1fbd29` (portable
+paths only; clean tree): macOS host `cmake --build
+remote-windows-host/build -j` clean; ctest verbatim `100% tests passed
+out of 355` (355/355 = 330 main baseline + 25 new host tests).
+Determinism: the 25 new tests (`AppCloseService.*`,
+`CloseAppDispatch.*`, `ProtocolJson.CloseApp*`) run 20x in a repeat
+loop — 20/20 runs `100% tests passed out of 25`. Client tree
+UNTOUCHED by this change (diff = host tree only); confirmed still
+building: `swift build` -> `Build complete!` (exit 0). Protocol
+sha256 `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+UNCHANGED, re-verified at this head in both trees. Win32 app targets:
+NOT RUN (macOS development host; `rwh_win32_catalog` incl. the new
+Win32ProcessWaiter and the rwh-host exe compile ONLY under
+MSVC/Windows SDK — the Windows runner verifies them at integration, on
+the merged SHA).
+
+Deliberately NOT in this task (follow-up CLIENT task, MUST land
+before FR-12 is user-visible): client codec support + UI, and the
+shared golden test vectors (the client's ProtocolVectorSuite requires
+every "valid" vector to decode on BOTH trees — the client codec does
+not know the new kinds yet; the vectors land with that task). No
+capability/hello change (the CONTRACT task deliberately added none —
+the client gates on launch_result session knowledge).
+
+**NOT MERGED.** Branch `agent/H-APPS/FR-12-CLOSE-APP` (code commit
+`aa711174af7cf60f262d6697f1aaf5414d1fbd29` + this docs entry) is
+pushed to origin and awaits the INTEGRATION child (review + FF-merge
+to main + re-verify at the exact merged SHA, incl. the Windows
+runner).
+
 Last updated: 2026-12-05 (FR-12-CLOSE-APP CONTRACT integration — INTEGRATION —
 MERGED (FF) @ `b4a22a48e08c3518024e48f0dd3086732cf5b95a`: main
 fast-forwarded from `b8d64398507f46844d7ba8749c9d1a03c3f3ca9c` to
