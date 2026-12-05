@@ -1,5 +1,44 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-05 (HI-BOX-ENC-FIX integration — INTEGRATION —
+MERGED (FF) @ `6e7fef44b4e60165379f99c3c4e121d43d64c4ef`: main
+fast-forwarded from `f015c20c2715a248a54f34dd404d7bb101c6fef6` to
+`6e7fef44b4e60165379f99c3c4e121d43d64c4ef` — exact, host-tree only
+(10 files, +845/-62). The branch was already based on main's
+pre-merge head, so the rebase onto main was a no-op with zero
+conflicts. Independent integration re-verify at the EXACT merged head
+(re-verified, not trusted from the branch's own claims):
+
+**macOS host tree:** `cmake --build` clean; ctest verbatim
+`100% tests passed out of 330` (330/330 = 322 pre-merge main
+baseline + 8 new host tests). Client tree untouched by the branch;
+confirmed still clean: `swift build` -> `Build complete!` (exit 0).
+
+**Windows runner at 6e7fef4** (DESKTOP-PC, C:\rwh\pc-coherence
+detached @ 6e7fef4, clean tree; `package` NOT run — final staging
+happens at the final main head later — and C:\rwh\release untouched;
+runner left healthy, `RWH status=ok`). Key lines verbatim:
+- build: `RWH status=build_ok`
+- unit-tests: `RWH ctest_exit=0` + `RWH status=tests_ok`, ctest
+  `100% tests passed out of 376` (`Total Test time (real) = 97.24
+  sec`) — 376 = 368 pre-merge main baseline + 8 new; 7 honest
+  GTEST_SKIPs (3 consent-gated WGC + 3 started-but-dead-encoder + 1
+  consent-gated MediaE2E), `H264EncoderMf.CleanShutdownWithPendingFrames`
+  ran its crash/leak assertions to completion.
+- selftest: `RWH selftest_exit=0` + `RWH status=selftest_ok`
+  (`{"selftest":true,"passed":true,...,"media_keyframe":"received",
+  "media_packets":3}`).
+
+Protocol sha256 e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c
+UNCHANGED in both trees, re-verified at the merged head. The branch's
+own pre-merge verification entry (immediately below) is superseded
+only in its "NOT-MERGED" marker (updated to MERGED (FF)); its runner
+evidence at `dd16804` is confirmed by this re-verify at the merged
+head. PENDING (USER action, out of scope here): the LIVE E2E re-run
+post power-cycle (power-cycle reboot to restore D3D12, one-time WGC
+consent for the new image, human re-run at the console) — see
+`USER-ACTIONS.md` ("Re-run procedure").
+
 Last updated: 2026-12-04 (HI-BOX-ENC-FIX — H-MEDIA — branch
 `agent/H-MEDIA/HI-BOX-ENC-FIX`, base main @
 `f015c20c2715a248a54f34dd404d7bb101c6fef6` (== origin/main, clean
@@ -231,10 +270,13 @@ the PC console (start the new image AT THE CONSOLE, not over SSH —
 an SSH launch lands in session 0 with no capture and no prompt):
 see `USER-ACTIONS.md` (repo root, "Re-run procedure").
 
-**NOT-MERGED.** Commits a7c464d + dd16804 on branch
-`agent/H-MEDIA/HI-BOX-ENC-FIX` (pushed to origin, branch head
-dd168049047b67929dcbc1832f8a3c1806cc18cd); integration re-verify (full
-runner at the MERGED main SHA) pending.
+**MERGED (FF).** Commits a7c464d + dd16804 + this docs entry
+(6e7fef4) on branch `agent/H-MEDIA/HI-BOX-ENC-FIX` were
+fast-forward-merged to main @ `6e7fef44b4e60165379f99c3c4e121d43d64c4ef`
+on 2026-12-05 — see the integration record immediately above
+(re-verified at the exact merged head). This entry's pre-merge
+runner evidence at `dd16804` (quoted above) is confirmed by that
+re-verify.
 
 Last updated: 2026-12-04 (HI-BOX-CLOSEOUT — ORCH — branch
 `agent/ORCH/HI-BOX-closeout`, base main @
