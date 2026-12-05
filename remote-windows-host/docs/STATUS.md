@@ -2,10 +2,13 @@
 
 Last updated: 2026-12-05 (H-POWER — FR-08 first-power-request denial
 fix — branch `agent/H-POWER/SLEEP-FIX` @ code commit
-`38b5904e00d248721102fcdc7517587a3d05d8bd`; this docs entry is the
-branch head) — **NOT MERGED** (INTEGRATION child merges later). Pure
-host power-path fix; no protocol change, no new request kinds, client
-tree untouched.
+`38b5904e00d248721102fcdc7517587a3d05d8bd`) — **MERGED (FF) @
+`e04ff2ce6b3d50756477520694524f9d32650251`**: main fast-forwarded from
+`33c5bf430d2a7dbae73aa3111af7ce8ffb4315e1` to
+`e04ff2ce6b3d50756477520694524f9d32650251` — exact (merge-base == pre-merge
+main; zero conflicts; 8 files, +486/-45, host tree only). Pure
+host power-path fix; no protocol change, no new request kinds,
+client tree untouched.
 
 **Root cause (one line):**
 `win32/power/Win32PrivilegeChecker.cpp:38-61` read the
@@ -69,11 +72,48 @@ stash of the changes at main). Power subset (20 cases) run 20/20
 iterations, all `100% tests passed out of 20` (determinism).
 Client: `swift build` -> `Build complete!` (diff is host-only).
 Protocol sha256 `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
-byte-identical in both trees. Win32 adapter compilation + the new
-Windows smoke test = NOT RUN on macOS by design (the Windows runner
-runs them at integration on the merged SHA; expected 402 = 401
-baseline + 1 new). **The LIVE sleep re-run from the macOS client is
-a USER/E2E action post-merge** (this branch is unmerged).
+byte-identical in both trees (re-verified at the merged HEAD below).
+
+**INTEGRATION (2026-12-05) — re-verification at the exact branch HEAD
+`e04ff2ce6b3d50756477520694524f9d32650251` (clean tree, `git rev-parse`
+verified):**
+- macOS: `100% tests passed out of 362` (FULL ctest at the HEAD;
+  362 = 355 main baseline + 7 new); power subset `100% tests passed
+  out of 20` incl. all 7 new `PowerPrivilegeDecision.*` cases
+  (regression `FirstCallHeldButDisabledNowPasses` green); client
+  `swift build` -> `Build complete!` (diff is host-only).
+- Windows runner (`RWH sha=e04ff2ce6b3d50756477520694524f9d32650251`):
+  `RWH status=build_ok` (first MSVC compile of the restructured
+  `Win32PrivilegeChecker` + the new smoke test), `100% tests passed
+  out of 409` + `RWH ctest_exit=0` + `RWH status=tests_ok` (402
+  executed = 401 baseline + 1 new; the 7 by-design headless
+  session-0 live-capture skips are unchanged), `RWH
+  selftest_exit=0` + `RWH status=selftest_ok`. First live execution
+  of the new real-token guard: **`Win32PowerSmoke.FirstCallNotWronglyDenied`
+  = Passed** (NOT skipped — the runner's session token holds
+  SeShutdownPrivilege; both real calls passed, the denied-then-pass
+  regression signature is absent).
+- Protocol sha256
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  byte-identical in both trees at the HEAD (host-logic task, no
+  contract change).
+- Ownership adjudication (file-level via `git log --follow`; house
+  rule: file ownership wins over the AGENTS.md directory table):
+  `core/power_privilege.hpp`,
+  `win32/power/Win32PrivilegeChecker.{cpp,hpp}` and
+  `tests/win32_power_smoke_test.cpp` have an exclusive RW-H-015
+  (H-POWER, FR-08) power lineage — `c8e815776fbfa31d737ea768da7978678fec5929`
+  created the FR-08 power path incl. the smoke test,
+  `0d727051457397cc72714534b847663b2dc187c9` added the smoke-test
+  round 1; the new decision header + decision test file continue that
+  lineage. **Verdict: H-POWER owns these files** — the change is
+  in-ownership (the AGENTS.md core/ -> H-FOUND/H-NET table is
+  overridden at file level).
+- **Remaining verification: the LIVE sleep re-run (user or agent E2E
+  against the new staged image) — SLEEP was the user-reported broken
+  item 5 of the 2026-12-04 E2E; this entry does NOT claim
+  live-verified until that E2E shows
+  `action="sleep" state="accepted"` in the session.power audit line.**
 
 Last updated: 2026-12-05 (FR-12-CLOSE-APP integration — INTEGRATION —
 MERGED (FF) @ `255b06ae73a75a9f8ae9818270226fd2b87e75d5`: main
