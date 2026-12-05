@@ -1,5 +1,63 @@
 # Windows Host — STATUS
 
+Last updated: 2026-12-05 (FR-12-CLOSE-APP — CONTRACT half — CONTRACT —
+branch agent/CONTRACT/FR-12-CLOSE-APP @
+`4f89d8b5c854b2254faaaeaef95a13b2f8a8f289`, protocol change at
+`ecd881989c84b3ebca6e29340188bb2403f6bf47` — **NOT MERGED**).
+ADDITIVE protocol schema **0.1.0 -> 0.2.0** for FR-12 (graceful close
+of a launched app): new Envelope kinds `close_app` (client->host,
+request_id required) / `close_app_result` (host->client, echo) as
+oneof payload 29/30; new messages `CloseApp {app_id,
+application_session_id?}` and `CloseAppResult {app_id, ok, error_code,
+safe_message}` (app lifecycle family, after `AppStatus`). GRACEFUL-only
+in v1: the Host will post a normal close (WM_CLOSE) to the main window
+of a session ITSELF launched and tracks; the app decides how to quit
+(unsaved-data dialogs stay on the PC); **NO force-terminate field**
+(FR-12: the feature "does not force-terminate the application by
+default") — explicit force is documented as a FUTURE extension only.
+Security scoping (hard rule, spec section 11): launch-registry-only
+(`app_id` + optional `application_session_id`), never a generic process
+kill, no path/PID/window-handle/command in the message. Error codes
+(existing lower_snake style): `not_found`, `not_running`,
+`close_refused`, `close_failed`; success = `ok=true` + empty
+`error_code`; the existing `app_status` CLOSED sweep (heartbeat
+piggyback) remains the client's "app is gone" signal — no new signal.
+
+Files: `protocol/remote_windows.proto` (25 kind strings; additive only —
+no existing field numbers, kinds, or messages touched),
+`protocol/VERSION` 0.2.0 (MINOR = additive/ignorable per the
+protocol-change workflow), `protocol/test-vectors/invalid_unknown_kind.json`
+(description 23 -> 25 known kinds), `docs/PROTOCOL.md` (new section 11
+close_app spec + kind table/2/5/6/8 updates), and the client pinned
+snapshot via `tools/sync_protocol_from_host.sh`
+(PROVENANCE = `single-repo:ecd881989c84b3ebca6e29340188bb2403f6bf47`;
+`shasum -a 256 -c SHA256SUMS`: all 28 files OK). No NEW golden vectors
+in this change: both peers' codecs (Host `core/protocol_json.cpp`,
+Client `ProtocolCodec.swift`) do not know the new kinds yet and the
+shared golden set requires every "valid" vector to decode on BOTH
+trees — `close_app` vectors land with the codec follow-ups.
+
+New protocol sha256 (host canonical and client snapshot byte-identical,
+re-verified at this head):
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+(previous: `e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`).
+
+Verification at `4f89d8b5c854b2254faaaeaef95a13b2f8a8f289` (portable
+paths only): macOS host `cmake --build remote-windows-host/build -j`
+clean + ctest verbatim `100% tests passed out of 330` (330/330 = main
+baseline; the new kinds do not break existing tests). Client:
+`swift build` -> `Build complete!` (exit 0); `swift run
+RemoteWindowsAppTests` verbatim `TOTAL: 2366 checks across 26 suites,
+0 failure(s)` (main baseline). Win32 app targets: NOT RUN (macOS
+development host; the Windows runner happens at integration, on the
+merged SHA).
+
+Follow-up tasks (separate; MUST land before the feature is user-
+visible): Host handler (launch-registry check, WM_CLOSE posting, close
+wait, `close_app_result` emission) in core/app; client codec support
++ UI. Host core/app/win32 and client Swift logic are intentionally
+untouched in this CONTRACT change.
+
 Last updated: 2026-12-05 (HI-BOX-ENC-FIX integration — INTEGRATION —
 MERGED (FF) @ `6e7fef44b4e60165379f99c3c4e121d43d64c4ef`: main
 fast-forwarded from `f015c20c2715a248a54f34dd404d7bb101c6fef6` to
