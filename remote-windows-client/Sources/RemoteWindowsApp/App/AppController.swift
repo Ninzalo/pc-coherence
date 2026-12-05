@@ -357,13 +357,18 @@ final class AppController: NSObject, NSWindowDelegate,
     func showMainWindow() {
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 560, height: 560),
-            styleMask: [.titled, .closable, .miniaturizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         win.title = L10n.t("app.title")
         win.isReleasedWhenClosed = false
         win.delegate = self
+        // HI-BOX-CLIENT-FIXES (user E2E defect 2): the window is
+        // resizable again. The content column has a natural minimum
+        // width (the 520pt catalog table + the 20pt margins) — keep
+        // the window from resizing below it into a broken layout.
+        win.contentMinSize = NSSize(width: 560, height: 240)
 
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -471,12 +476,14 @@ final class AppController: NSObject, NSWindowDelegate,
 
         // Wrap the main content column in an NSScrollView (task
         // HI-BOX-UI-FIX, defect A): the full paired-state column exceeds
-        // the fixed 560pt content height (the headless UI trace measured
-        // ~919pt with 1 remembered host + an 84-entry catalog), and the
-        // window is deliberately NOT resizable — so without scrolling,
-        // the last arranged subviews (Keyboard Shortcuts + the
-        // Applications catalog, the ONLY launch_app path) render below
-        // the window bottom and are unreachable. The scroll view becomes
+        // the default 560pt content height (the headless UI trace measured
+        // ~919pt with 1 remembered host + an 84-entry catalog), so the
+        // scroller stays — the window is now resizable (HI-BOX-CLIENT-
+        // FIXES, user E2E defect 2, superseding the "deliberately NOT
+        // resizable" decision of HI-BOX-UI-FIX), and the wide single-
+        // line hint labels no longer drag the width (they wrap within
+        // the 520pt content column), so the default 560pt width holds.
+        // The scroll view becomes
         // the window content; the stack stays its document view with the
         // same 20pt margins. Hidden arranged subviews (Remote Window
         // Size, Shortcuts) still collapse the stack's intrinsic height
@@ -663,6 +670,14 @@ final class AppController: NSObject, NSWindowDelegate,
         let headerLabel = makeLabel(L10n.t("video.resize.title"), bold: true)
         let hintLabel = makeLabel(L10n.t("video.resize.hint"))
         hintLabel.textColor = .secondaryLabelColor
+        // HI-BOX-CLIENT-FIXES (user E2E defect 2): wrap the hint within
+        // the 520pt content column (measured ~932pt single-line at the
+        // system font — the 480pt bound is the file's established
+        // hint idiom, cf. the remembered-hosts hint) so its intrinsic
+        // size no longer drags the window wide.
+        hintLabel.lineBreakMode = .byWordWrapping
+        hintLabel.maximumNumberOfLines = 0
+        hintLabel.preferredMaxLayoutWidth = 480
         resizeButton = makeButton(L10n.t("video.resize.button"),
                                   action: #selector(resizeRemoteWindowAction))
         fullscreenButton = makeButton(L10n.t("video.fullscreen.button"),
@@ -697,6 +712,16 @@ final class AppController: NSObject, NSWindowDelegate,
         let headerLabel = makeLabel(L10n.t("video.fps.title"), bold: true)
         let hintLabel = makeLabel(L10n.t("video.fps.hint"))
         hintLabel.textColor = .secondaryLabelColor
+        // HI-BOX-CLIENT-FIXES (user E2E defect 2): the ~284-char hint
+        // is the single widest label in the column (measured ~1679pt
+        // single-line at the system font — 3.2× the 520pt content
+        // column) and was dragging the window wide: wrap it within the
+        // column (the file's established hint idiom, cf. the
+        // remembered-hosts hint — 480pt bound) so its intrinsic size
+        // no longer drags the window.
+        hintLabel.lineBreakMode = .byWordWrapping
+        hintLabel.maximumNumberOfLines = 0
+        hintLabel.preferredMaxLayoutWidth = 480
 
         // Global default row (applies to every presented window + to
         // windows presented afterwards — the model fans out).
@@ -2055,33 +2080,60 @@ final class AppController: NSObject, NSWindowDelegate,
         applyPresentationPlan()
     }
 
-    /// `window_remove` (control kind): discard the stream, erase the
-    /// window from the relationship graph, close its NSWindow
+    /// `window_remove` (control kind): tear down the window's
+    /// presentation (`teardownPresentation` — idempotent, so a repeat
+    /// `window_remove` for an already-torn-down window is a clean
+    /// no-op).
+    private func handleWindowRemove(_ remove: WindowRemove) {
+        teardownPresentation(windowID: remove.windowID)
+    }
+
+    /// Tear down a window's presentation: discard the stream, erase
+    /// the window from the relationship graph, close its NSWindow
     /// (idempotent), and re-apply the presentation plan — which
     /// releases the modality blocking on its parent and restores the
     /// parent's z-order and key state (Stage 3A: "restore the parent
-    /// window's normal interaction state"). It is also the AUTHORITATIVE
-    /// teardown for a pending source-side dismissal (task RW-C-008):
-    /// the presentation has been kept visible until this envelope
-    /// (window_action_result ok only confirmed acceptance).
-    private func handleWindowRemove(_ remove: WindowRemove) {
-        streamState?.remove(windowID: remove.windowID)
-        windowGraph.remove(windowID: remove.windowID)
-        // Authoritative dismissal teardown (task RW-C-008): clear the
-        // pending close/stop and the status line, if this window's.
-        dismissal.resolve(windowID: remove.windowID)
-        if statusWindowID == remove.windowID {
+    /// window's normal interaction state").
+    ///
+    /// Two callers:
+    /// 1. `window_remove` (control kind) — the AUTHORITATIVE teardown
+    ///    (for a pending AUXILIARY dismissal the presentation is kept
+    ///    visible until this envelope; task RW-C-008).
+    /// 2. `window_action_result` `ok` for a MAIN window's
+    ///    `stop_streaming` (HI-BOX-CLIENT-FIXES, user E2E defect 1):
+    ///    the host contract is stop-streaming-only — the PC window
+    ///    stays on the desktop and only its stream stops, so the
+    ///    `window_remove` that the auxiliary path waits for NEVER
+    ///    comes for a main window; per that contract ("only its
+    ///    stream stops, so the client tears down its presentation")
+    ///    the `ok` is the teardown signal.
+    ///
+    /// IDEMPOTENT by construction: every per-state removal below is
+    /// idempotent (documented on each — dict/lock removals, and
+    /// `NSWindow.close` on an already-closed window is a no-op), so a
+    /// second call for an already-torn-down window (e.g. a
+    /// `window_remove` that arrives AFTER an ok-triggered teardown
+    /// because the PC app was also closed via the catalog Close
+    /// column, FR-12) is a clean no-op, not a crash or double
+    /// removal.
+    private func teardownPresentation(windowID: String) {
+        streamState?.remove(windowID: windowID)
+        windowGraph.remove(windowID: windowID)
+        // Dismissal teardown (task RW-C-008): clear the pending
+        // close/stop and the status line, if this window's.
+        dismissal.resolve(windowID: windowID)
+        if statusWindowID == windowID {
             windowStatusLabel.stringValue = ""
             statusWindowID = nil
         }
-        surfaces.removeValue(forKey: remove.windowID)
+        surfaces.removeValue(forKey: windowID)
         // FR-04 (task RW-C-011): the window's full-screen state goes
         // with the window it describes.
-        fullScreenState.removeValue(forKey: remove.windowID)
+        fullScreenState.removeValue(forKey: windowID)
         // FR-06 (task RW-C-012): the window's frame-rate state (target
         // + policy + readout) goes with the window it describes.
-        frameRate.removeWindow(remove.windowID)
-        pipeline.remove(windowID: remove.windowID) // closes the NSWindow
+        frameRate.removeWindow(windowID)
+        pipeline.remove(windowID: windowID) // closes the NSWindow
         applyPresentationPlan()
         refreshVideoSizeUI()
         refreshFpsUI()
@@ -2178,10 +2230,18 @@ final class AppController: NSObject, NSWindowDelegate,
 
     /// Host `window_action_result` for a `window_action` this client
     /// sent (previously dropped by the `SignalingClient` `default:`
-    /// branch): apply the dismissal semantics (
-    /// `RemoteWindowDismissalCoordinator`) —
-    /// - `ok`: the Host accepted; the presentation STAYS visible until
-    ///   the authoritative `window_remove` (status line: pending);
+    /// branch): apply the dismissal semantics
+    /// (`RemoteWindowDismissalCoordinator`) —
+    /// - `ok` for a MAIN window's `stop_streaming` (HI-BOX-CLIENT-
+    ///   FIXES, user E2E defect 1): the host contract is
+    ///   stop-streaming-only — the PC window stays on the desktop, so
+    ///   the authoritative `window_remove` never follows; the `ok` is
+    ///   the teardown signal: the SAME teardown `window_remove` uses
+    ///   runs now (idempotent — a late `window_remove` is a clean
+    ///   no-op);
+    /// - `ok` for an AUXILIARY window's `request_close`: the Host
+    ///   accepted; the presentation STAYS visible until the
+    ///   authoritative `window_remove` (status line: pending);
     /// - `denied`/`failed` (e.g. `close_refused`, `close_failed`): the
     ///   presentation STAYS visible (the Host never force-closes —
     ///   RW-H-019 — so the remote window is still there) and the host's
@@ -2196,9 +2256,19 @@ final class AppController: NSObject, NSWindowDelegate,
             setWindowStatus(String(format: L10n.t("video.close.failed"), message),
                             for: failure.windowID)
             NSSound.beep()
-        } else if dismissal.isPending(result.windowID) {
-            setWindowStatus(L10n.t(pendingStatusKey(for: result.kind)),
-                            for: result.windowID)
+        } else {
+            // MAIN-window stop_streaming confirmed (ok): the host
+            // keeps the window on the desktop (stop-only contract),
+            // so no window_remove will follow — tear the presentation
+            // down NOW (the same idempotent path window_remove uses;
+            // a late window_remove is then a clean no-op).
+            for windowID in dismissal.takeTeardownWindowIDs() {
+                teardownPresentation(windowID: windowID)
+            }
+            if dismissal.isPending(result.windowID) {
+                setWindowStatus(L10n.t(pendingStatusKey(for: result.kind)),
+                                for: result.windowID)
+            }
         }
         refreshCloseButtons()
     }
@@ -2211,8 +2281,11 @@ final class AppController: NSObject, NSWindowDelegate,
     /// main request_close to stop_streaming, so the client sends that
     /// directly; the remote app keeps running, the client never
     /// silently terminates it) — and the presentation stays visible
-    /// until the Host confirms (window_action_result ok → the
-    /// authoritative window_remove). Returning `false` keeps the
+    /// until teardown: an AUXILIARY window waits for the
+    /// authoritative `window_remove`; a MAIN window is torn down by
+    /// the `stop_streaming` `ok` itself (the host's stop-only
+    /// contract — no `window_remove` follows it; HI-BOX-CLIENT-FIXES,
+    /// user E2E defect 1). Returning `false` keeps the
     /// window; the MAIN application window (and any non-video window)
     /// closes normally.
     func windowShouldClose(_ sender: NSWindow) -> Bool {

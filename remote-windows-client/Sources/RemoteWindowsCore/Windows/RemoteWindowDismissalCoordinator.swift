@@ -16,13 +16,27 @@ import Foundation
 ///   so the client sends that directly: the remote app keeps running,
 ///   the streaming stops — the client NEVER silently terminates the
 ///   app (and never sends a request_close for a main window).
-/// - KEEP VISIBLE UNTIL CONFIRMED: the presentation stays visible
-///   while a close is pending. A `window_action_result` with state
-///   `ok` only confirms the Host accepted; the AUTHORITATIVE teardown
-///   is the host's `window_remove` (the registry emits it when the
-///   window actually closes / the share stops, RW-H-017). The caller
-///   keeps the NSWindow up until `window_remove` arrives and then
-///   calls `resolve(windowID:)`.
+/// - KEEP VISIBLE UNTIL CONFIRMED:
+///   - AUXILIARY: the presentation stays visible while a close is
+///     pending. A `window_action_result` with state `ok` only
+///     confirms the Host accepted; the AUTHORITATIVE teardown is the
+///     host's `window_remove` (the registry emits it when the window
+///     actually closes, RW-H-017). The caller keeps the NSWindow up
+///     until `window_remove` arrives and then calls
+///     `resolve(windowID:)`.
+///   - MAIN (HI-BOX-CLIENT-FIXES, user E2E defect 1): `ok` IS the
+///     teardown signal. The Host's contract for a main window's
+///     close is STOP-STREAMING-ONLY — the PC window stays on the
+///     desktop and only its stream stops, so the registry's
+///     `window_remove` NEVER comes for it; per that contract the
+///     CLIENT tears down its presentation. An `ok` on a pending
+///     `stop_streaming` therefore clears the pending marker and
+///     queues the window for `takeTeardownWindowIDs()` (the caller
+///     runs the SAME teardown it runs for `window_remove`). Delivery
+///     is EXACTLY ONCE: a later `window_remove` (e.g. the PC app was
+///     also closed via the catalog Close column, FR-12) is removed
+///     by `resolve(windowID:)` — a clean no-op, never a double
+///     teardown.
 /// - FAILED close (`denied`/`failed`, e.g. `close_refused` /
 ///   `close_failed`): the pending request is cleared (the close
 ///   affordance works again) and the failure (host error code +
@@ -53,6 +67,12 @@ public final class RemoteWindowDismissalCoordinator {
     }
 
     private var pending: [String: RWWindowActionKind] = [:]
+    /// MAIN windows whose `stop_streaming` was confirmed `ok` and
+    /// whose teardown the caller has not yet drained
+    /// (`takeTeardownWindowIDs`). Delivered exactly once:
+    /// `resolve(windowID:)` (a later `window_remove`) and `reset()`
+    /// remove the entries.
+    private var teardowns: [String] = []
 
     public init() {}
 
@@ -76,20 +96,39 @@ public final class RemoteWindowDismissalCoordinator {
     }
 
     /// Apply a host `window_action_result` for a pending action.
-    /// - `ok`: the Host accepted — the pending marker STAYS (the
-    ///   presentation keeps waiting for the authoritative
-    ///   `window_remove`; the affordance stays disabled across the
-    ///   ok→remove gap). Returns `nil`.
-    /// - `denied`/`failed`: clears the pending request (the affordance
-    ///   works again) and returns the failure for the caller to report
-    ///   — the presentation stays visible.
+    /// - `ok` on a pending `request_close` (AUXILIARY): the Host
+    ///   accepted — the pending marker STAYS (the presentation keeps
+    ///   waiting for the authoritative `window_remove`; the
+    ///   affordance stays disabled across the ok→remove gap).
+    ///   Returns `nil`.
+    /// - `ok` on a pending `stop_streaming` (MAIN): the Host's
+    ///   contract is stop-streaming-only — the PC window stays on the
+    ///   desktop, so `window_remove` never follows. The `ok` IS the
+    ///   teardown signal: the pending marker is cleared and the
+    ///   window is queued for `takeTeardownWindowIDs()` (exactly
+    ///   once — a later `window_remove` is a clean no-op, removed by
+    ///   `resolve(windowID:)`). Returns `nil`.
+    /// - `denied`/`failed`: clears the pending request (the
+    ///   affordance works again) and returns the failure for the
+    ///   caller to report — the presentation stays visible.
     /// - A result for a window with NO pending action, or for a
     ///   different action kind, is an honest no-op (`nil`).
     @discardableResult
     public func applyResult(_ result: WindowActionResult) -> Failure? {
         guard let expected = pending[result.windowID],
               expected == result.kind else { return nil }
-        if result.state == .ok { return nil }
+        if result.state == .ok {
+            if expected == .stopStreaming {
+                // MAIN window: the ok is the teardown signal
+                // (stop-only host contract — the window stays on the
+                // desktop, so no window_remove will ever come).
+                pending[result.windowID] = nil
+                teardowns.append(result.windowID)
+            }
+            // AUXILIARY: the pending marker stays — the
+            // window_remove is the authoritative teardown.
+            return nil
+        }
         pending[result.windowID] = nil
         return Failure(windowID: result.windowID, kind: result.kind,
                        errorCode: result.errorCode,
@@ -97,14 +136,29 @@ public final class RemoteWindowDismissalCoordinator {
     }
 
     /// The authoritative teardown (`window_remove`, or a channel
-    /// reset): clear the pending marker (idempotent).
+    /// reset): clear the pending marker (idempotent) and drop any
+    /// queued MAIN-window teardown for the window — a
+    /// `window_remove` arriving AFTER an ok-triggered teardown (the
+    /// PC app was also closed, FR-12) is a clean no-op, never a
+    /// double teardown signal.
     public func resolve(windowID: String) {
         pending[windowID] = nil
+        teardowns.removeAll { $0 == windowID }
+    }
+
+    /// Drain the MAIN windows whose `stop_streaming` was confirmed
+    /// `ok` and not yet drained: the caller must run the SAME
+    /// teardown it runs for `window_remove` (close the presentation).
+    /// Delivery is exactly once.
+    public func takeTeardownWindowIDs() -> [String] {
+        defer { teardowns.removeAll() }
+        return teardowns
     }
 
     /// Disconnect / re-pairing: drop all pending state (the surfaces
     /// are torn down with the media channel anyway).
     public func reset() {
         pending.removeAll()
+        teardowns.removeAll()
     }
 }

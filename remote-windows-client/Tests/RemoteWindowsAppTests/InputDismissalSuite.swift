@@ -341,8 +341,11 @@ enum InputRoutingSuite {
 
 /// Model-level coverage of the client half of host RW-H-019 (safe
 /// close): the dismissal state machine (auxiliary → request_close,
-/// main → stop_streaming, keep visible until confirmed, failed close
-/// stays visible + reported) and the previously-dropped
+/// main → stop_streaming, auxiliary keeps visible until the
+/// authoritative window_remove, MAIN tears down on the stop_streaming
+/// `ok` itself — the stop-only host contract, HI-BOX-CLIENT-FIXES —
+/// with exactly-once idempotent teardown, failed close stays visible
+/// + reported) and the previously-dropped
 /// `window_action_result` routing through the real `SignalingClient`
 /// (fake transport, the same wiring the AppController applies — its
 /// NSWindow close-button interception is code-reviewed, headless).
@@ -509,7 +512,11 @@ enum WindowDismissalSuite {
             let ok = d.applyResult(WindowActionResult(
                 windowID: WindowFixtures.a, kind: .stopStreaming, state: .ok))
             harness.expect(ok == nil)
-            harness.expect(d.isPending(WindowFixtures.a))
+            // MAIN: the ok IS the teardown signal (stop-only host
+            // contract — no window_remove will follow): the pending
+            // marker is cleared and exactly one teardown is queued.
+            harness.expect(!d.isPending(WindowFixtures.a))
+            harness.expectEqual(d.takeTeardownWindowIDs(), [WindowFixtures.a])
         },
         .case("resetDropsAllPendingState") {
             let d = RemoteWindowDismissalCoordinator()
@@ -518,6 +525,110 @@ enum WindowDismissalSuite {
             d.reset()
             harness.expect(!d.isPending(WindowFixtures.a))
             harness.expect(!d.isPending(WindowFixtures.b))
+        },
+        .case("resetDropsQueuedMainTeardownsToo") {
+            let d = RemoteWindowDismissalCoordinator()
+            _ = d.beginClose(windowID: WindowFixtures.a, role: .main)
+            _ = d.applyResult(WindowActionResult(
+                windowID: WindowFixtures.a, kind: .stopStreaming, state: .ok))
+            harness.expectEqual(d.takeTeardownWindowIDs(), [WindowFixtures.a])
+            _ = d.beginClose(windowID: WindowFixtures.a, role: .main)
+            _ = d.applyResult(WindowActionResult(
+                windowID: WindowFixtures.a, kind: .stopStreaming, state: .ok))
+            // A disconnect / re-pairing drops the queued teardown with
+            // all pending state (the surfaces go with the media
+            // channel anyway — nothing may leak across the session).
+            d.reset()
+            harness.expect(!d.isPending(WindowFixtures.a))
+            harness.expectEqual(d.takeTeardownWindowIDs(), [String]())
+        },
+
+        // MARK: MAIN-window teardown on ok (HI-BOX-CLIENT-FIXES,
+        // user E2E defect 1: the host's main-window close contract is
+        // stop-streaming-only — the PC window stays on the desktop, so
+        // the authoritative window_remove never comes; the ok is the
+        // teardown signal)
+
+        .case("okOnMainStopStreamingIsTheTeardownSignalExactlyOnce") {
+            let d = RemoteWindowDismissalCoordinator()
+            _ = d.beginClose(windowID: WindowFixtures.a, role: .main)
+            let noFailure = d.applyResult(WindowActionResult(
+                windowID: WindowFixtures.a, kind: .stopStreaming, state: .ok))
+            harness.expect(noFailure == nil, "ok reports no failure")
+            harness.expect(!d.isPending(WindowFixtures.a),
+                           "pending cleared on ok (the affordance goes with the teardown)")
+            let torn = d.takeTeardownWindowIDs()
+            harness.expectEqual(torn, [WindowFixtures.a],
+                                "the teardown is signaled exactly once")
+            harness.expectEqual(d.takeTeardownWindowIDs(), [String](),
+                                "drained — no second delivery")
+        },
+        .case("okOnMainThenWindowRemoveIsIdempotentNoOp") {
+            let d = RemoteWindowDismissalCoordinator()
+            _ = d.beginClose(windowID: WindowFixtures.a, role: .main)
+            _ = d.applyResult(WindowActionResult(
+                windowID: WindowFixtures.a, kind: .stopStreaming, state: .ok))
+            harness.expectEqual(d.takeTeardownWindowIDs(), [WindowFixtures.a])
+            // The PC app was ALSO closed (the catalog Close column,
+            // FR-12) → the host emits window_remove for an already
+            // torn-down window: resolve() is a clean no-op (no crash,
+            // no double teardown signal).
+            d.resolve(windowID: WindowFixtures.a)
+            harness.expect(!d.isPending(WindowFixtures.a))
+            harness.expectEqual(d.takeTeardownWindowIDs(), [String](),
+                                "a late window_remove after the ok-triggered teardown is a no-op")
+            d.resolve(windowID: WindowFixtures.a) // repeat remove: still clean
+            harness.expect(!d.isPending(WindowFixtures.a))
+            harness.expectEqual(d.takeTeardownWindowIDs(), [String]())
+            // A stray result for the already-resolved window is an
+            // honest no-op (no pending → no re-teardown).
+            let stray = d.applyResult(WindowActionResult(
+                windowID: WindowFixtures.a, kind: .stopStreaming, state: .ok))
+            harness.expect(stray == nil)
+            harness.expectEqual(d.takeTeardownWindowIDs(), [String](),
+                                "no re-teardown for a stray result")
+        },
+        .case("okOnAuxiliaryStillWaitsForWindowRemoveUnchanged") {
+            let d = RemoteWindowDismissalCoordinator()
+            _ = d.beginClose(windowID: WindowFixtures.b, role: .dialog)
+            _ = d.applyResult(WindowActionResult(
+                windowID: WindowFixtures.b, kind: .requestClose, state: .ok))
+            harness.expectEqual(d.takeTeardownWindowIDs(), [String](),
+                                "an auxiliary ok alone does NOT tear down (behavior unchanged)")
+            harness.expect(d.isPending(WindowFixtures.b),
+                           "still pending after ok — visible until window_remove")
+            d.resolve(windowID: WindowFixtures.b) // the authoritative window_remove
+            harness.expect(!d.isPending(WindowFixtures.b))
+        },
+        .case("windowRemoveWithoutPriorCloseIsACleanNoOpAtTheModel") {
+            let d = RemoteWindowDismissalCoordinator()
+            // The PC window dies on its own: NO pending close. The
+            // resolve() (the window_remove path) must be clean and must
+            // not fabricate a teardown signal — the AppController tears
+            // the presentation down from the window_remove handler
+            // itself, not from the coordinator.
+            d.resolve(windowID: WindowFixtures.a)
+            harness.expect(!d.isPending(WindowFixtures.a))
+            harness.expectEqual(d.takeTeardownWindowIDs(), [String](),
+                                "no spurious teardown signal for a remove without a close")
+        },
+        .case("errorOnMainStopStreamingClearsPendingNoTeardown") {
+            let d = RemoteWindowDismissalCoordinator()
+            for state in [RWWindowActionResultState.failed,
+                          RWWindowActionResultState.denied] {
+                _ = d.beginClose(windowID: WindowFixtures.a, role: .main)
+                let failure = d.applyResult(WindowActionResult(
+                    windowID: WindowFixtures.a, kind: .stopStreaming,
+                    state: state, errorCode: "stream_stop_failed",
+                    safeMessage: "Stopping the stream failed"))
+                harness.expect(failure != nil, "\(state) is reported")
+                harness.expectEqual(failure?.kind, RWWindowActionKind.stopStreaming)
+                harness.expectEqual(failure?.errorCode, "stream_stop_failed")
+                harness.expect(!d.isPending(WindowFixtures.a),
+                               "\(state) clears the pending request (retry allowed)")
+                harness.expectEqual(d.takeTeardownWindowIDs(), [String](),
+                                    "\(state): the stream is untouched — NO teardown")
+            }
         },
 
         // MARK: window_action_result routing (previously dropped)
@@ -653,16 +764,37 @@ enum WindowDismissalSuite {
                                 "main close → stop_streaming")
             harness.expectEqual(s.client.state, SignalingState.paired,
                                 "the client session is unaffected (no terminate)")
-            // (2) The host stops the share → window_remove
-            //     (reason .share_stopped) tears the presentation down.
+            // (2) The host stops the share. The ok on the MAIN
+            //     stop_streaming IS the teardown signal (stop-only
+            //     host contract — the window stays on the desktop, so
+            //     the authoritative window_remove never follows): the
+            //     coordinator queues exactly one teardown; the
+            //     AppController runs the SAME teardown it runs for
+            //     window_remove (AppKit, code-reviewed headless).
             try s.transport.deliver(actionResult(
                 WindowFixtures.a, .stopStreaming, .ok,
                 requestID: s.transport.sentEnvelopes.last?.requestID ?? 1))
+            // The AppController's model half for this result (its
+            // AppKit teardown — teardownPresentation — is
+            // code-reviewed headless, like the failed-close lifecycle
+            // above applies its result manually):
+            _ = dismissal.applyResult(WindowActionResult(
+                windowID: WindowFixtures.a, kind: .stopStreaming, state: .ok))
+            harness.expectEqual(dismissal.takeTeardownWindowIDs(),
+                                [WindowFixtures.a],
+                                "the ok queues the MAIN teardown (exactly once)")
+            // (3) Regression: if a window_remove STILL arrives (the PC
+            //     app was also closed on its own / via the catalog
+            //     Close column, FR-12), the resolve is a clean no-op
+            //     (idempotent — no double teardown).
             try s.transport.deliver(Envelope(
                 kind: .windowRemove,
                 payload: .windowRemove(WindowRemove(
-                    windowID: WindowFixtures.a, reason: .shareStopped))))
+                    windowID: WindowFixtures.a, reason: .closed))))
             harness.expectEqual(graph.windowCount, 0)
+            harness.expect(!dismissal.isPending(WindowFixtures.a))
+            harness.expectEqual(dismissal.takeTeardownWindowIDs(), [String](),
+                                "the late window_remove re-signals nothing")
             harness.expectEqual(s.client.state, SignalingState.paired,
                                 "still paired after the stream stops")
         },
