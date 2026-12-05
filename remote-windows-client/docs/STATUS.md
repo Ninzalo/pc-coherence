@@ -284,6 +284,13 @@ procedure" section). The favorites UI (client-local; first use = star
 an app) is USER-VERIFIED in the live E2E of 2026-12-04 (user
 confirmation recorded 2026-12-05: the favorites star works as
 intended — see the "Implemented and verified" table below).
+**MERGED (FF) @ `02249801ae410ad8d734856cde14915c8e52f340`** (branch
+`agent/DOCS/HI-BOX-USER-CONFIRMS`, base main @
+`723d410f11bdb961111633ddb653bd50adf70099`; docs-only integration —
+no builds re-run per the docs-only house rule; baselines quoted from
+the `413ab9e…` record: host ctest 355/355, Windows runner
+build_ok/401/401/selftest_ok, client 2482/2482 (26 suites), protocol
+sha256 `48d844c6…`; this closing docs commit is the merge record).
 
 Last updated: 2026-12-04 (HI-BOX-FAV-01 C-FOUND — user-requested feature:
 "make a 'favorites' filter to the applications list (and add a button to
@@ -455,6 +462,13 @@ HI-BOX-VIDEO-FIX consent run (host tree, base main @ `45755796…` — the
 live WGC capture-share verification) and the HI-BOX-UI-FIX entry
 above (video-channel label + scroll reachability + catalog launch of
 Notepad).)
+**MERGED (FF) @ `02249801ae410ad8d734856cde14915c8e52f340`** (branch
+`agent/DOCS/HI-BOX-USER-CONFIRMS`, base main @
+`723d410f11bdb961111633ddb653bd50adf70099`; docs-only integration —
+no builds re-run per the docs-only house rule; baselines quoted from
+the `413ab9e…` record: host ctest 355/355, Windows runner
+build_ok/401/401/selftest_ok, client 2482/2482 (26 suites), protocol
+sha256 `48d844c6…`; this closing docs commit is the merge record).
 
 ---
 

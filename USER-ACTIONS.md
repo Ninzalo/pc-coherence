@@ -1,7 +1,8 @@
 # pc-coherence v0.1.0 — Human-Gated Acceptance Actions (USER-ACTIONS)
 
-**Current state (updated 2026-12-04, HI-BOX closeout).** main
-`82c450cd98e605a8ec99f8d8a80c755cd0bf017e` (== origin/main, clean
+**Current state (updated 2026-12-05, user-confirmation docs
+integration).** main
+`02249801ae410ad8d734856cde14915c8e52f340` (== origin/main, clean
 tree). This session's chain: `1ffe88ef2e8873db8b40a5bb2ed94bb55f671e3a`
 → `45755796c772914ea1bcc61857d8fdd4c7d68237` (HI-BOX-VIDEO-FIX merged
 to main @ `6b9e7dba0276f3de8edeced6f495a30ff389ad2f` + integration
@@ -67,11 +68,13 @@ The two prior blockers — the Applications catalog below the fold
 hidden-then-shown / static windows (video fix, merged) — are FIXED
 and MERGED. This single run now exercises the whole chain:
 
-1. **Power on DESKTOP-PC** (it is currently OFF — shut down
-   2026-12-04 at the user's request; no WoL is configured for this
-   PC, so a physical power-on is needed). Wait for the desktop (if
-   the wired link lost its IP, the on-logon `netfix_wired` task
-   restores it — Host `docs/TROUBLESHOOTING.md` §8).
+1. **POWER-CYCLE DESKTOP-PC** (the PC is currently ON — it served
+   the 2026-12-04/05 live E2E — but the D3D12 encoder is dead until
+   a physical power cycle: a soft shutdown/boot does NOT restore
+   it; no WoL is configured, so use the physical power button).
+   Wait for the desktop (if the wired link lost its IP, the
+   on-logon `netfix_wired` task restores it — Host
+   `docs/TROUBLESHOOTING.md` §8).
 2. **AT THE PC'S CONSOLE (the interactive user session — NOT over
    SSH): start the new host image:**
    `Start-Process "C:\rwh\release\6b9e7dba0276f3de8edeced6f495a30ff389ad2f\rwh-host.exe"`
@@ -336,12 +339,19 @@ and item 6 — second Mac — are independent.)
 
 ## PC state (as of this update)
 
-DESKTOP-PC is **OFF** — shut down on 2026-12-04 at the user's
-request ("turn off the pc") after the staged-artifact verification
-(exe sha256 `66f6aeca…` confirmed; the old image `dec3167d…`,
-running as PID 13856, died with the shutdown). The Mac mini stays
-ON. Full evidence (shutdown command + output, ssh-fail + ping
-verification, auto-start check) is in
+DESKTOP-PC is **ON** — powered back on after the 2026-12-04
+user-requested shutdown, it served the 2026-12-04/05 live E2E
+sessions (host.log 2026-12-04 08:40–18:29Z). The `rwh-host.exe`
+process is **NOT running** at the time of this writing — it exited
+after the 18:29Z session; the user relaunched it manually at the PC
+console for that run (there is NO auto-start). The next re-run
+starts with a full **POWER-CYCLE**: the D3D12 encoder is dead on
+this PC until a physical power cycle (a soft shutdown/boot does NOT
+restore it), then the console launch of the new staged image (re-run
+step 2) + the one-time WGC consent if prompted (step 9). The Mac
+mini stays ON. The 2026-12-04 shutdown event itself (shutdown
+command + output, ssh-fail + ping verification, auto-start check)
+remains recorded in
 `remote-windows-host/docs/STATUS.md` (top closeout entry).
 
 ---
