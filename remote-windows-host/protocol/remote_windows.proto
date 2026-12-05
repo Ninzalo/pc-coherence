@@ -222,6 +222,29 @@ message AppStatus {
   string application_session_id = 3;
 }
 
+// Graceful close of an app the Host itself launched and is tracking
+// (FR-12). The Host posts a normal close to the app's main window; the
+// application decides how to quit (e.g. unsaved-data dialogs stay on the
+// PC). This is NOT a generic process kill and carries no PID, path, or
+// command: `app_id` must be present in the Host's own launch registry.
+// v1 is graceful-only — no force-terminate (docs/PROTOCOL.md §11).
+message CloseApp {
+  string app_id = 1;
+  // Optional; disambiguates concurrent launches of the same app_id and
+  // guards against stale sessions (must match the tracked session).
+  string application_session_id = 2;
+}
+
+message CloseAppResult {
+  string app_id = 1;
+  bool ok = 2;
+  // Empty on success. close_app codes: not_found, not_running,
+  // close_refused, close_failed (docs/PROTOCOL.md §11).
+  string error_code = 3;
+  // User-safe description; never contains secrets, paths, or PIDs.
+  string safe_message = 4;
+}
+
 message WindowAnnounce {
   // UUID v4 assigned by the Host. Native HWND values are never transmitted
   // (Windows may reuse handles).
@@ -373,19 +396,20 @@ message Envelope {
   // 1 for all v0.x. Receivers MUST reject frames with a different major.
   uint32 schema_major = 1;
   uint32 schema_minor = 2;
-  // One of the 23 kind strings (lower_snake_case of the payload type):
+  // One of the 25 kind strings (lower_snake_case of the payload type):
   // hello, pairing_challenge, pairing_result, app_catalog_request,
   // app_catalog, app_catalog_changed, launch_app, launch_result, app_status,
   // window_announce, window_update, window_remove, input_event,
   // resize_request, resize_ack, window_action, window_action_result,
   // frame_rate_request, stream_status, system_power_request,
-  // system_power_result, heartbeat, performance_stats.
+  // system_power_result, heartbeat, performance_stats, close_app,
+  // close_app_result.
   string kind = 3;
   // Required on request messages (app_catalog_request, launch_app,
-  // resize_request, window_action, system_power_request,
+  // close_app, resize_request, window_action, system_power_request,
   // frame_rate_request) and MUST be echoed on the corresponding result
-  // (app_catalog, launch_result, resize_ack, window_action_result,
-  // system_power_result).
+  // (app_catalog, launch_result, close_app_result, resize_ack,
+  // window_action_result, system_power_result).
   optional uint32 request_id = 4;
   // Required, strictly increasing per sender connection on: input_event,
   // resize_request, window_action, system_power_request.
@@ -414,5 +438,7 @@ message Envelope {
     SystemPowerResult system_power_result = 26;
     Heartbeat heartbeat = 27;
     PerformanceStats performance_stats = 28;
+    CloseApp close_app = 29;
+    CloseAppResult close_app_result = 30;
   }
 }

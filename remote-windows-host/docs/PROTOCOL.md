@@ -1,7 +1,7 @@
-# Remote Windows — Control Protocol (v0.1.0)
+# Remote Windows — Control Protocol (v0.2.0)
 
 Canonical schema: `protocol/remote_windows.proto` (owner: CONTRACT role only).
-Version: `protocol/VERSION` = **0.1.0**.
+Version: `protocol/VERSION` = **0.2.0**.
 
 ## 1. Framing (v0.x)
 
@@ -28,6 +28,12 @@ Version: `protocol/VERSION` = **0.1.0**.
 - Handshake: both sides send `hello` first. If capabilities disagree, the
   session continues with the intersection.
 - Breaking changes bump MAJOR and require a compatibility note here.
+- Version history: **0.2.0** (additive) adds the `close_app` /
+  `close_app_result` kinds (§11, FR-12 graceful close of a launched app);
+  nothing else changed. Peers that predate 0.2.0 MUST ignore the new
+  kinds (§2 forward-compatibility rule). The on-wire `schema_minor`
+  carried in `Envelope` is informational (only `schema_major` is
+  enforced); each peer emits its own current minor.
 
 ## 3. Kinds and direction
 
@@ -56,6 +62,8 @@ Version: `protocol/VERSION` = **0.1.0**.
 | system_power_result | host→client | echo | – |
 | heartbeat | both | – | – |
 | performance_stats | host→client | – | – |
+| close_app | client→host | required | – |
+| close_app_result | host→client | echo | – |
 
 Sequence numbers are strictly increasing per sender per connection; the
 receiver drops (and counts) out-of-order or repeated sequences for
@@ -116,6 +124,7 @@ Kinds with mandatory content:
 - `launch_app` / `launch_result`: `app_id`; `launch_result.state` ≠
   `unspecified`; `application_session_id` present when state is
   `starting`/`started`/`window_detected`.
+- `close_app` / `close_app_result`: `app_id`; `close_app_result.ok`.
 - `window_announce`: `window_id`, `application_session_id`, `role` ≠
   `unspecified`, geometry present.
 - `window_update`: `window_id` plus at least one other field.
@@ -130,9 +139,10 @@ Kinds with mandatory content:
 
 Pre-pairing, the Host accepts only: `hello`, `pairing_challenge`,
 `pairing_result`, `app_catalog_request`, `app_catalog`,
-`app_catalog_changed`, `heartbeat`. Everything else (launch, input,
-resize, window actions, power, frame rate) is rejected with a typed result
-(`denied`, `error_code = "not_paired"`) until pairing succeeds. Power
+`app_catalog_changed`, `heartbeat`. Everything else (launch, app close,
+input, resize, window actions, power, frame rate) is rejected with a typed
+result (`denied`, `error_code = "not_paired"`) until pairing succeeds.
+Power
 commands additionally require the paired client to be authorized for
 power control.
 
@@ -164,13 +174,15 @@ power control.
 `window_not_found`, `window_busy`, `resize_rejected`, `power_privilege`,
 `power_not_allowed`, `rate_limited`, `protocol_mismatch`, `malformed_frame`,
 `sequence_gap`, `rate_limited_power_retry` (never sent; retry is
-forbidden — see §10).
+forbidden — see §10). `close_app` codes (defined in §11): `not_found`,
+`not_running`, `close_refused`, `close_failed`.
 
 ## 9. Media channel (H.264, dedicated TCP 47988)
 
-Normative spec for the ADR-0008 MVP media transport. This section does not
-change the v0.1.0 control schema (`protocol/VERSION` stays 0.1.0; the media
-channel adds no envelope kinds). All control and signaling stays on the paired
+Normative spec for the ADR-0008 MVP media transport. This section did not
+change the v0.1.0 control schema (the media channel adds no envelope
+kinds; `protocol/VERSION` later moved 0.1.0 → 0.2.0 for `close_app` only,
+see §11). All control and signaling stays on the paired
 control channel (TCP 47987); this channel carries video only.
 
 ### 9.1 Scope
@@ -300,3 +312,49 @@ Byte layout of one packet; all integers little-endian:
   PID, HWND, or shell expression.
 - Malformed frames are dropped and counted; they must not terminate the
   Host process.
+
+## 11. close_app — graceful close of a launched app (FR-12, schema 0.2.0)
+
+`close_app` (client→host, request) / `close_app_result` (host→client,
+echoes `request_id`) lets the macOS Client ask the Host to close an
+application **the Host itself launched and is tracking**.
+
+**Security scoping (hard rule).** `close_app` is NOT a generic process
+kill and NOT arbitrary command execution. The Host acts only on its own
+launch registry — the set of apps it launched and is currently tracking
+— addressed by `app_id` (and optionally `application_session_id`). The
+Client sends an `app_id` it received from the Host catalog; it can never
+send a path, process name, PID, window handle, or command string
+(§4, §10). Apps the Host did not launch are out of scope: closing them
+is not possible over this protocol.
+
+**Semantics (graceful close only in v1).**
+
+- The Host posts a normal close (WM_CLOSE) to the main window of the
+  tracked application session. The **application decides** how to quit;
+  unsaved-data or exit-confirmation dialogs stay on the PC for the user.
+- There is **no force-terminate in v1** — FR-12: the feature "does not
+  force-terminate the application by default". An explicit
+  force-terminate (a `force` flag or a separate kind) is a **FUTURE
+  extension**, deliberately not shipped: it would bypass the
+  unsaved-data protection above.
+- `application_session_id` (optional in the request) disambiguates
+  concurrent launches of the same `app_id` and guards against stale
+  sessions: when present it MUST match the session currently tracked for
+  that `app_id`.
+- After a successful close the Host's existing `app_status` sweep
+  (heartbeat piggyback, RW-H-008) reports `state = closed` for that
+  session — that existing signal is how the Client learns the app is
+  gone. No new signal is introduced; the Client MUST NOT wait for
+  anything else after `ok = true`.
+
+**Error codes** (`close_app_result`; `ok = true` ⇒ `error_code` empty):
+
+| error_code | meaning |
+|---|---|
+| `not_found` | no launch session for that `app_id` (unknown to the Host registry, or a session id that does not match the tracked session) |
+| `not_running` | the tracked session exists but is already closed |
+| `close_refused` | the app did not exit within the Host's close wait (e.g. a modal dialog is up on the PC); the app is still running |
+| `close_failed` | internal failure while performing the close |
+
+`safe_message` is user-safe only (no secrets, paths, PIDs, or internals).
