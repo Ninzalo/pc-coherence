@@ -1,5 +1,115 @@
 # macOS Client — STATUS
 
+## CURRENT STATE (2026-12-05, latest version — LATEST-VERSION-FINAL docs pass)
+
+main == origin/main == `7ce7ffcb00c8a6b452fe59418b785b991113e98b`
+(clean tree). This section is the single current-state reference for
+the client tree; the dated entries below remain the historical record.
+LIVE E2E for the current image is PENDING — see the pointer at the end
+of this section (no live behavior is claimed verified here).
+
+**2026-12-05 session — the 7 merges on main (each: branch head →
+integration record):**
+
+| # | Task (role) | Branch head (code + entry) | Integration record |
+|---|---|---|---|
+| 1 | HI-BOX-ENC-FIX (H-MEDIA) — D3D12/encoder start-failure diagnostics (per-call HRESULT), candidate fallback (AVC DX12 → QSV), file-log detail, started-but-dead encoder honesty | `6e7fef44b4e60165379f99c3c4e121d43d64c4ef` | `b8d64398507f46844d7ba8749c9d1a03c3f3ca9c` |
+| 2 | FR-12 CONTRACT — protocol schema 0.1.0 → 0.2.0 (`close_app`/`close_app_result`, kinds 29/30), snapshot synced | `b4a22a48e08c3518024e48f0dd3086732cf5b95a` | `193263b843ac3073d092cb9035a709af31f15d4b` |
+| 3 | FR-12 HOST (H-APPS) — `core/app_close_service`, graceful `WM_CLOSE`, launch-registry scoped, `IProcessWaiter` | `255b06ae73a75a9f8ae9818270226fd2b87e75d5` | `e8ffff474504927755d28848478db7cce7188d3a` |
+| 4 | FR-12 CLIENT (C-APPS) — `AppCloseModel`, Close column (2nd column), shared vectors | `413ab9eee26056813a13344682aa603ac69c4f26` | `723d410f11bdb961111633ddb653bd50adf70099` |
+| 5 | DOCS — favorites + shutdown user-confirmation docs (live E2E 2026-12-04/05) | `02249801ae410ad8d734856cde14915c8e52f340` | `33c5bf430d2a7dbae73aa3111af7ce8ffb4315e1` |
+| 6 | SLEEP FIX (H-POWER) — first-power-request wrong denial (privilege checker misread the PRE-call state); portable `core/power_privilege_decision.hpp` + 7 tests | `e04ff2ce6b3d50756477520694524f9d32650251` | `e5c6cf36fd532918b91b40d591bb3298a85d7ee9` |
+| 7 | HI-BOX CLIENT FIXES (C-WINDOWS) — close-button teardown-on-ok for MAIN video windows (idempotent); `.resizable` + contentMinSize 560×240 + wrapping fps/resize hints | `a14328390c269df04db71ac6252581fe6a50c905` (code; branch head `12e196a2e94fb9d19ce3e34941b0717d56ec4e82`) | `7ce7ffcb00c8a6b452fe59418b785b991113e98b` (= current main) |
+
+Every SHA in the table resolves via
+`git rev-parse --verify <sha>^{commit}` at main.
+
+**Final verified baselines (this session):**
+- macOS Client: **2515/2515** checks (26 suites) at
+  `a14328390c269df04db71ac6252581fe6a50c905` (re-verified at branch
+  head `12e196a2e94fb9d19ce3e34941b0717d56ec4e82`; the docs-only
+  `7ce7ffcb00c8a6b452fe59418b785b991113e98b` on top touches no client
+  source, so the baseline carries to main) + full clean `swift build
+  -c release` exit 0 (all targets).
+- Host baselines cited from the host records (client-only commits on
+  top ⇒ no host re-run): macOS ctest **362/362** + Windows runner
+  build_ok / **409 reported, 402 executed** (7 by-design session-0
+  skips) / selftest_ok at
+  `e04ff2ce6b3d50756477520694524f9d32650251`.
+
+**Protocol: schema 0.2.0** (v0.1.0 → v0.2.0 at merge #2 — FR-12
+`close_app`/`close_app_result`, kinds 29/30, additive only). Pinned
+snapshot sha256 (byte-identical to the host canonical, re-verified
+2026-12-05 at main):
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`.
+Golden vectors: the 25-vector bundle (16 valid + 9 invalid) required
+by the shared-vector suites on BOTH trees, plus 2 media vectors; the
+snapshot `shasum -a 256 -c SHA256SUMS` → 30/30 OK.
+
+**Feature state (current, client side):**
+- **close-app (FR-12) — the catalog's Close column (2nd column).**
+  Paired-only `closeApp` request; `close_app_result` ok ⇒ the row
+  enters `closing` and the `app_status` CLOSED sweep flips it to idle
+  (the "app is gone" signal — no new signal). GRACEFUL-ONLY semantics
+  (host posts a normal `WM_CLOSE`; the app may show its own
+  unsaved-data dialog AT THE PC; **NO force-terminate** in v1;
+  launch-registry scoped on the host). Unpaired → `not_paired`.
+- **Close button (MAIN video window).** On `stop_streaming` ok for a
+  MAIN window the client clears the pending marker and queues EXACTLY
+  ONE teardown (drain-once; `window_remove` stays authoritative for
+  AUXILIARY windows; a late `window_remove` after the ok-triggered
+  teardown is an idempotent no-op, never a double teardown).
+- **Resizable window + wrapping hints.** The main window is
+  `.resizable` with contentMinSize 560×240; the fps/resize hint labels
+  wrap within the column (the fps hint no longer drags the window
+  wide); the L10n strings are unchanged.
+- **Favorites.** Client-local, per host: star column + Favorites
+  filter (favorites ∩ search) — user-verified 2026-12-05.
+- **Power UI (sleep / shutdown).** Typed request behind the
+  confirmation dialog that names the PC; SLEEP expected
+  `state="accepted"` (the host first-call `privilege_denied` bug is
+  fixed at `e04ff2ce6b3d50756477520694524f9d32650251` — live-verified
+  on the Windows runner by
+  `Win32PowerSmoke.FirstCallNotWronglyDenied` = Passed); SHUTDOWN
+  shows a **10-SECOND CANCELABLE DIALOG at the PC console — DO NOT
+  cancel** (it completes on its own).
+
+**Staged artifacts (packaged 2026-12-05, self-verified):**
+- **macOS client (THIS image):**
+  `remote-windows-client/dist/RemoteWindows.app` — rebuilt from main
+  `7ce7ffcb00c8a6b452fe59418b785b991113e98b` (release, ad-hoc signed,
+  `codesign --verify --strict` clean); STABLE identifier = inner
+  binary `Contents/MacOS/RemoteWindowsApp` sha256
+  `c2688605e59f9be7693f3a6bbb169efd87d9324f15ee7ca73e7c57377a45c24e`;
+  zip `RemoteWindows-7ce7ffcb00c8a6b452fe59418b785b991113e98b.app.zip`
+  sha256
+  `0fb6d5ac24984a3a203398469febb6f8efc732c5ecebafdba558953ea5a5ec42`
+  (NOT byte-reproducible across re-archives — embedded mtime; the
+  inner-binary hash is canonical).
+- **Windows host exe (paired image, same session):**
+  `C:\rwh\release\e04ff2ce6b3d50756477520694524f9d32650251\rwh-host.exe`,
+  sha256 `d3c81209c23641b737881ed313c89d06deae61c66040ced000a3fbebfbe902a3`
+  (3,149,824 bytes; the runner-verified build — staged by the runner's
+  `package`, no rebuild; re-verified on the PC 2026-12-05 via
+  `Get-FileHash`).
+
+**LIVE E2E: PENDING (queued, NOT verified).** The re-run procedure is
+in `USER-ACTIONS.md` (repo root) — single source of truth: PHYSICAL
+power-cycle FIRST (D3D12 recovery — soft power-off does not restore
+it; no WoL), console launch of the staged exe, firewall, WGC (MAY
+prompt), pairing from the PC tray, then the E2E checklist (video on
+UGREEN NAS / NVIDIA App / Clash Verge with host.log + fps signals,
+close button, close-app via the Close column, resizable window,
+favorites, sleep LAST, shutdown with the 10 s cancelable dialog — DO
+NOT cancel), PC ends OFF. Until it runs: no live video / close button
+/ close-app / sleep / shutdown behavior is claimed live-verified
+(evidence on hand: 2515/2515 unit baseline + the host runner
+baselines above; the user verified favorites + the 10 s cancelable
+shutdown dialog live on 2026-12-04/05 — that shutdown was CANCELLED
+and did not complete).
+
+---
+
 Last updated: 2026-12-05 (HI-BOX-CLIENT-FIXES C-WINDOWS — two
 user-reported E2E client defects — **MERGED (FF) @
 `12e196a2e94fb9d19ce3e34941b0717d56ec4e82`**: branch

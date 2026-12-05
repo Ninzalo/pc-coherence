@@ -208,3 +208,47 @@ fallback when the cable is out). If the PC is still unreachable after
 boot, check that log + `ipconfig /all` next time it is reachable, and
 run the task manually (`schtasks /Run /TN netfix_wired`) to confirm it
 works. "Wi-Fi 2"/"Wi-Fi 3" are phantom adapters — never target them.
+
+## 9. No video on EVERY window: `d3d12_unavailable` / `capture.share_failed` internal_error
+
+**Symptom.** Every launched app's window fails with
+`capture.share_failed reason="internal_error"` and zero frames. The
+pipeline starts the encoder FIRST (before the capture/consent gate), so
+WGC consent is never even reached in this state; host.log shows a WARN
+`capture.encoder_start_failed` line immediately preceding each
+`capture.share_failed`.
+
+**Cause (DESKTOP-PC, measured 2026-12-04).** D3D12 device creation
+fails after a soft reboot — `D3D12CreateDevice` returns
+`0x80004002` (E_FAIL) while the GPU/driver report healthy (RTX 5080,
+Win11 26H2, driver 621.47; no TDR, no pending reboot, d3d12.dll
+present); the post-reboot MFT-activation state is also unstable. The
+candidate fallback (HI-BOX-ENC-FIX) then tries Intel Quick Sync, which
+on this PC negotiates and starts but produces zero frames (dead
+NO_SAMPLE state) — so the session runs on a started-but-dead encoder
+until D3D12 is restored. There is NO CPU software H.264 encoder in
+v0.1.0.
+
+**Remedy: a PHYSICAL POWER-CYCLE of the PC.** A soft shutdown/boot does
+NOT restore D3D12 (established by the 2026-12-04 finding: after the
+soft reboot the encoder stayed dead, and the 2026-12-04/05 live
+session on the soft-booted PC failed on every launched app). No WoL is
+configured on this PC (user declined) — use the physical power
+button. The host has NO auto-start: after the cycle, launch the staged
+image at the console (USER-ACTIONS.md re-run steps (a)–(b)).
+
+**Diagnostics (HI-BOX-ENC-FIX — a run is now fully diagnosable from
+host.log alone).** Every D3D12-setup step reports the failing call +
+HRESULT: `d3d12_create_device_failed 0x%08X`,
+`dxgi_device_manager_failed 0x%08X`, `dxgi_reset_device_failed
+0x%08X` (bare `d3d12_unavailable` is kept only for the
+truly-ambiguous case: no manager AND no captured HRESULT). The detail
+reaches the FILE log via the WARN `capture.encoder_start_failed` line
+(e.g. `avc_dx12: d3d12_create_device_failed 0x80004002; qsv:
+start_of_stream=0x...`) immediately preceding `capture.share_failed`;
+stderr carries the `selected=` / `adopt failed candidate= detail=`
+adopt lines. Mid-stream encoder errors log as WARN
+`capture.encoded_error` (a session running on a started-but-dead
+encoder shows e.g. `reason="mft_error_00000000"` instead of silence).
+To triage: grep `share_failed` in host.log → the preceding
+`encoder_start_failed` carries the per-candidate detail.

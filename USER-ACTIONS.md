@@ -1,151 +1,235 @@
-# pc-coherence v0.1.0 — Human-Gated Acceptance Actions (USER-ACTIONS)
+# pc-coherence — Human-Gated Acceptance Actions (USER-ACTIONS)
 
-**Current state (updated 2026-12-05, user-confirmation docs
-integration).** main
-`02249801ae410ad8d734856cde14915c8e52f340` (== origin/main, clean
-tree). This session's chain: `1ffe88ef2e8873db8b40a5bb2ed94bb55f671e3a`
-→ `45755796c772914ea1bcc61857d8fdd4c7d68237` (HI-BOX-VIDEO-FIX merged
-to main @ `6b9e7dba0276f3de8edeced6f495a30ff389ad2f` + integration
-record) → `82c450cd98e605a8ec99f8d8a80c755cd0bf017e` (HI-BOX-FAV-01
-merged @ `a0bdc1dbcb14603eb0cdbc40a3703849b34f24c4` + integration
-record). The 2026-12-03 state recorded in the previous revision of
-this file (main `66ec87a…`, baselines 317/2317, host exe
-`dec3167d…`, client `b99a9f51…`) is SUPERSEDED by this section; the
-per-item history in this file and the dated entries in the trees'
-`docs/STATUS.md` remain the historical record.
+**Current state (updated 2026-12-05, LATEST-VERSION-FINAL docs pass).**
+main `7ce7ffcb00c8a6b452fe59418b785b991113e98b` (== origin/main, clean
+tree). The 2026-12-05 session merged 7 tasks (table below); this
+file's "Re-run procedure" is the SINGLE SOURCE OF TRUTH for the re-run
+against the NEW staged image (host exe sha256
+`d3c81209c23641b737881ed313c89d06deae61c66040ced000a3fbebfbe902a3`,
+client inner binary sha256
+`c2688605e59f9be7693f3a6bbb169efd87d9324f15ee7ca73e7c57377a45c24e`).
+The state recorded in the previous revision of this file (main
+`02249801ae410ad8d734856cde14915c8e52f340` / `33c5bf430d2a7dbae73aa3111af7ce8ffb4315e1`,
+baselines 322/2366, host exe sha256
+`66f6aecab21bfcff27a889ed88494aad2f1f41918926fbe090e66ff8127d34be`,
+client binary sha256
+`0b921911d7952538ffbf160becb485c72e141383ef44ae62feeda96be24ba80b`,
+protocol sha256
+`e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`)
+is SUPERSEDED by this section; the per-item history in this file and
+the dated entries in the trees' `docs/STATUS.md` remain the historical
+record.
+
+## 2026-12-05 session — merges on main (branch head → integration record)
+
+| # | Task (role) | Branch head (code + entry) | Integration record |
+|---|---|---|---|
+| 1 | HI-BOX-ENC-FIX (H-MEDIA) — D3D12/encoder start-failure diagnostics (per-call HRESULT), candidate fallback (AVC DX12 → QSV), file-log detail, started-but-dead encoder honesty | `6e7fef44b4e60165379f99c3c4e121d43d64c4ef` | `b8d64398507f46844d7ba8749c9d1a03c3f3ca9c` |
+| 2 | FR-12 CONTRACT — protocol schema 0.1.0 → 0.2.0 (`close_app`/`close_app_result`, kinds 29/30), snapshot synced | `b4a22a48e08c3518024e48f0dd3086732cf5b95a` | `193263b843ac3073d092cb9035a709af31f15d4b` |
+| 3 | FR-12 HOST — `core/app_close_service`, graceful `WM_CLOSE`, launch-registry scoped, `IProcessWaiter` | `255b06ae73a75a9f8ae9818270226fd2b87e75d5` | `e8ffff474504927755d28848478db7cce7188d3a` |
+| 4 | FR-12 CLIENT — `AppCloseModel`, Close column (2nd column), shared vectors (client tree) | `413ab9eee26056813a13344682aa603ac69c4f26` | `723d410f11bdb961111633ddb653bd50adf70099` |
+| 5 | DOCS — favorites + shutdown user-confirmation docs (live E2E 2026-12-04/05) | `02249801ae410ad8d734856cde14915c8e52f340` | `33c5bf430d2a7dbae73aa3111af7ce8ffb4315e1` |
+| 6 | SLEEP FIX (H-POWER) — first-power-request wrong denial (pre-call-state misread); portable `core/power_privilege_decision.hpp` + 7 tests | `e04ff2ce6b3d50756477520694524f9d32650251` | `e5c6cf36fd532918b91b40d591bb3298a85d7ee9` |
+| 7 | HI-BOX CLIENT FIXES (C-WINDOWS) — close-button teardown-on-ok for MAIN video windows (idempotent); `.resizable` + contentMinSize 560×240 + wrapping fps/resize hints (client tree) | `a14328390c269df04db71ac6252581fe6a50c905` (code; branch head `12e196a2e94fb9d19ce3e34941b0717d56ec4e82`) | `7ce7ffcb00c8a6b452fe59418b785b991113e98b` (= current main) |
+
+Every SHA in the table resolves via
+`git rev-parse --verify <sha>^{commit}` at main.
 
 Verified baselines at current main:
 
-- Windows Host, macOS-portable core: **322/322** ctest (317 baseline
-  + 5 video-fix tests).
-- Windows Host, Windows runner (DESKTOP-PC): **368/368** + `selftest`
-  passed (full allow-listed `build` → `unit-tests` → `selftest` →
-  `package` at the merged video-fix SHA
-  `6b9e7dba0276f3de8edeced6f495a30ff389ad2f`).
-- macOS Client: **2366/2366** checks (26 suites; 2317 + 49 favorites)
-  + full clean `swift build -c release` exit 0 + loopback probe
-  60/0/0.
-- Canonical protocol sha256
-  `e1875235490e50dd0354229e42e441cb2b044f318492f7578ee3e7c3ba92c57c`
-  unchanged (both trees).
+- Windows Host, macOS-portable core: **362/362** ctest (verified at
+  `e04ff2ce6b3d50756477520694524f9d32650251`; every commit on top is
+  docs-only and touches no host file).
+- Windows Host, Windows runner (DESKTOP-PC) at
+  `e04ff2ce6b3d50756477520694524f9d32650251`: `RWH status=build_ok`,
+  ctest **409 reported / 402 executed** (the 7 = by-design session-0
+  live-capture skips) / `RWH status=tests_ok`, `RWH selftest_exit=0` /
+  `RWH status=selftest_ok`.
+- macOS Client (at `a14328390c269df04db71ac6252581fe6a50c905`,
+  docs-only `7ce7ffcb00c8a6b452fe59418b785b991113e98b` on top):
+  **2515/2515** checks (26 suites) + full clean `swift build -c
+  release` exit 0.
+- Protocol schema **0.2.0**: sha256
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  byte-identical in both trees (re-verified 2026-12-05 at main);
+  golden vectors: the 25-vector bundle (16 valid + 9 invalid
+  top-level envelope vectors) exercised by the host's golden-vector
+  suite, plus 2 media vectors in `test-vectors/media/`; the client
+  pinned snapshot `shasum -a 256 -c SHA256SUMS` → **30/30 OK**.
 
 Current artifacts (these are THE current-state references — they
 replace every older artifact hash in this file):
 
-- **Windows Host (NEW image, carries the video fix):**
-  `C:\rwh\release\6b9e7dba0276f3de8edeced6f495a30ff389ad2f\rwh-host.exe`,
+- **Windows Host (NEW image — carries the ENC-FIX, FR-12 host and
+  sleep fix):**
+  `C:\rwh\release\e04ff2ce6b3d50756477520694524f9d32650251\rwh-host.exe`,
   sha256
-  `66f6aecab21bfcff27a889ed88494aad2f1f41918926fbe090e66ff8127d34be`
-  (verified on disk 2026-12-04; the `94a9d979baae99e6a7412125205541a1b1a0b199`
-  staging dir holds a code-identical image). The OLD image
-  `dec3167d921ef29ff9d5df5213133564e0ca542f67b6aa5a70a32636e43778d6`
-  (staged under `C:\rwh\release\29a7a07…`) is no longer the release
-  artifact — it is what the PC was running until the 2026-12-04
-  shutdown.
-- **macOS Client:** `remote-windows-client/dist/RemoteWindows.app` —
-  product binary `Contents/MacOS/RemoteWindowsApp` sha256
-  `0b921911d7952538ffbf160becb485c72e141383ef44ae62feeda96be24ba80b`
-  (ad-hoc signed, `codesign --verify --strict` clean);
-  `dist/RemoteWindows-82c450cd98e605a8ec99f8d8a80c755cd0bf017e.app.zip`
+  `d3c81209c23641b737881ed313c89d06deae61c66040ced000a3fbebfbe902a3`
+  (3,149,824 bytes; verified on the PC 2026-12-05 via `Get-FileHash`;
+  the runner-verified `e04ff2ce`-era build — the runner's `package`
+  stages `C:\rwh\build\rwh-host.exe` + 4 checkout docs, no rebuild).
+  Staged doc copies (Windows CRLF — their hashes differ from the
+  Mac-tree hashes, expected; the repo tree is authoritative):
+  `README.md` sha256
+  `29088ef8d50dd7553a3cb99380d8b04b89bab8998c7be3501411068f85ec9dbf`,
+  `RELEASE_NOTES.md` sha256
+  `b5c72090dc28ee927596cde5c379fb6d784f5836d497558676c07273dc3f8dfc`,
+  `SECURITY.md` sha256
+  `4bcf739ca7790215f4d46e03e430143057efe39a28891e6395996a21ada3dbcf`,
+  `TROUBLESHOOTING.md` sha256
+  `3dac1ba85f52271e7b846bdbef2c39ca3620c310404a7efb2bd7d7c29b4c76f6`.
+- **macOS Client:**
+  `remote-windows-client/dist/RemoteWindows.app` — rebuilt from main
+  `7ce7ffcb00c8a6b452fe59418b785b991113e98b` (release, ad-hoc signed,
+  `codesign --verify --strict` clean); the STABLE identifier is the
+  inner binary `Contents/MacOS/RemoteWindowsApp` sha256
+  `c2688605e59f9be7693f3a6bbb169efd87d9324f15ee7ca73e7c57377a45c24e`;
+  `dist/RemoteWindows-7ce7ffcb00c8a6b452fe59418b785b991113e98b.app.zip`
   sha256
-  `91e4954ece457fee307da0d8bc0737a3b9e4460a241ccc120c6a4f24f3c711cf`
-  (the zip hash is not reproducible across archive re-creations — the
-  per-file manifest in
-  `remote-windows-client/docs/RELEASE_NOTES.md` is canonical).
+  `0fb6d5ac24984a3a203398469febb6f8efc732c5ecebafdba558953ea5a5ec42`
+  (the zip is NOT byte-reproducible across re-archives — embedded
+  mtime; the inner-binary hash is canonical).
 
 Everything below requires a HUMAN at a physical machine: the agent
 cannot answer the WGC consent prompt (session-0-incompatible), cannot
-see pixels on a display, and cannot trigger real power/display-state
-transitions. **Until the re-run below is done, v0.1.0 is
-"agent-verified, human-unconfirmed on real hardware."**
+see pixels on a display, cannot read the PC tray, and cannot trigger
+real power/display-state transitions. **Until the re-run below is
+done, the current version is "agent-verified, human-unconfirmed on
+this image."**
 
 ---
 
-## Re-run procedure (the one human run that satisfies items 1, 3, 5)
+## Re-run procedure (SINGLE SOURCE OF TRUTH — the e04ff2ce image)
 
-The two prior blockers — the Applications catalog below the fold
-(UI fix, merged) and the host never starting capture for
-hidden-then-shown / static windows (video fix, merged) — are FIXED
-and MERGED. This single run now exercises the whole chain:
+Execution order: (a)–(f) are setup, (g) is the E2E checklist, (h) is
+the end state. **[H] = human console step** (physical PC),
+**[A] = agent-executable** (Mac-side UI + log verification).
 
-1. **POWER-CYCLE DESKTOP-PC** (the PC is currently ON — it served
-   the 2026-12-04/05 live E2E — but the D3D12 encoder is dead until
-   a physical power cycle: a soft shutdown/boot does NOT restore
-   it; no WoL is configured, so use the physical power button).
-   Wait for the desktop (if the wired link lost its IP, the
-   on-logon `netfix_wired` task restores it — Host
-   `docs/TROUBLESHOOTING.md` §8).
-2. **AT THE PC'S CONSOLE (the interactive user session — NOT over
-   SSH): start the new host image:**
-   `Start-Process "C:\rwh\release\6b9e7dba0276f3de8edeced6f495a30ff389ad2f\rwh-host.exe"`
-   The console is REQUIRED: the WGC consent grant (step 9) can only
-   be completed in the interactive session — session 0 (sshd) cannot
-   answer the prompt. There is NO auto-start mechanism on the PC —
-   this manual command is how the host starts (after any reboot,
-   nothing restarts it). Verify you launched the right image:
-   `Get-FileHash` on the exe → `66f6aeca…` (above).
-3. **Wait for the tray icon** in the notification area; the host
-   listens on TCP 47987 (signaling/control) + 47988 (media).
-4. **On the Mac mini:** open
-   `remote-windows-client/dist/RemoteWindows.app` (current binary
-   `0b921911…`, above) and click **Connect** on the remembered
-   `DESKTOP-PC` row.
-5. **Open the host's tray menu → "Show pairing code…"** — a FRESH
-   6-digit code appears on the PC screen (a new host process = a new
-   pairing epoch; codes are single-use, 300 s TTL, 3 failed attempts
-   → 60 s lockout — Host `docs/TROUBLESHOOTING.md` §3).
-6. **Enter the code on the Mac.** → `Connection: Paired`,
-   `Video channel: open` (the label now refreshes when the channel
-   opens — UI fix).
-7. **Scroll to the Applications section** (the main window content
-   scrolls now — UI fix). The search field, the **Favorites**
-   filter, and the **star column** are present (verified
-   2026-12-04/05 — see client STATUS.md features list). Optional:
-   star an app (client-local favorite, per host — first use = add an
-   app via the star button).
-8. **Pick an app — UGREEN NAS recommended** (it is in the catalog
-   and its window tracking was verified working in the 2026-12-03/04
-   run) → **Launch**.
-9. **THE WGC CONSENT PROMPT APPEARS ON THE PC** (first capture for
-   this image — consent is per-image and was never granted for ANY
-   image: the
-   HKCU\...\CapabilityAccessManager\ConsentStore\appCapture registry
-   key does not exist). **Click Allow (one-time).**
-10. **The app's window video appears on the Mac** (hidden-then-shown
-    windows now get shared; static windows now emit frames at the
-    target rate — video fix).
-11. **Type into the app from the Mac** (input round-trip: click the
-    remote window, type a test string).
+1. **(a) [H] PHYSICAL POWER-CYCLE DESKTOP-PC** — MANDATORY FIRST STEP.
+   D3D12 on this PC is restored ONLY by a physical power cycle: the
+   encoder has been dead since the 2026-12-04 SOFT shutdown/boot
+   (`D3D12CreateDevice` fails `0x80004002` while the GPU/driver report
+   healthy — the 2026-12-04 finding; the 2026-12-04/05 live session ran
+   on a soft-booted PC and EVERY launched app failed with
+   `capture.share_failed reason="internal_error"`, zero frames). A soft
+   power-off/boot does NOT restore it; there is NO WoL on this PC (user
+   declined), so use the physical power button. Wait for the desktop
+   (if the wired link lost its IP, the on-logon `netfix_wired` task
+   restores it — Host `docs/TROUBLESHOOTING.md` §8; the D3D12 remedy
+   itself is §9).
+2. **(b) [H] AT THE PC'S CONSOLE (the interactive user session — NOT
+   over SSH): launch the NEW host image:**
+   `Start-Process "C:\rwh\release\e04ff2ce6b3d50756477520694524f9d32650251\rwh-host.exe"`.
+   Verify you launched the right image:
+   `Get-FileHash C:\rwh\release\e04ff2ce6b3d50756477520694524f9d32650251\rwh-host.exe -Algorithm SHA256`
+   → `D3C81209C23641B737881ED313C89D06DEAE61C66040CED000A3FBEBFBE902A3`
+   (3,149,824 bytes). The console is REQUIRED: the WGC consent prompt
+   (step d) can only be answered in the interactive session (session 0
+   cannot), and the host has NO auto-start — after a reboot, nothing
+   restarts it.
+3. **(c) [H] FIREWALL:** allow inbound TCP **47987** (signaling/control)
+   + **47988** (media) for the NEW exe on the **private** network — and
+   on **public** too if public access is wanted (the user allowed
+   public on the previous image). A blocked 47988 is the single most
+   common "no video" cause — Host `docs/TROUBLESHOOTING.md` §2.
+4. **(d) [H] WGC CONSENT (MAY prompt):** on the FIRST app capture with
+   this NEW image Windows MAY show the screen-capture consent prompt
+   for `rwh-host.exe` — **click Allow at the console if it appears**.
+   Not certain: with the previous image the same-session capture passed
+   without a consent-store entry. Consent is per-IMAGE — a grant to an
+   older exe (or a test binary) does NOT cover this image (Host
+   `docs/TROUBLESHOOTING.md` §4/§6).
+5. **(e) [A] MAC CLIENT:** open
+   `remote-windows-client/dist/RemoteWindows.app` (inner binary
+   `c2688605…` — the stable identifier; current package rebuilt from
+   main `7ce7ffcb00c8a6b452fe59418b785b991113e98b`) and click
+   **Connect** on the remembered `DESKTOP-PC` row.
+6. **(f) [H read / A enter] PAIRING:** tray menu on the PC → "Show
+   pairing code…" → read the 6-digit code **at the PC tray** (visible
+   only there) → enter it in the client. The code is SECRET
+   (single-use, 300 s TTL, 3 failed attempts → 60 s lockout — Host
+   `docs/TROUBLESHOOTING.md` §3) — it must NEVER be written anywhere in
+   the repo, docs, chat, or commits.
+7. **(g) E2E checklist** — each step with its expected signal:
+   1. **Connect + pair** [A] → `Connection: Paired`, `Video channel:
+      open` (the label refreshes when the channel opens).
+   2. **Video — UGREEN NAS** [A] → open UGREEN NAS on the PC (client
+      catalog **Launch**, or at the PC console) → its window opens in
+      the Mac client → EXPECT VIDEO. Signal: host.log has NO
+      `capture.share_failed`; Mac client stats show **Host fps > 0**.
+   3. **Video — NVIDIA App, then Clash Verge** [A] → same for the other
+      two 2026-12-04 no-video victims. If ANY still fails, the
+      ENC-FIX diagnostics are in host.log: the WARN
+      `capture.encoder_start_failed` line IMMEDIATELY PRECEDING
+      `capture.share_failed` carries the per-candidate d3d12
+      adopt/detail string (e.g. `avc_dx12: d3d12_create_device_failed
+      0x…; qsv: …` — bare `d3d12_unavailable` only in the
+      truly-ambiguous case) — Host `docs/TROUBLESHOOTING.md` §9.
+   4. **Close button** [A] → click the video window's close button →
+      the Mac window MUST close locally (host: `stop_streaming` ok;
+      client teardown on ok for MAIN windows, idempotent against a
+      late `window_remove`) — the app KEEPS RUNNING on the PC
+      (stop-streaming-only by design).
+   5. **Close-app (FR-12)** [A] → the app catalog table's **Close
+      column (2nd column)** on an open + paired app → the PC app closes
+      GRACEFULLY (a normal `WM_CLOSE` — the app may show its own
+      unsaved-data dialog AT THE PC; there is NO force-terminate in
+      v1) → the row flips to idle and the window disappears (the
+      existing `app_status` CLOSED sweep is the "app is gone" signal).
+   6. **Resizable window** [A] → the client video window resizes
+      (minimum 560×240) and the **Frame Rate hint text WRAPS** within
+      the column instead of dragging the window wide.
+   7. **Favorites star** [A] → regression smoke (user-verified
+      2026-12-05) — star an app in the catalog, toggle the
+      **Favorites** filter (favorites ∩ search; client-local, per host).
+   8. **Sleep — LAST live power test** [A] → power UI → **sleep** →
+      EXPECT `session.power action="sleep" state="accepted"` in
+      host.log. (The 2026-12-04 bug logged `privilege_denied` on the
+      FIRST power request of every host process; the fix is already
+      live-verified on the Windows runner —
+      `Win32PowerSmoke.FirstCallNotWronglyDenied` = Passed at
+      `e04ff2ce6b3d50756477520694524f9d32650251`, real token, not
+      skipped — this step confirms the full client-driven path
+      end-to-end.) → then verify the PC is UNREACHABLE (ping/ssh).
+   9. **Shutdown** [H non-cancellation / A verification] → wake the PC
+      (power button) → power UI → **shutdown** → a **10-SECOND
+      CANCELABLE DIALOG APPEARS AT THE PC CONSOLE — DO NOT click
+      cancel** (it completes on its own) → verify the PC is
+      UNREACHABLE.
+8. **(h) PC END STATE: OFF** after the shutdown step. (The Mac mini
+   stays ON.)
 
-Done = items 1, 3, 5 satisfied. (Item 4 — power/display spot checks —
-and item 6 — second Mac — are independent.)
+Done = the E2E checklist (g) has run end-to-end on this image. Items
+1–6 below are the per-item records (several are satisfied BY this
+re-run; item 6 — second Mac — is independent).
 
 ---
 
 ## 1. One-time WGC consent for the production `rwh-host.exe`
 
-- **STATUS (2026-12-04):** STILL PENDING — it will appear on the
-  FIRST app launch with the NEW image (`66f6aeca…`): re-run step 9.
-  (Consent was never granted for ANY image: the registry key
-  HKCU\...\CapabilityAccessManager\ConsentStore\appCapture does not
-  exist on the PC after the 2026-12-03/04 run.)
-- **WHAT.** Grant the one-time Windows.Graphics.Capture consent for
-  the production `rwh-host.exe` image, on DESKTOP-PC, in the
-  INTERACTIVE user session (not over SSH).
+- **STATUS (2026-12-05):** PENDING for the current image (sha256
+  `d3c81209c23641b737881ed313c89d06deae61c66040ced000a3fbebfbe902a3`) —
+  re-run step (d). The prompt MAY NOT appear: with the previous image
+  the same-session capture passed without a consent-store entry; if it
+  does appear, click Allow once. Consent is per-IMAGE and the image
+  rotated at the SLEEP-FIX merge (`e04ff2ce6b3d50756477520694524f9d32650251`):
+  a grant to any older image (e.g. the `66f6aeca…` image — sha256
+  `66f6aecab21bfcff27a889ed88494aad2f1f41918926fbe090e66ff8127d34be` —
+  or the `dec3167d…` image) or to a test binary does NOT cover the new
+  image.
+- **WHAT.** Grant the one-time Windows.Graphics.Capture consent for the
+  production `rwh-host.exe` image, on DESKTOP-PC, in the INTERACTIVE
+  user session (not over SSH).
 - **WHY.** WGC consent is per executable IMAGE and
   session-0-incompatible (Host `docs/TROUBLESHOOTING.md` §4/§6): a
   consent given to a test binary does NOT cover the production exe,
   and the prompt can only be answered at the PC's desktop.
-- **HOW.** Re-run step 9: launch an app from the client; when
-  Windows asks for screen-capture consent for rwh-host.exe, ALLOW
-  it. The grant is one-time and remembered for that image. NOTE:
-  consent is per-IMAGE (per exact file) — the image rotated at the
-  HI-BOX-VIDEO-FIX merge (`6b9e7db…`); a grant to the old
-  `dec3167d…` image (or any test binary) does NOT cover the new
-  image.
-- **EXPECTED.** The prompt appears once; after Allow, the app window
-  streams video (a later `rwh-host.exe --selftest` run in the user
-  session would show a LIVE-CAPTURE segment instead of the
+- **HOW.** Re-run step (d): launch an app from the client; when
+  Windows asks for screen-capture consent for `rwh-host.exe`, ALLOW it.
+  The grant is one-time and remembered for that image.
+- **EXPECTED.** The prompt appears once (if at all); after Allow, the
+  app window streams video (a later `rwh-host.exe --selftest` run in
+  the user session would show a LIVE-CAPTURE segment instead of the
   honest-skip).
 - **UNLOCKS.** Items 3–5 (real-capture + input evidence), and any
   future run of this production image (consented until the image
@@ -153,13 +237,16 @@ and item 6 — second Mac — are independent.)
 
 ## 2. Real cross-machine WGC E2E (Mac mini → DESKTOP-PC over the LAN)
 
-- **STATUS (2026-12-04):** SUPERSEDED by the re-run. A headless probe
-  run was done during the 2026-12-03/04 live session: 0 decoded
-  frames — BY DESIGN at the time (the host's share-gate never
-  re-evaluated visibility and WGC had no periodic frame request —
-  both fixed + merged in `6b9e7db…`). The probe remains available
-  for machine-readable evidence and should decode real frames once
-  an app window is shared after the re-run.
+- **STATUS (2026-12-05):** PENDING THE RE-RUN. A headless probe run was
+  done during the 2026-12-03/04 live session: 0 decoded frames — BY
+  DESIGN at the time (the host's share-gate never re-evaluated
+  visibility and WGC had no periodic frame request — both fixed +
+  merged in the `6b9e7dba0276f3de8edeced6f495a30ff389ad2f` video fix);
+  the 2026-12-04 all-fail state was the D3D12 encoder (ENC-FIX merged,
+  but D3D12 itself only recovers after the physical power-cycle — re-run
+  step (a)). The probe remains available for machine-readable evidence
+  and should decode real frames once an app window is shared after the
+  re-run.
 - **WHAT.** The full real chain: WGC capture → Media Foundation H.264
   encode → §9 media channel (TCP 47988, AES-256-GCM) → VideoToolbox
   decode, verified headlessly by the probe (non-loopback).
@@ -167,8 +254,8 @@ and item 6 — second Mac — are independent.)
   errors) of the real LAN chain — the UI re-run shows pixels, the
   probe numbers the pipeline.
 - **HOW.**
-  1. Host running in the PC's user session (re-run step 2) with an
-     app window shared (re-run steps 7–10).
+  1. Host running in the PC's user session (re-run step (b)) with an
+     app window shared (re-run steps (e)–(g)2–3).
   2. On the Mac mini, from the repo root:
      ```
      cd remote-windows-client
@@ -177,56 +264,65 @@ and item 6 — second Mac — are independent.)
      ```
      The 6-digit code: PC tray → "Show pairing code…" (TTL 300 s;
      3 failed attempts → 60 s lockout — Host
-     `docs/TROUBLESHOOTING.md` §3). The probe pairs over 47987,
-     opens 47988, decodes for the default 30 s window
-     (`--duration N` to change), and prints a secret-free JSON decode
-     report. Alternative: `--session-key-hex <64-hex>` skips
-     signaling/pairing entirely (see `--help`).
+     `docs/TROUBLESHOOTING.md` §3; the code is secret — never written
+     to the repo). The probe pairs over 47987, opens 47988, decodes
+     for the default 30 s window (`--duration N` to change), and
+     prints a secret-free JSON decode report. Alternative:
+     `--session-key-hex <64-hex>` skips signaling/pairing entirely
+     (see `--help`).
   3. Ensure the Windows firewall allows inbound 47987+47988 from the
-     LAN (Host `docs/TROUBLESHOOTING.md` §2 — a blocked 47988 is the
-     single most common "no video" cause).
+     LAN (re-run step (c); Host `docs/TROUBLESHOOTING.md` §2 — a
+     blocked 47988 is the single most common "no video" cause).
 - **EXPECTED.** Exit 0 + JSON `decodedFrameCount ≥ 1`,
   `decodeErrorCount: 0` (real pixels, real H.264, real GCM channel).
 - **UNLOCKS.** Citable real-world FPS/latency figures.
 
 ## 3. Real UI on a display
 
-- **STATUS (2026-12-04):** PENDING THE USER'S RE-RUN. The two prior
+- **STATUS (2026-12-05):** PENDING THE RE-RUN on this image. All prior
   blockers are FIXED and merged: the below-fold / unscrollable main
   window + the media label stuck until the channel opened (UI fix @
-  `b2ef690a38c07829d7059487bffcdf0dd146a46f`), and the host-side
-  "0 live frames" defect (video fix @
-  `6b9e7dba0276f3de8edeced6f495a30ff389ad2f`). The re-run procedure
-  above IS this item.
+  `b2ef690a38c07829d7059487bffcdf0dd146a46f`), the host-side "0 live
+  frames" defect (video fix @
+  `6b9e7dba0276f3de8edeced6f495a30ff389ad2f`), the encoder start-failure
+  diagnostics + fallback (ENC-FIX @
+  `6e7fef44b4e60165379f99c3c4e121d43d64c4ef`), and the two
+  HI-BOX-CLIENT defects — the close button that did nothing visible
+  (teardown-on-ok for MAIN windows) and the non-resizable,
+  fps-hint-dragged-wide window (`.resizable` + min 560×240 + wrapping
+  hints) (@ `a14328390c269df04db71ac6252581fe6a50c905`). The re-run
+  procedure above IS this item.
 - **WHAT.** Launch the packaged macOS Client on a display-connected
-  Mac, pair with the PC, and watch the live video in the macOS
-  window.
-- **WHY.** The build machine is headless — the full UI has never
-  been run (the release smoke only proves launch + resource
+  Mac, pair with the PC, and watch the live video in the macOS window.
+- **WHY.** The build machine is headless — the full UI has never been
+  run by an agent (the release smoke only proves launch + resource
   resolution). This is the plan's human-in-the-box test.
 - **HOW.**
   1. On the Mac mini (the build box), the current package is
      ALREADY in place: `remote-windows-client/dist/RemoteWindows.app`
-     (product binary sha256
-     `0b921911d7952538ffbf160becb485c72e141383ef44ae62feeda96be24ba80b`;
-     zip
-     `RemoteWindows-82c450cd98e605a8ec99f8d8a80c755cd0bf017e.app.zip`
+     (inner binary `Contents/MacOS/RemoteWindowsApp` sha256
+     `c2688605e59f9be7693f3a6bbb169efd87d9324f15ee7ca73e7c57377a45c24e`;
+     zip `RemoteWindows-7ce7ffcb00c8a6b452fe59418b785b991113e98b.app.zip`
      sha256
-     `91e4954ece457fee307da0d8bc0737a3b9e4460a241ccc120c6a4f24f3c711cf`).
-     Rebuild if you want a fresh package:
+     `0fb6d5ac24984a3a203398469febb6f8efc732c5ecebafdba558953ea5a5ec42` —
+     not byte-reproducible across re-archives, inner binary is
+     canonical). Rebuild if you want a fresh package:
      `sh remote-windows-client/tools/package_app.sh` → `STATUS
      package_ok`.
   2. Launch: `open remote-windows-client/dist/RemoteWindows.app`,
-     then follow re-run steps 3–11 (Connect on the remembered
-     DESKTOP-PC row → fresh code → Paired → Applications → Launch →
-     WGC consent → video → input).
-  3. Interact: click into remote windows, type, move the mouse;
-     check multi-window presentation (z-order, dialogs above
-     parents, modality); scroll the main window (Applications is
-     below the fold on short screens); exercise the favorites filter
-     (check "Favorites" → the table shows favorites ∩ search; star a
-     row to add it — client-local, per host) (verified
-     2026-12-04/05 — see client STATUS.md features list).
+     then follow the re-run procedure steps (e)–(g) (Connect on the
+     remembered DESKTOP-PC row → fresh code from the PC tray → Paired
+     → Applications → Launch → WGC consent if prompted → video → the
+     full checklist).
+  3. Interact: click into remote windows, type, move the mouse; check
+     multi-window presentation (z-order, dialogs above parents,
+     modality); scroll the main window (Applications is below the fold
+     on short screens); exercise the favorites filter (check
+     "Favorites" → the table shows favorites ∩ search; star a row to
+     add it — client-local, per host) (verified 2026-12-04/05 — see
+     client STATUS.md features list); use the catalog's Close column
+     (2nd column) on an open app (FR-12 graceful close); resize the
+     video window (min 560×240; the fps hint wraps).
 - **EXPECTED.** Live video visible in the macOS window (the "Video
   channel" line reaches `video.channel.open`); keyboard/mouse input
   round-trips to the focused remote window.
@@ -235,11 +331,13 @@ and item 6 — second Mac — are independent.)
 
 ## 4. Real-machine power + display-state spot checks (on the PC)
 
-- **STATUS (2026-12-04):** PENDING. (The PC is currently OFF — shut
-  down 2026-12-04 at the user's request; this item starts with a
-  power-on anyway.)
-- **WHAT.** idle → resume, and display sleep → wake while a session
-  is (and is not) connected.
+- **STATUS (2026-12-05):** PENDING — now covered BY the re-run: step
+  (g)8 (sleep, LAST live power test) + step (g)9 (shutdown with the 10 s
+  cancelable dialog — DO NOT cancel). The PC is currently ON (re-verified
+  2026-12-05) — but the re-run starts with a full power-cycle anyway
+  (step (a), D3D12 recovery).
+- **WHAT.** idle → resume, and display sleep → wake while a session is
+  (and is not) connected; the client-driven sleep + shutdown requests.
 - **WHY.** The suites cover the logic (bounded reconnect, session
   isolation, no auto-retry); real hardware power/display transitions
   are exactly what no automated run has exercised.
@@ -247,24 +345,28 @@ and item 6 — second Mac — are independent.)
   wake it, check the host is back (tray icon; `netstat -ano |
   findstr :47987` shows the listener); (b) with an ACTIVE session
   connected from the Mac: sleep the display, wake it, and watch the
-  client; (c) optional: drive the client's power UI (typed SLEEP
-  behind the confirmation dialog that names the PC) and let it do
-  the real OS action. After a full reboot the PC may be unreachable
-  until the on-logon `netfix_wired` task restores the wired IP (Host
+  client; (c) the client-driven path IS re-run step (g)8–9: power UI
+  → SLEEP (expect `action="sleep" state="accepted"`; the 2026-12-04
+  first-call `privilege_denied` bug is fixed at
+  `e04ff2ce6b3d5075647756477520694524f9d32650251`), verify
+  unreachability, wake (power button), power UI → SHUTDOWN (the
+  10 s CANCELABLE dialog at the console — DO NOT cancel), verify
+  unreachability. After a full reboot the PC may be unreachable until
+  the on-logon `netfix_wired` task restores the wired IP (Host
   `docs/TROUBLESHOOTING.md` §8).
 - **EXPECTED.** Capture/session reconnects cleanly after wake (the
-  client shows an honest reconnect / re-pair, never a hang); NO
-  zombie host process (`Get-Process rwh-host` shows one healthy
-  instance).
+  client shows an honest reconnect / re-pair, never a hang); NO zombie
+  host process (`Get-Process rwh-host` shows one healthy instance).
 - **UNLOCKS.** Real-hardware confirmation of the power/display-state
   recovery paths.
 
 ## 5. (optional) Real-machine input round-trip with a named app
 
-- **STATUS (2026-12-04):** PARTIALLY DEMONSTRATED — during the
-  2026-12-03/04 live run the Mac mouse DID move the PC mouse
-  (input_event routing verified live); the full named-app TYPING
-  check is PENDING — re-run step 11 is exactly that check.
+- **STATUS (2026-12-05):** PARTIALLY DEMONSTRATED — during the
+  2026-12-03/04 live run the Mac mouse DID move the PC mouse (input_event
+  routing verified live); the full named-app TYPING check: exercise it
+  during the re-run — once re-run step (g)2–3 shows video, click into
+  the remote window and type a test string.
 - **WHAT.** Type/click through the client into a specific Windows app
   on the PC.
 - **WHY.** The `input_event` path is unit/wire-verified; landing
@@ -273,12 +375,13 @@ and item 6 — second Mac — are independent.)
 - **HOW.** Use the re-run: pick a catalog app — **UGREEN NAS
   recommended** (in the catalog; its window tracking was verified
   working; NOTE: the Windows 11 Notepad is a UWP/MSIX app and is NOT
-  in the catalog — see Known limitations) — Launch it (step 8), then
-  click the remote window to focus it and type a test string (step
-  11); try the client's catalog launch for that app and dismiss it.
+  in the catalog — see Known limitations) — Launch it (re-run step
+  (g)2) or open it at the PC console, then click the remote window to
+  focus it and type a test string; try the client's catalog launch for
+  that app and dismiss it.
 - **EXPECTED.** Keystrokes/clicks LAND in the target app. Capability
-  honesty: the host advertises `input_event` only when it routes it
-  — if you observe the client offering input, confirm it reaches the
+  honesty: the host advertises `input_event` only when it routes it —
+  if you observe the client offering input, confirm it reaches the
   target window (a client offering input that never lands is a
   capability-honesty defect — report it).
 - **UNLOCKS.** Named-app acceptance (HUMAN:APPS) + real input-loop
@@ -286,21 +389,20 @@ and item 6 — second Mac — are independent.)
 
 ## 6. (optional) Second-Mac / other-hardware spot check
 
-- **STATUS (2026-12-04):** PENDING.
+- **STATUS (2026-12-05):** PENDING.
 - **WHAT.** Install + launch the client on another Mac (a second
   Apple Silicon Mac, if available).
 - **WHY.** The client is arm64 (Apple Silicon, CLT-built); the Mac
   mini is the primary build/test box and other Macs are secondary
   supported targets whose smoke was NOT run.
 - **HOW.** Copy
-  `dist/RemoteWindows-82c450cd98e605a8ec99f8d8a80c755cd0bf017e.app.zip`
+  `dist/RemoteWindows-7ce7ffcb00c8a6b452fe59418b785b991113e98b.app.zip`
   (or the `.app`) to the other Mac, unzip, launch. Gatekeeper note:
   on ANOTHER Mac, an ad-hoc-signed app from an unidentified
   developer is blocked until right-click → Open (no Developer ID /
-  notarization in v0.1.0). The Intel build is EXPLICITLY OUT OF
-  SCOPE for v0.1.0 — the binary is Mach-O thin arm64, so an Intel
-  Mac cannot run it; if no other Apple Silicon Mac is available, skip
-  this item.
+  notarization in v0.1.0). The Intel build is EXPLICITLY OUT OF SCOPE
+  for v0.1.0 — the binary is Mach-O thin arm64, so an Intel Mac cannot
+  run it; if no other Apple Silicon Mac is available, skip this item.
 - **EXPECTED.** On the other Apple Silicon Mac: the app installs,
   launches, and can pair (re-run flow).
 - **UNLOCKS.** Secondary-target compatibility confirmation.
@@ -313,8 +415,8 @@ and item 6 — second Mac — are independent.)
   Start-Menu `.lnk` shortcuts only (`win32/catalog/StartMenuSource.cpp:124-164`
   — the walk parses only `.lnk` files, :159): 84 classic apps on
   DESKTOP-PC (forensically verified 2026-12-04). UWP/MSIX apps (e.g.
-  the Windows 11 Notepad — `Microsoft.WindowsNotepad` IS installed
-  on the PC) do not appear and cannot be launched from the client.
+  the Windows 11 Notepad — `Microsoft.WindowsNotepad` IS installed on
+  the PC) do not appear and cannot be launched from the client.
 - **Bootstrapper-style apps may not produce a video window.** Window
   tracking correlates a window to the launch session by EXACT
   launcher pid (`core/window_registry.cpp:450`,
@@ -322,36 +424,44 @@ and item 6 — second Mac — are independent.)
   from its UI process (bootstrapper/helper pattern) gets no
   `window_announce`, hence no video window (input works for the
   windows that DO announce).
-- **There is no remote app close (by design).** The protocol (23
-  kinds) has NO app-close kind: the plan forbids force-closing
-  applications by default (FR-12, "Do not force-close applications
-  by default (`forceAppsClosed = false`)" — plan line 374), and the
-  host's `request_close` is auxiliary-window-only (safe `WM_CLOSE`);
-  the client's close button on a MAIN window performs
-  `stop_streaming` — the app keeps running on the PC.
+- **Remote app close is GRACEFUL-ONLY (by design).** FR-12 (protocol
+  0.2.0, 25 kinds): the catalog's **Close column (2nd column)** sends a
+  paired `close_app`; the host posts a normal `WM_CLOSE` to the main
+  window of an app IT launched + tracks — launch-registry scoped
+  (`app_id` + optional `application_session_id`, never a pid/hwnd/path/
+  command), and the app decides how to quit (its unsaved-data dialog
+  stays AT THE PC). **NO force-terminate in v1** (the plan forbids
+  force-closing applications by default; force is a documented FUTURE
+  extension only). The video window's close button is a DIFFERENT path:
+  on a MAIN window it performs `stop_streaming` only (the client
+  tears down the presentation locally — the app keeps running on the
+  PC; a late `window_remove` is an idempotent no-op).
 - **WGC consent is per-image.** Any future host rebuild (a new
-  `rwh-host.exe` image) needs a fresh one-time consent grant at the
-  PC's console.
+  `rwh-host.exe` image) needs a fresh one-time consent grant at the PC's
+  console.
 - **The host has NO auto-start.** Verified 2026-12-04 (no HKCU/HKLM
-  `CurrentVersion\Run` entry and no scheduled task for rwh-host) —
-  it is started manually with the command in re-run step 2; after a
-  PC reboot, nothing restarts it.
+  `CurrentVersion\Run` entry and no scheduled task for rwh-host) — it
+  is started manually with the command in re-run step (b); after a PC
+  reboot, nothing restarts it.
 
 ## PC state (as of this update)
 
-DESKTOP-PC is **ON** — powered back on after the 2026-12-04
-user-requested shutdown, it served the 2026-12-04/05 live E2E
-sessions (host.log 2026-12-04 08:40–18:29Z). The `rwh-host.exe`
-process is **NOT running** at the time of this writing — it exited
-after the 18:29Z session; the user relaunched it manually at the PC
-console for that run (there is NO auto-start). The next re-run
-starts with a full **POWER-CYCLE**: the D3D12 encoder is dead on
-this PC until a physical power cycle (a soft shutdown/boot does NOT
-restore it), then the console launch of the new staged image (re-run
-step 2) + the one-time WGC consent if prompted (step 9). The Mac
-mini stays ON. The 2026-12-04 shutdown event itself (shutdown
-command + output, ssh-fail + ping verification, auto-start check)
-remains recorded in
+DESKTOP-PC is **ON** (re-verified over SSH 2026-12-05) — it served the
+2026-12-04/05 live E2E sessions (host.log 2026-12-04 08:40–18:29Z).
+The `rwh-host.exe` process is **NOT running** at the time of this
+writing — it exited after that session; the user relaunched it
+manually at the PC console for that run (there is NO auto-start). The
+NEW staged image is in place:
+`C:\rwh\release\e04ff2ce6b3d50756477520694524f9d32650251\rwh-host.exe`
+(sha256 `d3c81209c23641b737881ed313c89d06deae61c66040ced000a3fbebfbe902a3`,
+re-verified via `Get-FileHash` 2026-12-05). D3D12 is STILL dead — the
+next re-run starts with a full **PHYSICAL POWER-CYCLE** (re-run step
+(a); no WoL; a soft power-off does not restore it), then the console
+launch of the staged image (step (b)) + the one-time WGC consent IF
+prompted (step (d)). **END STATE after the re-run: the PC is OFF**
+(re-run step (h)). The Mac mini stays ON. The 2026-12-04 shutdown event
+itself (shutdown command + output, ssh-fail + ping verification,
+auto-start check) remains recorded in
 `remote-windows-host/docs/STATUS.md` (top closeout entry).
 
 ---
@@ -359,14 +469,23 @@ remains recorded in
 ## Reporting evidence back
 
 Paste the machine-readable outputs (the probe/selftest JSON verbatim,
-`Get-FileHash` output, the UI status-line strings) and screenshots of
-the video window into the project (chat or the repo). **Do NOT paste
-the 6-digit pairing code or any session key** — they are secret
-(one-time code; derived key) and must never be written into docs,
-chat, or commits (Client `docs/TROUBLESHOOTING.md` §8).
+`Get-FileHash` output, the host.log audit lines, the UI status-line
+strings) and screenshots of the video window into the project (chat or
+the repo). **Do NOT paste the 6-digit pairing code or any session
+key** — they are secret (one-time code; derived key) and must never be
+written into docs, chat, or commits (Client `docs/TROUBLESHOOTING.md`
+§8).
 
-**Honest limitation.** Until the re-run above is done, v0.1.0 is
-**"agent-verified, human-unconfirmed on real hardware"**: every
-automated baseline is green at main
-`82c450cd98e605a8ec99f8d8a80c755cd0bf017e`, but no agent-run has ever
-produced real WGC pixels on a real display.
+**Honest limitation.** Until the re-run above is done on this image,
+the current version is **"agent-verified, human-unconfirmed on this
+image"**: every automated baseline is green at main
+`7ce7ffcb00c8a6b452fe59418b785b991113e98b`, the sleep fix is
+live-verified on the Windows runner (`Win32PowerSmoke
+.FirstCallNotWronglyDenied` = Passed at
+`e04ff2ce6b3d50756477520694524f9d32650251`), and the user verified
+favorites + the 10 s cancelable shutdown dialog live on 2026-12-04/05
+(the user CANCELLED that shutdown — it did not complete) — but no
+agent-run has ever produced real WGC pixels on a real display, and the
+live E2E for this image (video on UGREEN NAS / NVIDIA App / Clash
+Verge, close button, close-app, sleep, completed shutdown) is QUEUED
+behind the human power-cycle (re-run step (a)).
