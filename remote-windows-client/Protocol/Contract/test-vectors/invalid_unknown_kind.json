@@ -1,6 +1,6 @@
 {
   "id": "invalid_unknown_kind",
-  "description": "kind must be one of the 23 known kinds",
+  "description": "kind must be one of the 25 known kinds",
   "envelope": {
     "schema_major": 1,
     "schema_minor": 0,

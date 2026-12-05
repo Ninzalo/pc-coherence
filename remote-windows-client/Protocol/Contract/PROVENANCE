@@ -1,4 +1,4 @@
 source = remote-windows-host/protocol (single repository, root ADR-0008)
-host_protocol_version = 0.1.0
-host_repo_commit = single-repo:d270d15b452d38d6b042fde6ae9de21013d0c406
-synced = 2026-11-24T15:46:19Z
+host_protocol_version = 0.2.0
+host_repo_commit = single-repo:ecd881989c84b3ebca6e29340188bb2403f6bf47
+synced = 2026-12-05T05:35:43Z
