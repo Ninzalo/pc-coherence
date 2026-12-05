@@ -1,12 +1,16 @@
 # macOS Client — STATUS
 
 Last updated: 2026-12-05 (HI-BOX-CLIENT-FIXES C-WINDOWS — two
-user-reported E2E client defects — **NOT MERGED**: branch
+user-reported E2E client defects — **MERGED (FF) @
+`12e196a2e94fb9d19ce3e34941b0717d56ec4e82`**: branch
 `agent/C-WINDOWS/HI-BOX-CLIENT-FIXES` off main @
-`e5c6cf36fd532918b91b40d591bb3298a85d7ee9`, code @
-`a14328390c269df04db71ac6252581fe6a50c905` (1 commit); a separate
-INTEGRATION child merges later; live verification happens in the
-queued E2E re-run):
+`e5c6cf36fd532918b91b40d591bb3298a85d7ee9` — merge-base ==
+pre-merge main (exact FF, zero conflicts); code @
+`a14328390c269df04db71ac6252581fe6a50c905`, docs @
+`12e196a2e94fb9d19ce3e34941b0717d56ec4e82` (2 commits). INTEGRATION
+re-verified at the EXACT merged head — see the re-verification +
+flake + ownership + E2E-pending block below. Live verification of
+both defects remains pending in the queued E2E re-run):
 - Defect 1 (user E2E item 2 — the video window's Close button does
   nothing visible): root cause — the HOST contract for a MAIN
   window's close is stop-streaming-only BY DESIGN (host
@@ -119,6 +123,60 @@ queued E2E re-run):
   environmental loopback-timing flake (backlog cleared ⇒ 0 flake in
   the 18 subsequent runs); main control loop 16/16 clean at
   `e5c6cf36fd532918b91b40d591bb3298a85d7ee9` (2482/2482).
+- INTEGRATION re-verification (this Mac mini, EXACT merged head
+  `12e196a2e94fb9d19ce3e34941b0717d56ec4e82` — `git rev-parse HEAD`
+  confirmed, clean tree; every line below re-run AT the merged head,
+  not the branch base): `cd remote-windows-client && swift build`
+  → verbatim `Build complete! (1.33 sec)`, exit 0 (debug); FULL
+  `swift build -c release` → verbatim `Build complete! (4.77 sec)`,
+  exit 0 (all targets); `swift run RemoteWindowsAppTests` → verbatim
+  `TOTAL: 2515 checks across 26 suites, 0 failure(s)` — IDENTICAL
+  across 2 consecutive full-suite runs (determinism; no flake in
+  either run). No host drift: `git diff --name-only main --
+  remote-windows-host` = 0 files (client-only diff ⇒ ZERO host files
+  ⇒ NO Windows runner re-run; the authoritative host baselines at
+  main are quoted verbatim from the existing records, NOT re-run:
+  host ctest 362/362 (mac); Windows runner build_ok/409-reported
+  (402 executed + 7 by-design session-0 skips)/selftest_ok @
+  `e04ff2ce6b3d50756477520694524f9d32650251` — record: SLEEP-FIX
+  integration). Protocol `remote_windows.proto` sha256
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  (schema 0.2.0) re-confirmed UNCHANGED in BOTH trees (host canonical
+  + client pinned snapshot) by `shasum -a 256` at the merged head;
+  the snapshot `shasum -a 256 -c SHA256SUMS` (from
+  `Protocol/Contract/`) → 30/30 OK (re-run at the merged head).
+- Flake classification (INTEGRATION re-run, 2 full suites @
+  `12e196a2e94fb9d19ce3e34941b0717d56ec4e82`): NO flake in either run
+  (2515/2515 both). The pre-existing loopback case
+  `loopbackDecryptRouteGapAndMalformedClose` (`MediaStreamSuite`, a
+  live NWConnection test this branch does NOT touch — confirmed
+  absent from the diff) is a KNOWN pre-existing flake member per the
+  branch's honest record (4/8 in an early back-to-back 8-run loop,
+  0 in the subsequent 18 runs, main control 16/16 @
+  `e5c6cf36fd532918b91b40d591bb3298a85d7ee9`); if it had hit here it
+  would have required isolated-green + rerun-green to be classified a
+  pre-existing member and routed to the root-cause task (NOT
+  blocking, and NOT claimed fixed by this branch) — it did not hit in
+  the integration re-run.
+- Ownership verdict (INTEGRATION adjudication via `git log --follow`;
+  file-level ownership wins over the AGENTS.md directory table —
+  AGENTS.md NOT edited): `RemoteWindowDismissalCoordinator.swift` +
+  `InputDismissalSuite.swift` = C-WINDOWS, RW-C-008 lineage (both
+  created by `f0ce37b14b7750b2e478770f33d948258b60a96b` "feat
+  (windows): client input routing + source-side dismissal on video
+  windows (RW-C-008)"); `AppController.swift` = shared C-FOUND app
+  hub (created by the original client scaffold
+  `fee7451f39b4f141bea97360fac1e0b016e7e01e`, touched across
+  modules), which the C-WINDOWS branch touches as a legitimate
+  module owner. No cross-owner conflict — solo integration (the only
+  child running; nobody else touched the repo).
+- Live verification PENDING (NOT RUN headless — CLT, no display;
+  AppKit UI is code-reviewed only): BOTH defects are
+  live-verification-pending in the queued E2E re-run — the video
+  window's Close button must VISIBLY close the Mac window (defect
+  1), and the window must RESIZE + the fps/resize hints must WRAP
+  within the 520pt column (defect 2). Re-tested on the display in the
+  E2E pass.
 
 Last updated: 2026-12-05 (FR-12 close_app CLIENT half integration —
 INTEGRATION — MERGED (FF) @
