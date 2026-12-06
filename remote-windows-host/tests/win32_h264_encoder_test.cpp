@@ -36,6 +36,11 @@
 
 #include <core/capture_encoder.hpp>
 
+// HI-BOX-ENCODE-CRASH-FIX: the PRODUCTION wrapper (app/ shell,
+// H-FOUND) — exercised here construction-only for its zero-geometry
+// start() diagnostic (the guard returns before any COM/MFT call).
+#include "app/PacedMfH264Encoder.hpp"
+
 #include <chrono>
 #include <cstdio>
 #include <memory>
@@ -500,4 +505,31 @@ TEST(H264EncoderMf, CleanShutdownWithPendingFrames) {
   }
   enc2.reset();
   SUCCEED();  // reaching here = no crash, no leak assert
+}
+
+// HI-BOX-ENCODE-CRASH-FIX (H-MEDIA): the PRODUCTION wrapper's
+// zero-geometry early return now carries a diagnostic detail.
+//
+// Pre-fix, PacedMfH264Encoder::start() returned false for
+// w==0||h==0 WITHOUT setting start_detail_ — ensureInner never runs
+// on that path, so the inner encoder's "invalid_geometry" token never
+// reached the wrapper, and the manager's capture.encoder_start_failed
+// log carried detail="" (the 2026-12-06 live run: window 2c5d32d3,
+// zero/degenerate geometry). The guard returns BEFORE any COM/MFT
+// call — this test is construction-only (the win32 test safety
+// contract: no real encoder side effects). NOT RUN on macOS by
+// design (Win32-only header; the integrator's Windows runner is the
+// compile/test gate).
+TEST(H264EncoderMf, PacedZeroGeometryStartCarriesDetail) {
+  RecordingSink sink;
+  app::PacedMfH264Encoder enc("rwh-h264-test", sink);
+  EXPECT_FALSE(enc.start(0, 0, 30));
+  EXPECT_EQ(enc.lastStartDetail(), "invalid_geometry w=0 h=0");
+  EXPECT_FALSE(enc.start(640, 0, 30));
+  EXPECT_EQ(enc.lastStartDetail(), "invalid_geometry w=640 h=0");
+  EXPECT_FALSE(enc.start(0, 480, 30));
+  EXPECT_EQ(enc.lastStartDetail(), "invalid_geometry w=0 h=480");
+  // No MFT session was created by any of the refused starts.
+  EXPECT_EQ(enc.encoderSessions(), 0u);
+  EXPECT_EQ(sink.count(), 0u);
 }

@@ -416,19 +416,41 @@ MfH264Encoder::MfH264Encoder(std::string window_id,
 
 MfH264Encoder::~MfH264Encoder() {
   stop();
-  // Release the shared D3D12 device/manager AFTER the MFT is fully torn
-  // down (stop() released the MFT last). Releasing the device here —
-  // with the MFT gone and its worker thread terminated — avoids the
-  // worker-thread/teardown race that faults when the device is freed
-  // during the MFT's own destruction (measured 2026-12-01: AV in
-  // mft_->Release(), exit 3, interactive session).
-  if (d3d_mgr_) {
-    d3d_mgr_->Release();
-    d3d_mgr_ = nullptr;
-  }
-  if (d3d12_) {
-    d3d12_->Release();
-    d3d12_ = nullptr;
+  // Lifecycle invariant (HI-BOX-ENCODE-CRASH-FIX): the D3D12 device +
+  // DXGI device manager may be released here ONLY when stop() released
+  // the MFT COM set (releaseOwned() ran the non-leak path). When
+  // wedged_leaked_ is set, stop() LEAKED the whole COM set — including
+  // the MFT, whose async worker thread (spawned at START_OF_STREAM)
+  // may still reference the D3D12 device through the device manager
+  // (the manager holds the device; the MFT holds the manager). The
+  // device therefore leaks TOGETHER with the leaked MFT so it outlives
+  // any leaked MFT worker thread. Releasing it while the leaked MFT
+  // is still alive is a use-after-free of D3D12/DXGI objects — the
+  // 2026-12-06 live crash (event 1000, 0xc0000374
+  // STATUS_HEAP_CORRUPTION in ntdll, DETECTED at the next NV12
+  // allocation on the capture worker, ~6 s after the first encode).
+  // This replaces the pre-fix comment's premise ("stop() released the
+  // MFT last"): since RW-H-012 (58e9978, 2026-12-01) stop() leaks the
+  // COM set in BOTH branches — the measured caller-driven-release AV
+  // (the 2026-12-01 comment in stop()'s clean branch below, and the
+  // D3D12 comment in releaseOwned() below) applies to the clean
+  // branch too — so the old UNCONDITIONAL release here freed the
+  // device under a leaked (still-alive) MFT. Bounded growth: one
+  // device pair per stopped encoder session — the same rate as the
+  // already-documented COM-set leak (one session = one 8-frame batch
+  // under PacedMfH264Encoder; see that file's LEAK MODEL header).
+  // The paths that still release here: the encoder was never started,
+  // or its MFT died (dead_) before stop() — releaseOwned() released
+  // the COM set, so no leaked MFT worker can reference the device.
+  if (!wedged_leaked_) {
+    if (d3d_mgr_) {
+      d3d_mgr_->Release();
+      d3d_mgr_ = nullptr;
+    }
+    if (d3d12_) {
+      d3d12_->Release();
+      d3d12_ = nullptr;
+    }
   }
   if (q_cs_inited_) DeleteCriticalSection(&q_cs_);
 }
@@ -619,7 +641,18 @@ bool MfH264Encoder::startInner(uint32_t width, uint32_t height,
                         MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT |
                             MFT_ENUM_FLAG_HARDWARE,
                         nullptr, &filter, nullptr, &arr, &count);
-  if (FAILED(he) || !arr) return false;
+  if (FAILED(he) || !arr) {
+    // HI-BOX-ENCODE-CRASH-FIX: name the failure — before this fix this
+    // early return left start_detail_ EMPTY, so a failed start() could
+    // reach the file log as capture.encoder_start_failed detail=""
+    // (the 2026-12-06 live run). The token carries the MFTEnum2
+    // HRESULT (0x00000000 = the S_OK-but-null-array case).
+    char buf[64];
+    snprintf(buf, sizeof(buf), "mft_enum_failed 0x%08X",
+             static_cast<unsigned>(he));
+    start_detail_ = buf;
+    return false;
+  }
 
   // Measured on the dev PC 2026-11-28 (SDK 26100, Win11 26H2, RTX 5080):
   // the NVIDIA MFT activates and negotiates, rejects system-memory NV12

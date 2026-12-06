@@ -162,6 +162,18 @@ struct FakeEncoderStats {
   // start() to fail and carry a per-candidate failure detail.
   bool fail_start = false;
   std::string start_detail;
+  // HI-BOX-ENCODE-CRASH-FIX (H3) test hooks: thread-affinity
+  // recording. requestKeyframe MUST run on the per-session worker
+  // thread (the encoder's only thread): pre-fix the resume path
+  // called it directly on the registry-notify thread while the worker
+  // could still be draining pre-minimize frames (data race).
+  // encode_thread = the thread of the FIRST encodeFrame call (= the
+  // worker); request_threads = the caller thread of EVERY
+  // requestKeyframe call (in call order).
+  std::mutex th_mu;
+  std::vector<std::thread::id> request_threads;
+  std::thread::id encode_thread;
+  bool encode_thread_set = false;
 };
 
 class FakeEncoder : public core::IVideoEncoder {
@@ -182,6 +194,16 @@ class FakeEncoder : public core::IVideoEncoder {
   }
   std::string lastStartDetail() const override { return st_->start_detail; }
   bool encodeFrame(const core::CapturedFrame& frame) override {
+    {
+      // HI-BOX-ENCODE-CRASH-FIX (H3): the first encodeFrame caller IS
+      // the per-session worker thread — record its identity for the
+      // thread-affinity assertions.
+      std::lock_guard<std::mutex> lk(st_->th_mu);
+      if (!st_->encode_thread_set) {
+        st_->encode_thread = std::this_thread::get_id();
+        st_->encode_thread_set = true;
+      }
+    }
     const int d = st_->delay_us.load();
     if (d > 0) std::this_thread::sleep_for(std::chrono::microseconds(d));
     core::EncodedFrame ef;
@@ -199,6 +221,11 @@ class FakeEncoder : public core::IVideoEncoder {
     return true;
   }
   void requestKeyframe() override {
+    {
+      // HI-BOX-ENCODE-CRASH-FIX (H3): record the caller thread.
+      std::lock_guard<std::mutex> lk(st_->th_mu);
+      st_->request_threads.push_back(std::this_thread::get_id());
+    }
     pending_keyframe_ = true;
     st_->keyframe_requests++;
   }
@@ -768,15 +795,27 @@ TEST(CapturePipeline, MinimizePauseResumeWithFreshFrameAndIdr) {
   EXPECT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Running);
   EXPECT_EQ(fx.source.startCount(id), 2);  // surface (re)started
   EXPECT_EQ(fx.mgr->metrics(id).keyframe_requests, idr_before + 1);
-  // The SAME encoder instance saw an IDR request at start AND at resume.
+  // The SAME encoder instance saw an IDR request at start AND at
+  // resume. HI-BOX-ENCODE-CRASH-FIX (H3): the resume-path request is
+  // now DEFERRED to the session worker thread (pre-fix it ran
+  // synchronously on the notify thread, racing the worker's
+  // encodeFrame — the data race this branch fixes), so the
+  // encoder-level count arrives asynchronously: bounded-wait instead
+  // of a synchronous check.
   auto st = fx.factory.current(id);
   ASSERT_TRUE(st != nullptr);
+  ASSERT_TRUE(waitFor([&] { return st->keyframe_requests.load() >= 2; }));
   EXPECT_EQ(st->keyframe_requests.load(), 2);
 
+  // The deferred request has LANDED (pending_keyframe set) before the
+  // next frame is emitted, so the frame-after-resume is
+  // deterministically the resume IDR — the test's namesake assertion
+  // stays live after the deferral fix.
   fx.source.emit(frame(id, 3, 300));
   ASSERT_TRUE(waitFor([&] {
     return fx.mgr->metrics(id).frames_delivered >= 2;
   }));
+  EXPECT_EQ(st->keyframe_frames.load(), 2);  // frame 1 (start IDR) + frame 3
 }
 
 TEST(CapturePipeline, MinimizeLowFpsPolicyConfigurable) {
@@ -1405,4 +1444,106 @@ TEST(CapturePipeline, EncoderStartSuccessReportsNoStartFailure) {
   EXPECT_EQ(fx.sink.encoderStartFailureCount(id), 0);
   EXPECT_EQ(fx.sink.errorCount(), 0u);
   EXPECT_TRUE(fx.mgr->isShared(id));
+}
+
+// ---------------------------------------------------------------------------
+// HI-BOX-ENCODE-CRASH-FIX (H-MEDIA): zero-geometry guard.
+//
+// A window record with w==0 or h==0 cannot produce a capturable
+// surface; pre-fix it created a degenerate session whose encoder start
+// failed with an EMPTY diagnostic detail (2026-12-06 live run: window
+// 2c5d32d3 logged capture.encoder_start_failed detail=""). The guard
+// refuses the start BEFORE any session/encoder/worker/surface is
+// created and reports the structured reason through the encoded sink
+// (the app layer turns it into the WARN capture.encoder_start_failed
+// detail="zero_geometry", immediately preceding the caller's
+// capture.share_failed line for the returned error).
+TEST(CapturePipeline, ZeroGeometryShareRefusedWithReason) {
+  Fixture fx;
+  fx.start();
+  core::WindowRecord rec;
+  rec.window_id = "zero-geo-1";
+  rec.hwnd = "0xZG";
+  rec.pid = 4242;
+  // surface_kind defaults to IndependentTopLevel — the only kind
+  // shareWindow accepts (a hand-built record needs no registry).
+  rec.width_px = 0;
+  rec.height_px = 0;
+  EXPECT_EQ(fx.mgr->shareWindow(rec), core::CaptureError::SourceUnavailable);
+  // No session, no encoder, no surface, no worker: nothing created.
+  EXPECT_FALSE(fx.mgr->isShared("zero-geo-1"));
+  EXPECT_EQ(fx.source.startCount("zero-geo-1"), 0);
+  EXPECT_EQ(fx.factory.current("zero-geo-1"), nullptr);
+  // The structured reason travelled through the sink hook.
+  EXPECT_EQ(fx.sink.encoderStartFailureCount("zero-geo-1"), 1);
+  EXPECT_EQ(fx.sink.lastEncoderStartFailure("zero-geo-1"), "zero_geometry");
+  // The degenerate HALF-geometry record is refused the same way.
+  rec.window_id = "zero-geo-2";
+  rec.width_px = 640;
+  rec.height_px = 0;
+  EXPECT_EQ(fx.mgr->shareWindow(rec), core::CaptureError::SourceUnavailable);
+  EXPECT_FALSE(fx.mgr->isShared("zero-geo-2"));
+  EXPECT_EQ(fx.source.startCount("zero-geo-2"), 0);
+  EXPECT_EQ(fx.sink.encoderStartFailureCount("zero-geo-2"), 1);
+  EXPECT_EQ(fx.sink.lastEncoderStartFailure("zero-geo-2"), "zero_geometry");
+}
+
+// HI-BOX-ENCODE-CRASH-FIX (H3): the resume path's IDR request is
+// DEFERRED to the session worker thread.
+//
+// Pre-fix the resume path in onRegistryNotification called
+// enc->requestKeyframe() DIRECTLY on the registry-notify thread while
+// the worker could still be draining pre-minimize frames (the Pause
+// path stops the SURFACE, not the worker): requestKeyframe -> recycle
+// mutates the encoder's inner state concurrently with the worker's
+// encodeFrame — a data race (UAF/double-free class). The fix defers
+// the request through a per-session flag the worker services in its
+// loop. This test pins the thread affinity: the resume-path
+// requestKeyframe must arrive on the worker thread (the first
+// encodeFrame caller), not on the notify thread. The START-path
+// request (startSession, before the worker exists) legitimately runs
+// on the caller thread — asserted as the baseline.
+TEST(CapturePipeline, ResumeKeyframeRequestRunsOnWorkerThread) {
+  Fixture fx;
+  fx.start();
+  const std::string id = createWin(fx.reg, *fx.mgr, "0xKF", 4242);
+  ASSERT_EQ(fx.share(id), core::CaptureError::None);
+  auto st = fx.factory.current(id);
+  ASSERT_NE(st, nullptr);
+  // Drive one frame so the worker thread encodes (records its id).
+  fx.source.emit(frame(id, 1, 1000));
+  ASSERT_TRUE(waitFor([&] { return st->encoded.load() >= 1; }));
+  std::thread::id worker_thread;
+  {
+    std::lock_guard<std::mutex> lk(st->th_mu);
+    ASSERT_TRUE(st->encode_thread_set);
+    worker_thread = st->encode_thread;
+  }
+  // The start-path keyframe request (before the worker exists) ran on
+  // this (test) thread — the baseline for the assertion below.
+  {
+    std::lock_guard<std::mutex> lk(st->th_mu);
+    ASSERT_GE(st->request_threads.size(), 1u);
+    EXPECT_NE(st->request_threads.front(), worker_thread);
+  }
+  // Minimize -> Paused (the default policy), then restore -> the
+  // resume path. The worker is idle by now (the frame was drained
+  // before the minimize), so the deferred request must still run on
+  // the worker thread.
+  setMinimized(fx.reg, *fx.mgr, "0xKF", true);
+  ASSERT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Paused);
+  setMinimized(fx.reg, *fx.mgr, "0xKF", false);
+  // The deferred requestKeyframe must arrive on the worker thread.
+  // Pre-fix the resume path called it on the notify thread (here:
+  // this test thread) -> this wait times out and the test fails.
+  const bool on_worker = waitFor([&] {
+    std::lock_guard<std::mutex> lk(st->th_mu);
+    return !st->request_threads.empty() &&
+           st->request_threads.back() == worker_thread;
+  });
+  EXPECT_TRUE(on_worker);
+  // Sanity: the resume path DID request a keyframe (start + resume =
+  // 2) and the session is Running again.
+  EXPECT_EQ(fx.mgr->metrics(id).keyframe_requests, 2u);
+  EXPECT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Running);
 }

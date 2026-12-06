@@ -38,6 +38,14 @@ struct CaptureSessionManager::Session {
   std::mutex worker_mu;
   std::condition_variable worker_cv;
   std::atomic<bool> stop_worker{false};
+  // HI-BOX-ENCODE-CRASH-FIX (H3): a keyframe request deferred from
+  // the registry-notify (resume) path to the WORKER thread — the only
+  // thread allowed to touch the encoder. In the worker's cv predicate;
+  // the worker clears it (exchange) before calling requestKeyframe.
+  // Pre-fix the resume path called requestKeyframe() directly on the
+  // notify thread, racing the worker's encodeFrame (both mutate the
+  // encoder's inner state — a data race, UAF/double-free class).
+  std::atomic<bool> keyframe_pending{false};
   bool worker_joined = false;  // guarded by the manager mutex
   std::atomic<bool> fps_active{false};
   FpsGate fps_gate;  // guarded by worker_mu; the worker is its only user
@@ -271,6 +279,22 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
                                                  bool auto_shared,
                                                  uint64_t now_us) {
   const CaptureManagerConfig& cfg = impl_->config;
+  // HI-BOX-ENCODE-CRASH-FIX: zero-geometry guard. A record with
+  // w==0 or h==0 cannot produce a capturable surface; pre-fix it
+  // created a degenerate session whose encoder start failed with an
+  // EMPTY diagnostic detail (the 2026-12-06 live run: window
+  // 2c5d32d3 logged capture.encoder_start_failed detail=""). Refuse
+  // the start BEFORE any session/encoder/worker/surface is created.
+  // The structured reason goes through the encoded sink (the app layer
+  // logs WARN capture.encoder_start_failed detail="zero_geometry",
+  // immediately preceding the capture.share_failed line the caller
+  // emits for the returned error — the established idiom for an
+  // aborted start; window identity only, never window contents).
+  if (record.width_px == 0 || record.height_px == 0) {
+    impl_->encoded_sink.onEncoderStartFailed(record.window_id,
+                                             "zero_geometry");
+    return CaptureError::SourceUnavailable;
+  }
   std::lock_guard<std::mutex> td(impl_->teardown_mu);
 
   Session* s = nullptr;
@@ -411,16 +435,30 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
   {
     std::lock_guard<std::mutex> mu(impl_->mu);
     s->stop_worker.store(false);
+    s->keyframe_pending.store(false);  // fresh worker: no stale request
     s->worker_joined = false;
     s->worker = std::thread([this, s] {
       for (;;) {
         {
           std::unique_lock<std::mutex> lk(s->worker_mu);
           s->worker_cv.wait(lk, [s] {
-            return s->stop_worker.load() || s->gate.depth() > 0;
+            return s->stop_worker.load() || s->keyframe_pending.load() ||
+                   s->gate.depth() > 0;
           });
         }
         if (s->stop_worker.load() && s->gate.depth() == 0) break;
+        // HI-BOX-ENCODE-CRASH-FIX (H3): a keyframe request deferred
+        // from the resume path (registry-notify thread) runs HERE —
+        // on the worker thread, the only thread that touches the
+        // encoder. requestKeyframe -> recycle mutates the encoder's
+        // inner state (drain + EOS + fresh MFT); calling it from the
+        // notify thread while this worker could still be draining
+        // pre-minimize frames was a data race (UAF/double-free class).
+        // Skipped while stopping (the session is ending;
+        // joinAndRelease stops the encoder right after the join).
+        if (s->keyframe_pending.exchange(false) && !s->stop_worker.load()) {
+          if (s->encoder) s->encoder->requestKeyframe();
+        }
         CapturedFrame frame;
         if (!s->gate.pop(frame)) {
           if (s->stop_worker.load()) break;
@@ -701,8 +739,11 @@ void CaptureSessionManager::onRegistryNotification(const RegistryNotification& n
     }
     CaptureError err = CaptureError::None;
     if (do_start) err = impl_->source.startSurface(req, *this);
-    IVideoEncoder* enc = nullptr;
     bool resume_failed = false;
+    // Pinned: teardown_mu is held above (unshare/recreate serialize
+    // on it), so the Session cannot be destroyed while `resumed` is
+    // used below.
+    Session* resumed = nullptr;
     {
       std::lock_guard<std::mutex> mu(impl_->mu);
       auto it = impl_->sessions.find(rec.window_id);
@@ -720,7 +761,19 @@ void CaptureSessionManager::onRegistryNotification(const RegistryNotification& n
         }
         s.fps_active.store(false);
         s.metrics.fps_target = 0;
-        enc = s.encoder.get();
+        // HI-BOX-ENCODE-CRASH-FIX (H3): the IDR request is DEFERRED to
+        // the session worker (flag + notify below). Pre-fix this block
+        // captured `enc = s.encoder.get()` and the code after the
+        // block called enc->requestKeyframe() — on the registry-notify
+        // thread — while the worker could still be draining
+        // pre-minimize frames (the Pause path stops the SURFACE, not
+        // the worker): requestKeyframe -> recycle mutates the
+        // encoder's inner MFT state concurrently with the worker's
+        // encodeFrame reading it — a data race (UAF/double-free
+        // class). The worker is the only thread allowed to touch the
+        // encoder (see the worker loop).
+        s.keyframe_pending.store(true);
+        resumed = &s;
       } else {
         s.metrics.error_count++;  // stays Paused; the next restore retry
         // HI-BOX-VIDEO-FIX (H-MEDIA): this failure used to be
@@ -738,7 +791,14 @@ void CaptureSessionManager::onRegistryNotification(const RegistryNotification& n
       // logging sink writes the structured log line only).
       impl_->encoded_sink.onSurfaceResumeFailed(rec.window_id, err);
     }
-    if (enc) enc->requestKeyframe();  // outside the lock
+    if (resumed) {
+      // Wake the worker so it performs the deferred requestKeyframe
+      // (keyframe_pending is in the worker's cv predicate — no lost
+      // wakeup). Lock order: teardown_mu (held) -> worker_mu, a
+      // sub-order of the manager's fixed teardown_mu -> mu ->
+      // worker_mu order.
+      notifyWorker(*resumed);
+    }
   }
 }
 

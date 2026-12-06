@@ -39,6 +39,17 @@
 // never produces (see ReconfigureSizeMidStream: leaked predecessor +
 // fresh instance is green).
 //
+// HI-BOX-ENCODE-CRASH-FIX (2026-12-06): the inner encoder's D3D12
+// device + DXGI device manager now leak TOGETHER with the leaked COM
+// set — the leaked MFT's async worker thread may reference the device
+// through the manager, so the device must outlive it (the pre-fix
+// destructor released the device under a live leaked MFT: heap
+// corruption, the 2026-12-06 live crash). NOTE: the inner encoder's
+// stop() leaks on EVERY stop of a live MFT (the 2026-12-01
+// caller-driven-release fault applies to the CLEAN branch too —
+// see ~MfH264Encoder), so under this wrapper the bounded leak rate is
+// one COM set + one device pair per batch.
+//
 // requestKeyframe() without an in-flight stream is a no-op (a fresh
 // stream's first output is an IDR anyway — a post-START_OF_STREAM
 // empty COMMAND_FLUSH is measured to leave the encoder producing no
@@ -194,6 +205,15 @@ bool PacedMfH264Encoder::ensureInner() {
     // the inner encoder here; the manager reads lastStartDetail()
     // through this wrapper after start() returns false).
     start_detail_ = enc->lastStartDetail();
+    if (start_detail_.empty()) {
+      // HI-BOX-ENCODE-CRASH-FIX: defensive — every inner start()
+      // failure path names its reason (audited: invalid_geometry /
+      // mft_enum_failed / the per-candidate fallback detail /
+      // mft_cxx_exception), but a non-empty detail is THIS wrapper's
+      // contract: an unnamed inner failure must still never log
+      // detail="".
+      start_detail_ = "inner_no_detail";
+    }
     return false;
   }
   selected_ = enc->selectedEncoder();
@@ -235,7 +255,19 @@ void PacedMfH264Encoder::recycle(uint32_t drain_timeout_ms) {
 
 bool PacedMfH264Encoder::start(uint32_t width, uint32_t height,
                                uint32_t fps_hint) {
-  if (width == 0 || height == 0) return false;
+  if (width == 0 || height == 0) {
+    // HI-BOX-ENCODE-CRASH-FIX: name the failure BEFORE the early
+    // return — pre-fix this path returned false WITHOUT setting
+    // start_detail_, so the manager's capture.encoder_start_failed log
+    // carried detail="" (the 2026-12-06 live run: window 2c5d32d3,
+    // zero/degenerate geometry). ensureInner never runs on this path,
+    // so the inner encoder's own "invalid_geometry" token never
+    // reached the wrapper. Geometry values are not secret (window
+    // dimensions only — never window contents).
+    start_detail_ = "invalid_geometry w=" + std::to_string(width) +
+                    " h=" + std::to_string(height);
+    return false;
+  }
   if (inner_) {
     // Defensive re-start (the manager normally hands a fresh wrapper
     // instance after a size change): re-establish at the new geometry.
