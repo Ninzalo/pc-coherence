@@ -759,6 +759,156 @@ TEST(AppSession, ZeroGeometryHelperDoesNotStealAnchor) {
   EXPECT_NE(h_after.role, core::WindowRole::Main);
 }
 
+TEST(AppSession, GeometryArrivalReCorrelatesZeroGeometryWindow) {
+  // HI-BOX-NO-VIDEO-FIX (Fix 2): a window first sighted hidden/unsized
+  // is tracked 0x0 (MakeFullInfo publishes client-area geometry ONLY
+  // for a non-empty rect); the anchor heuristic skips 0x0 at first
+  // sight. When the window later renders, the 0 -> non-zero geometry
+  // transition re-runs correlation (mergeInto): the window anchors
+  // (role Main) and the Reannounce carries the session to the wire —
+  // pre-fix the window stayed uncorrelated/unannounced forever (the
+  // UGREEN-NAS pattern).
+  core::WindowRegistry reg;
+  reg.registerSession("sess", 100);
+
+  // First sight: 0x0, hidden, no owner — PID alone never correlates.
+  auto first = makeInfo("0xW", 100);
+  first.has_geometry = false;
+  first.width_px = 0;
+  first.height_px = 0;
+  first.visible = false;
+  auto n0 = reg.applyEvent(ev(core::WinEventKind::Create, first));
+  ASSERT_EQ(n0.size(), 1u);
+  EXPECT_EQ(n0[0].kind, core::RegistryNotificationKind::Announce);
+  EXPECT_EQ(n0[0].record.app_session_id, "");
+
+  // Geometry arrives (the window renders): re-correlation -> anchor.
+  auto n1 = reg.applyEvent(moveResize("0xW", 10, 20, 640, 480, 100));
+  bool saw_reannounce = false;
+  for (const auto& n : n1) {
+    if (n.kind == core::RegistryNotificationKind::Reannounce &&
+        n.record.app_session_id == "sess")
+      saw_reannounce = true;
+  }
+  EXPECT_TRUE(saw_reannounce);
+  const auto rec = reg.findByHwnd("0xW").value();
+  EXPECT_EQ(rec.app_session_id, "sess");
+  EXPECT_EQ(rec.role, core::WindowRole::Main);
+
+  // Idempotent: a later geometry update neither re-correlates nor
+  // double-announces the session (the record already has it).
+  auto n2 = reg.applyEvent(moveResize("0xW", 10, 20, 800, 600, 100));
+  for (const auto& n : n2) {
+    EXPECT_NE(n.kind, core::RegistryNotificationKind::Reannounce);
+  }
+  const auto rec2 = reg.findByHwnd("0xW").value();
+  EXPECT_EQ(rec2.app_session_id, "sess");
+  EXPECT_EQ(rec2.role, core::WindowRole::Main);
+}
+
+TEST(AppSession, ScanGeometryArrivalReCorrelatesZeroGeometryWindow) {
+  // The same Fix-2 recovery on the reconciliation-scan path: a window
+  // recovered by a scan with NO geometry (missed CREATE while 0x0),
+  // then seen with geometry by a later scan — the scan-driven merge
+  // re-correlates it exactly like the event path.
+  core::WindowRegistry reg;
+  reg.registerSession("sess", 100);
+
+  auto first = makeInfo("0xW", 100);
+  first.has_geometry = false;
+  first.width_px = 0;
+  first.height_px = 0;
+  first.visible = false;
+  auto n0 = reg.reconcile({first}, reg.eventSequence());
+  ASSERT_EQ(n0.size(), 1u);
+  EXPECT_EQ(n0[0].kind, core::RegistryNotificationKind::Announce);
+  EXPECT_EQ(n0[0].record.app_session_id, "");
+
+  // The later scan sees the rendered window: geometry + visibility.
+  auto second = makeInfo("0xW", 100);
+  second.visible = false;  // still hidden — only geometry changed
+  auto n1 = reg.reconcile({second}, reg.eventSequence());
+  bool saw_reannounce = false;
+  for (const auto& n : n1) {
+    if (n.kind == core::RegistryNotificationKind::Reannounce &&
+        n.record.app_session_id == "sess")
+      saw_reannounce = true;
+  }
+  EXPECT_TRUE(saw_reannounce);
+  const auto rec = reg.findByHwnd("0xW").value();
+  EXPECT_EQ(rec.app_session_id, "sess");
+  EXPECT_EQ(rec.role, core::WindowRole::Main);
+  EXPECT_EQ(rec.width_px, 100u);
+  EXPECT_EQ(rec.height_px, 50u);
+}
+
+TEST(AppSession, AnchorSessionPrimaryWindowClaimsFirstSizedTopLevel) {
+  // HI-BOX-NO-VIDEO-FIX (Fix 1): the deterministic launch-flow path.
+  // The main window is tracked BEFORE the session is registered (the
+  // launch flow registers the session post-launch), so first sight had
+  // no session to correlate with; anchorSessionPrimaryWindow claims it
+  // once it has a real client area — no wait for a later event.
+  core::WindowRegistry reg;
+  const std::string idm = create(reg, "0xM", 100);
+  EXPECT_EQ(reg.find(idm).value().app_session_id, "");
+
+  reg.registerSession("sess", 100);
+  std::vector<core::RegistryNotification> out;
+  EXPECT_TRUE(reg.anchorSessionPrimaryWindow("sess", out));
+  bool saw_reannounce = false;
+  for (const auto& n : out) {
+    if (n.kind == core::RegistryNotificationKind::Reannounce &&
+        n.record.window_id == idm && n.record.app_session_id == "sess")
+      saw_reannounce = true;
+  }
+  EXPECT_TRUE(saw_reannounce);
+  const auto rec = reg.findByHwnd("0xM").value();
+  EXPECT_EQ(rec.app_session_id, "sess");
+  EXPECT_EQ(rec.role, core::WindowRole::Main);
+
+  // Idempotent: a second call is a no-op (the anchor is established;
+  // the launch flow does not override it).
+  std::vector<core::RegistryNotification> out2;
+  EXPECT_FALSE(reg.anchorSessionPrimaryWindow("sess", out2));
+  EXPECT_TRUE(out2.empty());
+
+  // A session with no tracked window yet: false + no notifications
+  // (the caller retries on a later batch).
+  reg.registerSession("sess2", 999);
+  std::vector<core::RegistryNotification> out3;
+  EXPECT_FALSE(reg.anchorSessionPrimaryWindow("sess2", out3));
+  EXPECT_TRUE(out3.empty());
+}
+
+TEST(AppSession, ReRegisterSessionKeepsAnchor) {
+  // HI-BOX-NO-VIDEO-FIX (Fix 1): the launch flow re-registers the app
+  // session on every notification batch (the pid set grows as the app
+  // spawns processes). Re-registration must NOT wipe the anchor: a
+  // wiped anchor lets the first-sight heuristic re-claim a DIFFERENT
+  // window as Main (double-Main) and undoes the deterministic
+  // launch-flow anchor.
+  core::WindowRegistry reg;
+  reg.registerSession("sess", 100);
+  const std::string idm = create(reg, "0xM", 100);
+  EXPECT_EQ(reg.find(idm).value().role, core::WindowRole::Main);
+
+  // The heuristic already anchored 0xM: the deterministic path is a
+  // no-op (it never overrides an established anchor).
+  std::vector<core::RegistryNotification> out;
+  EXPECT_FALSE(reg.anchorSessionPrimaryWindow("sess", out));
+
+  // Re-register with a grown pid set: the anchor + membership survive.
+  reg.registerSession("sess", 100, {100, 200});
+  EXPECT_EQ(reg.find(idm).value().app_session_id, "sess");
+  EXPECT_EQ(reg.find(idm).value().role, core::WindowRole::Main);
+
+  // A second top-level of the PRIMARY pid does NOT steal the anchor
+  // (pre-fix a wiped anchor would let it claim Main here).
+  const std::string idn = create(reg, "0xN", 100);
+  EXPECT_EQ(reg.find(idn).value().app_session_id, "");
+  EXPECT_NE(reg.find(idn).value().role, core::WindowRole::Main);
+}
+
 TEST(AppSession, AssociateWindowExplicit) {
   core::WindowRegistry reg;
   reg.registerSession("sess", 100);

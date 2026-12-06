@@ -293,6 +293,11 @@ class WindowRegistry {
   // anchor (the application's main window — the definition of the session,
   // not a PID-only correlation of an auxiliary window); the launch flow
   // may instead call setSessionAnchor() when it detects the window.
+  // RE-registration of an existing session_id is non-destructive: it
+  // refreshes the pid set but KEEPS the established anchor + members
+  // (the launch flow syncs every notification batch; a wipe would undo
+  // the deterministic launch-flow anchor and let the anchor heuristic
+  // re-claim a different window — HI-BOX-NO-VIDEO-FIX Fix 1).
   void registerSession(const std::string& session_id, uint32_t primary_pid,
                        const std::vector<uint32_t>& known_pids = {});
 
@@ -304,6 +309,22 @@ class WindowRegistry {
   // window.
   bool setSessionAnchor(const std::string& session_id,
                         const std::string& window_id);
+
+  // HI-BOX-NO-VIDEO-FIX (Fix 1): the launch flow's DETERMINISTIC
+  // anchor path (the "setSessionAnchor() is the deterministic path for
+  // that edge case" named in the correlateWithSession comment). For a
+  // freshly-eligible session with NO anchor yet, claims the first
+  // tracked top-level window of the primary pid with a real client
+  // area (the same criteria as the correlateWithSession anchor
+  // heuristic) as the session's anchor — session assigned, role Main,
+  // member registered — and emits the Reannounce into `out` so the
+  // emitter/manager see it. Returns false (no notification) when the
+  // session already has an anchor or no candidate is tracked yet
+  // (the caller retries on a later batch). This closes the "main
+  // window first sighted without geometry" edge case deterministically
+  // — no wait for a later notification.
+  bool anchorSessionPrimaryWindow(const std::string& session_id,
+                                  std::vector<RegistryNotification>& out);
 
   // Explicit association (e.g. a window detected for a launched app).
   // Returns false for an unknown window or session.

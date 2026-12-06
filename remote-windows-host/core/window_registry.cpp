@@ -40,6 +40,17 @@ void WindowRegistry::registerSession(const std::string& session_id,
                                      uint32_t primary_pid,
                                      const std::vector<uint32_t>& known_pids) {
   std::lock_guard<std::mutex> lk(mu_);
+  auto it = sessions_.find(session_id);
+  if (it != sessions_.end()) {
+    // HI-BOX-NO-VIDEO-FIX (Fix 1): re-registration of a LIVE session
+    // (the launch flow syncs every notification batch) refreshes the
+    // pid set but KEEPS the established anchor + members — a wipe
+    // would undo the deterministic launch-flow anchor (Fix 1) and let
+    // the anchor heuristic re-claim a different window (double-Main).
+    it->second.primary_pid = primary_pid;
+    it->second.known_pids = known_pids;
+    return;
+  }
   Session s;
   s.primary_pid = primary_pid;
   s.known_pids = known_pids;
@@ -99,6 +110,39 @@ bool WindowRegistry::setSessionAnchor(const std::string& session_id,
     emitReannounce(rec, out);
   }
   return true;
+}
+
+bool WindowRegistry::anchorSessionPrimaryWindow(
+    const std::string& session_id, std::vector<RegistryNotification>& out) {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto sit = sessions_.find(session_id);
+  if (sit == sessions_.end()) return false;
+  // No-op when the session already has an anchor (the heuristic may
+  // have claimed it on a window event; the launch flow does not
+  // override an established anchor).
+  if (sit->second.anchor_window_id) return false;
+
+  // The same criteria as the correlateWithSession anchor heuristic:
+  // a top-level window of the primary pid with a REAL client area.
+  // by_hwnd_ iteration order is stable (HWND-ordered map), so the
+  // claim is deterministic for the single-candidate case (the common
+  // one); with several uncorrelated top-levels the first in iteration
+  // order wins — sight-order is not recoverable for windows tracked
+  // before the session was registered.
+  for (auto& [hwnd, rec] : by_hwnd_) {
+    if (rec.pid != sit->second.primary_pid) continue;
+    if (rec.surface_kind != WindowSurfaceKind::IndependentTopLevel) continue;
+    if (rec.width_px == 0 || rec.height_px == 0) continue;
+
+    rec.app_session_id = session_id;
+    sit->second.anchor_window_id = rec.window_id;
+    sit->second.member_hwnds.push_back(rec.hwnd);
+    rec.role = WindowRole::Main;
+    refreshModality(rec.hwnd, out);
+    emitReannounce(rec, out);
+    return true;
+  }
+  return false;  // no candidate tracked yet — the caller retries
 }
 
 bool WindowRegistry::associateWindow(const std::string& window_id,
@@ -266,6 +310,16 @@ WindowRecord& WindowRegistry::mergeInto(const std::string& hwnd,
   if (info.has_class && info.window_class != rec.window_class)
     rec.window_class = info.window_class;  // internal only: no wire field
 
+  // HI-BOX-NO-VIDEO-FIX (Fix 2): remember the pre-update geometry so a
+  // 0 -> non-zero transition (a window first sighted hidden/unsized
+  // that later renders) can re-run correlation. MakeFullInfo publishes
+  // client-area geometry ONLY for a non-empty rect, so such a window
+  // is tracked with 0x0 and the first-sight anchor heuristic skips it;
+  // before this fix geometry arriving later never re-triggered
+  // correlation, and the window stayed uncorrelated/unannounced
+  // forever (the UGREEN-NAS pattern).
+  const bool had_zero_geometry = (rec.width_px == 0 || rec.height_px == 0);
+
   if (info.has_geometry &&
       (info.x != rec.x || info.y != rec.y ||
        info.width_px != rec.width_px || info.height_px != rec.height_px ||
@@ -277,6 +331,16 @@ WindowRecord& WindowRegistry::mergeInto(const std::string& hwnd,
     rec.dpi_scale_percent = info.dpi_scale_percent;
     rec.seq_geometry = ++seq_;
     wire_changed = true;
+  }
+
+  // Geometry just arrived for a still-uncorrelated record: give the
+  // anchor heuristic (and the ADR-0006 evidence rules) their second
+  // chance. Idempotent — correlateWithSession returns immediately for
+  // an already-correlated record, and a session assignment is picked
+  // up by the session_changed check below (Reannounce).
+  if (had_zero_geometry && rec.width_px > 0 && rec.height_px > 0 &&
+      rec.app_session_id.empty()) {
+    correlateWithSession(rec);
   }
 
   if (info.has_visibility && info.visible != rec.visible) {
@@ -656,6 +720,7 @@ std::vector<RegistryNotification> WindowRegistry::reconcile(
     bool wire_changed = false;
     bool modality_dirty = false;
     bool rel_resolved_now = false;
+    bool session_correlated_now = false;  // Fix 2 (scan path)
 
     if (info.has_title && rec.seq_title <= scan_started_at &&
         info.title != rec.title) {
@@ -665,6 +730,10 @@ std::vector<RegistryNotification> WindowRegistry::reconcile(
     }
     if (info.has_class && info.window_class != rec.window_class)
       rec.window_class = info.window_class;  // internal only
+    // HI-BOX-NO-VIDEO-FIX (Fix 2, scan path): the same 0 -> non-zero
+    // geometry re-correlation as mergeInto — a window first sighted
+    // hidden/unsized is recovered by the reconciliation scan too.
+    const bool had_zero_geometry = (rec.width_px == 0 || rec.height_px == 0);
     if (info.has_geometry && rec.seq_geometry <= scan_started_at &&
         (info.x != rec.x || info.y != rec.y ||
          info.width_px != rec.width_px || info.height_px != rec.height_px ||
@@ -676,6 +745,10 @@ std::vector<RegistryNotification> WindowRegistry::reconcile(
       rec.dpi_scale_percent = info.dpi_scale_percent;
       rec.seq_geometry = ++seq_;
       wire_changed = true;
+    }
+    if (had_zero_geometry && rec.width_px > 0 && rec.height_px > 0 &&
+        rec.app_session_id.empty()) {
+      session_correlated_now = !correlateWithSession(rec).empty();
     }
     if (info.has_visibility && rec.seq_visibility <= scan_started_at &&
         info.visible != rec.visible) {
@@ -722,7 +795,11 @@ std::vector<RegistryNotification> WindowRegistry::reconcile(
     if (modality_dirty) refreshModality(rec.hwnd, out);
     if (wire_changed)
       out.push_back({RegistryNotificationKind::Update, rec.window_id, rec, {}});
-    if (rel_resolved_now) {
+    // Fix 2 (scan path): a session assigned by the geometry-arrival
+    // re-correlation gets the same Reannounce as the relationship
+    // path (the client upserts on window_id; the manager's AutoStart
+    // policy re-evaluates it).
+    if (rel_resolved_now || session_correlated_now) {
       finalizeRole(rec);
       emitReannounce(rec, out);
     }
