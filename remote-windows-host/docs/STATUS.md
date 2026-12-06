@@ -187,11 +187,137 @@ from the records above):**
 
 ---
 
+Last updated: 2026-12-06 (HI-BOX-ENCODE-CRASH-FIX-V2 integration —
+INTEGRATION — MERGED (FF) @ `f849cbe3be1496c32ca59c08b5a7cb22a457fd74`:
+main fast-forwarded from `7eb11f2a19a41754838bea6dd5e74c1b6361cc47`
+to `f849cbe3be1496c32ca59c08b5a7cb22a457fd74` and pushed to origin/main
+— exact (merge-base == pre-merge main; zero conflicts; host-tree only,
+5 files, +352/-43: core/nv12_convert.hpp NEW,
+tests/nv12_convert_test.cpp NEW, tests/CMakeLists.txt,
+win32/video/h264_encoder_mf.cpp, docs/STATUS.md; no
+protocol/snapshot/client-tree/test-vector/AGENTS.md/USER-ACTIONS.md
+edits). The branch was already based on main's pre-merge head, so the
+merge was a pure fast-forward. Independent integration re-verify at the
+EXACT merged code head `f849cbe3be1496c32ca59c08b5a7cb22a457fd74`
+(clean worktree; re-verified, not trusted from the branch's own claims):
+
+**BUG-PROOF gate — all three legs independently confirmed by the
+integrator (the critical gate: v1 @ 9b8cca4d was hypothesis-driven and
+MISSED the write site; v2 is proof-driven).** LEG 1 (ASAN): the
+integrator re-extracted the pre-fix `bgra_to_nv12` VERBATIM from
+`7eb11f2a19a41754838bea6dd5e74c1b6361cc47`
+(win32/video/h264_encoder_mf.cpp) and re-ran `-fsanitize=address`:
+`heap-buffer-overflow ... WRITE of size 1` at the chroma write for ODD
+geometry — 321x200, 320x201, 321x201, 1367x769, and the dump-proven
+937x661 (fault address 0 bytes past a 929,035-byte region =
+937*661*3/2); EVEN geometry (1920x1080, 640x480, 936x660) passes clean;
+the FIXED `core::bgra_to_nv12` is ASAN-clean on ALL eight geometries
+(937x661 fixed size 929,835 = 619,357 + 310,478). LEG 2 (dump
+forensics, accepted from the on-record round-2 DIAG hand-parse; geometry
+re-verified here): the crashing capture-worker (tid 9828) in
+rwh-host.exe.18772.dmp holds a CapturedFrame width=937 (0x3a9),
+height=661 (0x295) — BOTH ODD — Bgra8, pixels vector exactly 2,477,428
+bytes = 937*661*4; exception 0xC0000374 at ntdll+0x112FC5 (detection
+site, NOT the write site — deferred detection is why v1 missed). LEG 3
+(arithmetic, recomputed independently): 937x661 pre-fix alloc 929,035;
+Y plane 619,357; chroma space 309,678; chroma writes
+ceil(937/2)*ceil(661/2)*2 = 469*331*2 = 310,478 => **800 bytes past the
+end per frame**; fix alloc 937*661 + 310,478 = 929,835 fits exactly;
+EVEN geometry (936x660, 1920x1080, 640x480) old == new — byte-identical
+no-op. The conversion logic in the new header is VERBATIM-IDENTICAL to
+the pre-fix code (programmatically verified: identical modulo the
+`inline` keyword and the sizing line); exactly ONE caller existed at
+base (the win32 encodeFrame site) — no missed callers.
+
+**macOS host tree:** `cmake --build remote-windows-host/build -j` clean
+(`ninja: no work to do` — artifacts in sync at the head); ctest verbatim
+`100% tests passed out of 367` — run TWICE (367 = 364 pre-branch
+baseline + 3 new Nv12Convert cases: EvenGeometryBufferSizeUnchanged,
+OddGeometryBufferSizeFitsChromaWrites incl. the dump-proven 937x661,
+CrashGeometryConversionCompletesInRange); all three PASS on macOS
+(#342-#344), zero skips in either run. git status clean at the head.
+
+**Windows runner at the merged code head** (DESKTOP-PC;
+`C:\rwh\pc-coherence` checkout moved from 9b8cca4d to the merged head by
+`prepare -Sha f849cbe3be1496c32ca59c08b5a7cb22a457fd74`; `package` NOT
+run — re-staging is a separate later step; `clean` NOT run; rwh-host
+left STOPPED, the UGREEN NAS orphaned processes untouched). FIRST MSVC
+compile of the new code: `tests\CMakeFiles\nv12_convert_test.dir\
+nv12_convert_test.cpp.obj` [1/8] + `CMakeFiles\rwh_win32_video.dir\
+win32\video\h264_encoder_mf.cpp.obj` [3/8]; all 8 targets linked incl.
+rwh-host.exe. Key lines verbatim:
+- prepare: `RWH status=prepared` + `RWH
+  sha=f849cbe3be1496c32ca59c08b5a7cb22a457fd74`
+- build: `RWH sha=f849cbe3be1496c32ca59c08b5a7cb22a457fd74` + `RWH
+  status=build_ok`
+- unit-tests: `100% tests passed out of 415` + `RWH ctest_exit=0` +
+  `RWH status=tests_ok` (415 = 412 reported at the 9b8cca4d baseline +
+  3 new; 408 executed + the SAME 7 by-design session-0 GTEST_SKIPs as
+  the baseline: 388/389/390/392/393/394/415). The three new tests all
+  PASS and are NOT session-0-skipped (portable): Nv12Convert.
+  EvenGeometryBufferSizeUnchanged, Nv12Convert.
+  OddGeometryBufferSizeFitsChromaWrites, Nv12Convert.
+  CrashGeometryConversionCompletesInRange.
+- selftest: `RWH selftest_exit=0` + `RWH status=selftest_ok`
+  (`{"selftest":true,"passed":true,...,"media_handshake":"accepted",
+  "media_keyframe":"received","media_packets":3}`).
+
+Prior runner baseline (NOT re-run, quoted for the record): v1 head
+`9b8cca4d803228fbcf5c1d74f595091d642c3bbe` = build_ok / tests_ok 412
+reported (405 executed + 7 by-design session-0 skips) / selftest_ok;
+mac ctest baseline pre-v2-branch = 364/364 at 9b8cca4d.
+
+Protocol sha256 `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+UNCHANGED in both trees (host canonical + client pinned snapshot,
+byte-identical), re-verified at the merged head; snapshot
+`shasum -a 256 -c SHA256SUMS` = 30/30 OK.
+
+**Ownership verdict (file-level via git log --follow; house rule: file
+ownership wins over the AGENTS.md table; AGENTS.md untouched):**
+- win32/video/h264_encoder_mf.cpp — H-MEDIA encoder owner (created by
+  `29180ab89701d17fc3be4053e5b10ad4e4b130fe` RW-H-012 "Media Foundation
+  H.264 encoder backend behind the IVideoEncoder seam"; prior touches
+  `a7c464d91430d9e22076544fc9c242b8550fe21e` +
+  `aa54041cff1fa44625069311706fdc14918f55fa` — git log --follow +
+  rev-parse verified).
+- core/nv12_convert.hpp — NEW file created by H-MEDIA for the encoder
+  (precedent: the v1 crash-fix `aa54041cff1fa44625069311706fdc14918f55fa`
+  touched core/capture_session_manager.cpp for the zero-geometry guard —
+  file-level-wins convention).
+- tests/nv12_convert_test.cpp — NEW, mirrors the production lineage;
+  tests/CMakeLists.txt — shared portable-test registration (history:
+  edited by media/power/FR-12 tasks alike).
+**Verdict: in-ownership; no cross-owner edits.**
+
+**Review deviations: NONE.** The implementer's report checked out on
+every auditable claim (diffstat 5 files +352/-43; ctest 367 = 364+3;
+protocol sha256 both trees; verbatim conversion logic; single caller).
+Cosmetic only: tests/nv12_convert_test.cpp lacks a trailing newline.
+
+The branch's own pre-merge entry (immediately below) is superseded only
+in its "NOT MERGED" markers (updated to MERGED (FF) @
+`f849cbe3be1496c32ca59c08b5a7cb22a457fd74`); its branch-head
+verification is confirmed by this re-verify at the exact merged head.
+
+**Closing / empirical gate:** (a) the LIVE E2E re-run — the
+USER-ACTIONS.md (repo root) procedure after re-staging the new exe —
+is the CONFIRMATION gate for this fix: the 0xC0000374 crash must be
+GONE on the odd-geometry UGREEN NAS window (937x661-class). (b) The
+PAGE-HEAP (gflags page heap for rwh-host.exe) live run is DEMOTED to
+a FALLBACK — warranted ONLY if the crash RECURS post-fix (a recurrence
+would implicate the MFT-internal path; requires human approval + a PC
+change). (c) Next ops: re-stage (runner `package` at the new head) +
+human console launch + fresh pairing code + full E2E checklist.
+
+---
+
 Last updated: 2026-12-06 (HI-BOX-ENCODE-CRASH-FIX-V2 — H-MEDIA — branch
 `agent/H-MEDIA/HI-BOX-ENCODE-CRASH-FIX-V2`, base main @
 `7eb11f2a19a41754838bea6dd5e74c1b6361cc47` (== origin/main at branch
-time; clean tree) — **NOT MERGED**; left unmerged for integration
-review. Root cause of the 0xC0000374 encode crash FOUND and FIXED —
+time; clean tree) — **MERGED (FF) @
+`f849cbe3be1496c32ca59c08b5a7cb22a457fd74`** (INTEGRATION record above;
+this pre-merge marker is superseded). Root cause of the 0xC0000374
+encode crash FOUND and FIXED —
 VERDICT: **OURS (fixable), code-level proof** — `bgra_to_nv12`
 under-allocates the NV12 buffer for ODD width/height.
 
@@ -298,7 +424,9 @@ for the zero-geometry guard). `tests/CMakeLists.txt` is the shared
 portable-test registration list. No cross-owner edits; AGENTS.md NOT
 edited; no client-tree / protocol / snapshot / test-vector /
 USER-ACTIONS.md changes. **Verdict: in-ownership; no cross-owner
-edits.** **NOT MERGED** — do NOT re-stage before integration.
+edits.** **MERGED (FF) @
+`f849cbe3be1496c32ca59c08b5a7cb22a457fd74`** (INTEGRATION record above;
+re-staging is gated on the closing ops there).
 
 ---
 
