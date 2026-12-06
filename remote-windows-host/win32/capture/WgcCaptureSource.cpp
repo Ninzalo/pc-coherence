@@ -239,6 +239,12 @@ struct WgcCaptureSource::Surface {
   std::thread cadence;
   std::atomic<uint64_t> frame_requests{0};
   std::atomic<bool> stopping{false};
+  // HI-BOX-WGC-THREAD-FIX: set by the frame handler's OWN error path
+  // (mid-frame exception) before it stops the surface, so reportOnce's
+  // clean-stop guard does not suppress the handler's own error report
+  // (otherwise the manager is never notified: silent zero-video plus,
+  // with the self-erase gone, an unreclaimed surface).
+  std::atomic<bool> error_stopping{false};
   std::atomic<bool> reported{false};
   std::atomic<bool> start_done{false};
   core::CaptureError start_err{core::CaptureError::InternalError};
@@ -556,8 +562,17 @@ core::CaptureError WgcCaptureSource::startOnThread(Surface& s) {
         // Any WinRT/D3D failure mid-frame: stop the surface and report
         // once (the manager decides recreation vs permanent end).
         s.handler_errors.fetch_add(1);
+        // HI-BOX-WGC-THREAD-FIX: mark this stop as error-initiated so
+        // reportOnce's clean-stop guard does not swallow it.
+        s.error_stopping.store(true);
         s.stopping.store(true);
         s.stop_cv.notify_all();
+        // reportOnce MUST remain the LAST access to s: it can
+        // synchronously destroy this Surface via the manager's
+        // recreation path (onSourceError -> startSession ->
+        // startSurface retirement -> join + ~Surface on THIS thread).
+        // (The null-frame threshold path above relies on the same
+        // invariant: reportOnce, then return.)
         reportOnce(s, CaptureError::SourceClosed);
       }
     });
@@ -577,7 +592,11 @@ core::CaptureError WgcCaptureSource::startOnThread(Surface& s) {
 
 void WgcCaptureSource::reportOnce(Surface& s, core::CaptureError error) {
   if (s.reported.exchange(true)) return;
-  if (s.stopping.load() && s.start_done.load()) {
+  // HI-BOX-WGC-THREAD-FIX: suppress ONLY a genuinely clean external
+  // stop (stopSurface/requestStop). error_stopping marks a stop driven
+  // by the frame handler's own error path — that error must still be
+  // reported, or the manager never recreates the dead surface.
+  if (s.stopping.load() && s.start_done.load() && !s.error_stopping.load()) {
     // Clean user-initiated stop won the race: the manager already
     // unshared the session; reporting would only count an error.
     return;
@@ -719,15 +738,17 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
     diagLog("stop", s.window_id.c_str(), line, monotonicUs());
   }
   ::CoUninitialize();
-  // Self-erase: only if this surface is still the live entry (an
-  // explicit stop/start may have already moved it out).
-  {
-    std::lock_guard<std::mutex> mu(impl_->mu);
-    auto it = impl_->surfaces.find(s.window_id);
-    if (it != impl_->surfaces.end() && it->second.get() == &s) {
-      impl_->surfaces.erase(it);
-    }
-  }
+  // HI-BOX-WGC-THREAD-FIX (0xc0000409): NO self-erase here. The former
+  // self-erase block ran ~Surface() ON THIS THREAD, destroying the
+  // `worker` member (LAST-declared => destroyed FIRST) while it was
+  // still joinable — it is this very thread => std::thread::~thread on
+  // a joinable thread => std::terminate => abort => __fastfail.
+  // Reclaim is the map owners' job: they move the surface OUT of
+  // impl_->surfaces BEFORE join + delete on a safe (non-worker)
+  // thread — startSurface retirement / timeout / failure, stopSurface,
+  // ~WgcCaptureSource. A mid-frame handler error is reported via
+  // reportOnce (error_stopping) so the manager recreates the surface;
+  // nothing is left unreclaimed.
 }
 
 // ------------------------------------------------------ public API

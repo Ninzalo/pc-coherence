@@ -187,6 +187,122 @@ from the records above):**
 
 ---
 
+Last updated: 2026-12-06 (HI-BOX-WGC-THREAD-FIX — H-MEDIA — branch
+`agent/H-MEDIA/HI-BOX-WGC-THREAD-FIX`, base main @
+`694b8f182a08f68a824539c761f1cea20fcde26f` (== origin/main at branch
+time; clean tree) — PENDING integration. Root cause of the rwh-host
+0xc0000409 capture crash FOUND and FIXED — VERDICT: OURS (fixable),
+code-level proof: the WGC capture worker destroyed its own joinable
+`std::thread` member from inside the worker thread (std::terminate =>
+abort => __fastfail => 0xc0000409 in ucrtbase.dll) a few seconds
+after the client launches a remote app and the host starts WGC video
+capture. Windows page heap was enabled and stayed clean (no
+0xC0000005) — a LOGIC bug, not memory corruption.
+
+**THE BUG (deterministic on 3 reachable paths).**
+`win32/capture/WgcCaptureSource.cpp`: `struct Surface` has TWO
+`std::thread` members — `cadence` and `worker` (the LAST data member,
+so `~Surface` destroys it FIRST). The `worker` thread runs
+`surfaceWorker(Surface&)`, whose tail held a "self-erase" block: if
+the surface was still the live `impl_->surfaces` entry, the worker
+erased ITSELF from the map — running `~Surface()` ON THE WORKER
+THREAD. `~Surface` then destroys `worker` while it still holds the
+handle of the currently-running, never-joined thread = JOINABLE =>
+`std::thread::~thread()` on a joinable thread => `std::terminate()`
+([thread.thread.dest]; MSVC conforms) => abort => __fastfail =>
+0xc0000409. Reachable deterministically on: (1) WGC start failure
+(the worker tears down and self-erases while `startSurface` is still
+blocked on `start_cv`); (2) start timeout (10 s — the worker's
+self-erase fires before `startSurface`'s erase-after-join); (3)
+mid-frame handler exception (the catch sets `stopping`, the worker
+wakes, tears down, self-erases). In all three the surface is still
+mapped when the worker reaches the self-erase.
+
+**THE FIX (2 changes, `win32/capture/WgcCaptureSource.cpp` only).**
+PART 1 (PRIMARY — kills the crash): the self-erase block at the tail
+of `surfaceWorker` is REMOVED. The worker NEVER destroys its own
+joinable thread object; `~Surface` now runs exclusively on safe
+(non-worker) threads via the existing reclaim paths, which all move
+the surface OUT of `impl_->surfaces` BEFORE join + delete. PART 2
+(COMPANION — restores error visibility + reclaim): the frame
+handler's catch sets `stopping` BEFORE calling `reportOnce`, whose
+clean-stop guard (`stopping && start_done`) then MISFIRED and
+SWALLOWED the real SourceClosed — the manager was never notified
+(silent zero-video; with the self-erase gone, an unreclaimed
+surface). NEW `Surface::error_stopping` flag: the handler catch sets
+it and the guard now suppresses ONLY a genuinely clean external stop
+(`stopping && start_done && !error_stopping`). Clean-stop suppression
+for genuine external stops is UNCHANGED. Design choice: a distinct
+flag, NOT reordering (calling `reportOnce` before setting
+`stopping`), because `reportOnce` can SYNCHRONOUSLY DESTROY the
+Surface — `onSourceError` -> `startSession` -> `startSurface`
+retirement moves the old surface out, joins its worker, and deletes
+it ON THE CALLER (frame-handler) THREAD (`startSession` calls
+`startSurface` synchronously, outside the manager lock). Reordering
+would leave the catch block touching a freed `s` (use-after-free).
+`reportOnce` as the LAST access to `s` is the invariant the
+null-frame-threshold path (`reportOnce`, then `return`) already
+relies on; the catch now matches it.
+
+**PATH-BY-PATH RECLAIM VERIFICATION (every Surface destruction/
+retirement path).** (1) `startSurface` retirement of a previous
+surface: moved out + erased under the map lock; `retired->worker.
+join()` on the startSurface thread; `~Surface` there — `worker`
+post-join is non-joinable; `cadence` was joined FIRST by the
+worker's teardown (`if (s.cadence.joinable()) s.cadence.join();`) =>
+SAFE. (2) `startSurface` failure path: requestStop + join, THEN
+erase => post-join `~thread` non-joinable => SAFE. (3)
+`startSurface` timeout path: requestStop + join + erase => SAFE.
+(4) `stopSurface`: move-out + erase under the lock; requestStop +
+join + delete on the caller thread => SAFE. (5) `~WgcCaptureSource`:
+all surfaces moved out + map cleared under the lock; joins after =>
+SAFE (see RESIDUAL for a pre-existing latent defect there — NOT
+introduced and NOT fixed here). (6) Mid-frame handler error:
+reportOnce (error_stopping) => manager notified => bounded
+recreation retires the old surface via path (1); if recreation is
+unavailable the surface stays mapped with an exited worker and is
+reclaimed later by stopSurface/unshare/destructor (join of an
+exited thread returns immediately) => NO LEAK, NO terminate. No
+path destroys a joinable thread from inside the worker thread; no
+path leaks the Surface.
+
+**RESIDUAL (pre-existing, observed during the audit, NOT fixed —
+out of scope of the minimal-diff mandate).** `~WgcCaptureSource`
+moves each map entry out (`victims.push_back(std::move(s))`) and
+THEN calls `s->requestStop()` on the moved-from (null) unique_ptr —
+a latent null-dereference IF the destructor ever runs with a
+non-empty surface map. Latent in practice: in `AppController` the
+manager is destroyed BEFORE the source (reverse declaration order)
+and `~CaptureSessionManager` unshares every session (`unshareWindow`
+=> `stopSurface`), draining the adapter map first — the loop body is
+not reached in normal teardown. Recommended one-line follow-up:
+call `requestStop()` BEFORE the move (or `victims.back()->
+requestStop()`).
+
+**Tests.** `win32/capture/WgcCaptureSource.cpp` is Win32-only
+(Windows.Graphics.Capture; `rwh_win32_capture` is `if(WIN32)`-gated)
+— NOT compile-verified on macOS (AGENTS.md); **NOT RUN** here, never
+PASS. The Windows runner (DESKTOP-PC) is the compile gate at
+integration; the behavioral gate is the live E2E re-run (the
+0xc0000409 must be GONE when the client launches a remote app and
+the host captures). No Win32 test is faked on macOS.
+
+**Baselines.** macOS host tree `cmake --build remote-windows-host/
+build -j` clean; ctest verbatim `100% tests passed out of 367` —
+the portable baseline is UNCHANGED (this branch touches no portable
+code; the win32 capture target is not built on macOS). Windows
+runner: **NOT RUN** at this head (gated to the runner; recorded NOT
+RUN, never PASS).
+
+**Ownership verdict.** Touched host path —
+`win32/capture/WgcCaptureSource.cpp` (H-MEDIA / the capture owner
+per `git log --follow`) — is within file-level ownership. No
+cross-owner edits (manager/core untouched); AGENTS.md NOT edited;
+no client-tree / protocol / snapshot / test-vector / USER-ACTIONS.md
+changes. **Verdict: in-ownership; no cross-owner edits.**
+
+---
+
 Last updated: 2026-12-06 (HI-BOX-ENCODE-CRASH-FIX-V2 integration —
 INTEGRATION — MERGED (FF) @ `f849cbe3be1496c32ca59c08b5a7cb22a457fd74`:
 main fast-forwarded from `7eb11f2a19a41754838bea6dd5e74c1b6361cc47`
