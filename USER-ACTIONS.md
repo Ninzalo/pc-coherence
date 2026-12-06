@@ -1,21 +1,27 @@
 # pc-coherence — Human-Gated Acceptance Actions (USER-ACTIONS)
 
-**Current state (updated 2026-12-05, LATEST-VERSION-FINAL docs pass).**
+**Current state (updated 2026-12-06 — the re-run now targets the 9b8cca4 encode-crash-fix image; 2026-12-05 LATEST-VERSION-FINAL docs pass below).**
 The docs pass landed on main via branch
 `agent/DOCS/LATEST-VERSION-FINAL` — **MERGED (FF) @
 `0e4193ee78a6a0ac148774f8565a05ecd59a0e69`** (INTEGRATION, 2026-12-05;
 exact FF from pre-merge main `7ce7ffcb00c8a6b452fe59418b785b991113e98b`;
 4 docs files, zero source files; re-verification evidence: the
 CURRENT STATE sections of both trees' `docs/STATUS.md`). This
-file's re-run procedure is unchanged by the merge and remains the
+file's re-run procedure was unchanged by that merge and remains the
 single source of truth. Written at pre-merge main
 `7ce7ffcb00c8a6b452fe59418b785b991113e98b` (== origin/main, clean
-tree). The 2026-12-05 session merged 7 tasks (table below); this
-file's "Re-run procedure" is the SINGLE SOURCE OF TRUTH for the re-run
-against the NEW staged image (host exe sha256
-`d3c81209c23641b737881ed313c89d06deae61c66040ced000a3fbebfbe902a3`,
-client inner binary sha256
-`c2688605e59f9be7693f3a6bbb169efd87d9324f15ee7ca73e7c57377a45c24e`).
+tree). The 2026-12-05 session merged 7 tasks and the 2026-12-06
+session merged the encode-crash fix (table below); this file's
+"Re-run procedure" is the SINGLE SOURCE OF TRUTH for the re-run
+against the NEW staged image (host exe
+`C:\rwh\release\9b8cca4d803228fbcf5c1d74f595091d642c3bbe\rwh-host.exe`,
+sha256 `96e4377afa88f12e45854adc5a97fb615e0283d17bc24b8c26ae354ea43dda30`,
+3,149,824 bytes — the encode-crash-fix build; the PREVIOUS image,
+sha256 `d3c81209c23641b737881ed313c89d06deae61c66040ced000a3fbebfbe902a3`,
+CRASHED `0xC0000374` (STATUS_HEAP_CORRUPTION) on the 2026-12-06 live
+E2E and is SUPERSEDED — do NOT launch it; client inner binary sha256
+`c2688605e59f9be7693f3a6bbb169efd87d9324f15ee7ca73e7c57377a45c24e` —
+UNCHANGED, the fix is host-only).
 The state recorded in the previous revision of this file (main
 `02249801ae410ad8d734856cde14915c8e52f340` / `33c5bf430d2a7dbae73aa3111af7ce8ffb4315e1`,
 baselines 322/2366, host exe sha256
@@ -28,7 +34,7 @@ is SUPERSEDED by this section; the per-item history in this file and
 the dated entries in the trees' `docs/STATUS.md` remain the historical
 record.
 
-## 2026-12-05 session — merges on main (branch head → integration record)
+## 2026-12-05/06 sessions — merges on main (branch head → integration record)
 
 | # | Task (role) | Branch head (code + entry) | Integration record |
 |---|---|---|---|
@@ -38,28 +44,38 @@ record.
 | 4 | FR-12 CLIENT — `AppCloseModel`, Close column (2nd column), shared vectors (client tree) | `413ab9eee26056813a13344682aa603ac69c4f26` | `723d410f11bdb961111633ddb653bd50adf70099` |
 | 5 | DOCS — favorites + shutdown user-confirmation docs (live E2E 2026-12-04/05) | `02249801ae410ad8d734856cde14915c8e52f340` | `33c5bf430d2a7dbae73aa3111af7ce8ffb4315e1` |
 | 6 | SLEEP FIX (H-POWER) — first-power-request wrong denial (pre-call-state misread); portable `core/power_privilege_decision.hpp` + 7 tests | `e04ff2ce6b3d50756477520694524f9d32650251` | `e5c6cf36fd532918b91b40d591bb3298a85d7ee9` |
-| 7 | HI-BOX CLIENT FIXES (C-WINDOWS) — close-button teardown-on-ok for MAIN video windows (idempotent); `.resizable` + contentMinSize 560×240 + wrapping fps/resize hints (client tree) | `a14328390c269df04db71ac6252581fe6a50c905` (code; branch head `12e196a2e94fb9d19ce3e34941b0717d56ec4e82`) | `7ce7ffcb00c8a6b452fe59418b785b991113e98b` (= current main) |
+| 7 | HI-BOX CLIENT FIXES (C-WINDOWS) — close-button teardown-on-ok for MAIN video windows (idempotent); `.resizable` + contentMinSize 560×240 + wrapping fps/resize hints (client tree) | `a14328390c269df04db71ac6252581fe6a50c905` (code; branch head `12e196a2e94fb9d19ce3e34941b0717d56ec4e82`) | `7ce7ffcb00c8a6b452fe59418b785b991113e98b` |
+| 8 | HI-BOX-ENCODE-CRASH-FIX (H-MEDIA) — destructor leak-gate (D3D12 device pair leaks with a leaked MFT), empty-diagnostic closure, zero-geometry guard, resume-path keyframe race fix | `9b8cca4d803228fbcf5c1d74f595091d642c3bbe` (branch head; code commit `aa54041cff1fa44625069311706fdc14918f55fa`) | `109b3987b9d59278d8331dcdea704505066d1007` (= current main) |
 
 Every SHA in the table resolves via
 `git rev-parse --verify <sha>^{commit}` at main.
 
-Verified baselines at current main:
+Verified baselines (CURRENT image = code head
+`9b8cca4d803228fbcf5c1d74f595091d642c3bbe`; main
+`109b3987b9d59278d8331dcdea704505066d1007` carries it docs-only):
 
-- Windows Host, macOS-portable core: **362/362** ctest (verified at
-  `e04ff2ce6b3d50756477520694524f9d32650251`; every commit on top is
-  docs-only and touches no host file).
+- Windows Host, macOS-portable core: **364/364** ctest (verified at
+  `9b8cca4d803228fbcf5c1d74f595091d642c3bbe`, run TWICE — 364 = 362
+  prior-head baseline + 2 new portable tests; HISTORY: 362/362 at
+  `e04ff2ce6b3d50756477520694524f9d32650251`).
 - Windows Host, Windows runner (DESKTOP-PC) at
-  `e04ff2ce6b3d50756477520694524f9d32650251`: `RWH status=build_ok`,
-  ctest **409 reported / 402 executed** (the 7 = by-design session-0
+  `9b8cca4d803228fbcf5c1d74f595091d642c3bbe`: `RWH status=build_ok`,
+  ctest **412 reported / 405 executed** (the 7 = by-design session-0
   live-capture skips) / `RWH status=tests_ok`, `RWH selftest_exit=0` /
-  `RWH status=selftest_ok`.
+  `RWH status=selftest_ok`; staged artifact
+  `C:\rwh\release\9b8cca4d803228fbcf5c1d74f595091d642c3bbe\rwh-host.exe`
+  + `RWH status=package_ok` (2026-12-06). HISTORY (superseded image):
+  build_ok / 409 reported / 402 executed / selftest_ok at
+  `e04ff2ce6b3d50756477520694524f9d32650251`.
 - macOS Client (at `a14328390c269df04db71ac6252581fe6a50c905`,
-  docs-only `7ce7ffcb00c8a6b452fe59418b785b991113e98b` on top):
+  docs-only `7ce7ffcb00c8a6b452fe59418b785b991113e98b` on top; client
+  tree UNCHANGED since — the encode-crash fix is host-only):
   **2515/2515** checks (26 suites) + full clean `swift build -c
-  release` exit 0.
+  release` exit 0 (baseline carries to the current image).
 - Protocol schema **0.2.0**: sha256
   `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
-  byte-identical in both trees (re-verified 2026-12-05 at main);
+  byte-identical in both trees (UNCHANGED by the encode-crash fix;
+  re-verified 2026-12-06 at the merged head);
   golden vectors: the 25-vector bundle (16 valid + 9 invalid
   top-level envelope vectors) exercised by the host's golden-vector
   suite, plus 2 media vectors in `test-vectors/media/`; the client
@@ -68,14 +84,27 @@ Verified baselines at current main:
 Current artifacts (these are THE current-state references — they
 replace every older artifact hash in this file):
 
-- **Windows Host (NEW image — carries the ENC-FIX, FR-12 host and
-  sleep fix):**
-  `C:\rwh\release\e04ff2ce6b3d50756477520694524f9d32650251\rwh-host.exe`,
+- **Windows Host (NEW image — the encode-crash-fix build; carries the
+  ENC-FIX, FR-12 host, sleep fix AND the encode-crash fix):**
+  `C:\rwh\release\9b8cca4d803228fbcf5c1d74f595091d642c3bbe\rwh-host.exe`,
   sha256
-  `d3c81209c23641b737881ed313c89d06deae61c66040ced000a3fbebfbe902a3`
-  (3,149,824 bytes; verified on the PC 2026-12-05 via `Get-FileHash`;
-  the runner-verified `e04ff2ce`-era build — the runner's `package`
-  stages `C:\rwh\build\rwh-host.exe` + 4 checkout docs, no rebuild).
+  `96e4377afa88f12e45854adc5a97fb615e0283d17bc24b8c26ae354ea43dda30`
+  (3,149,824 bytes — the SAME byte count as the superseded image, so
+  the HASH is the discriminator; staged + independently
+  `Get-FileHash`-verified on the PC 2026-12-06 by the ops child,
+  runner `RWH status=package_ok`; the runner's `package` stages
+  `C:\rwh\build\rwh-host.exe` + 4 checkout docs, no rebuild).
+  SUPERSEDED (HISTORY — do NOT launch): the previous image
+  `C:\rwh\release\e04ff2ce6b3d50756477520694524f9d32650251\rwh-host.exe`
+  (sha256 `d3c81209…`, 3,149,824 bytes) CRASHED `0xc0000374`
+  (STATUS_HEAP_CORRUPTION, ntdll) ~6 s after the first
+  `capture.encoder_start_failed detail=""` on the 2026-12-06 live E2E
+  (WER dump `C:\Users\Ninzalo\AppData\Local\CrashDumps\rwh-host.exe.13096.dmp`,
+  73 MB, preserved). Root cause — a latent MFT/D3D12 lifetime bug
+  (the destructor released the shared D3D12 device while a leaked MFT
+  async worker could reference it) + a resume-path requestKeyframe/
+  recycle thread race — is FIXED in the 9b8cca4 image; Host
+  `docs/STATUS.md` carries the full entry + merge record.
   Staged doc copies (Windows CRLF — their hashes differ from the
   Mac-tree hashes, expected; the repo tree is authoritative):
   `README.md` sha256
@@ -83,9 +112,14 @@ replace every older artifact hash in this file):
   `RELEASE_NOTES.md` sha256
   `b5c72090dc28ee927596cde5c379fb6d784f5836d497558676c07273dc3f8dfc`,
   `SECURITY.md` sha256
-  `4bcf739ca7790215f4d46e03e430143057efe39a28891e6395996a21ada3dbcf`,
-  `TROUBLESHOOTING.md` sha256
-  `3dac1ba85f52271e7b846bdbef2c39ca3620c310404a7efb2bd7d7c29b4c76f6`.
+  `4bcf739ca7790215f4d46e03e430143057efe39a28891e6395996a21ada3dbcf`
+  (all three UNCHANGED between the two code heads — git-verified — so
+  the 2026-12-05-recorded hashes carry over to the new staging);
+  `TROUBLESHOOTING.md` CHANGED between the heads (§9 appended) so its
+  2026-12-05-recorded staged hash
+  `3dac1ba85f52271e7b846bdbef2c39ca3620c310404a7efb2bd7d7c29b4c76f6`
+  is STALE for the new staging (the new staged copy was not re-hashed
+  in this docs pass; the repo tree is authoritative).
 - **macOS Client:**
   `remote-windows-client/dist/RemoteWindows.app` — rebuilt from main
   `7ce7ffcb00c8a6b452fe59418b785b991113e98b` (release, ad-hoc signed,
@@ -107,41 +141,56 @@ this image."**
 
 ---
 
-## Re-run procedure (SINGLE SOURCE OF TRUTH — the e04ff2ce image)
+## Re-run procedure (SINGLE SOURCE OF TRUTH — the 9b8cca4 image)
 
 Execution order: (a)–(f) are setup, (g) is the E2E checklist, (h) is
 the end state. **[H] = human console step** (physical PC),
 **[A] = agent-executable** (Mac-side UI + log verification).
 
-1. **(a) [H] PHYSICAL POWER-CYCLE DESKTOP-PC** — MANDATORY FIRST STEP.
-   D3D12 on this PC is restored ONLY by a physical power cycle: the
-   encoder has been dead since the 2026-12-04 SOFT shutdown/boot
-   (`D3D12CreateDevice` fails `0x80004002` while the GPU/driver report
-   healthy — the 2026-12-04 finding; the 2026-12-04/05 live session ran
-   on a soft-booted PC and EVERY launched app failed with
-   `capture.share_failed reason="internal_error"`, zero frames). A soft
-   power-off/boot does NOT restore it; there is NO WoL on this PC (user
-   declined), so use the physical power button. Wait for the desktop
-   (if the wired link lost its IP, the on-logon `netfix_wired` task
-   restores it — Host `docs/TROUBLESHOOTING.md` §8; the D3D12 remedy
-   itself is §9).
+1. **(a) [H] POWER-CYCLE — NOT needed for the CURRENT boot; STANDING
+   REMEDY for future soft boots.** D3D12 on the CURRENT 2026-12-06
+   boot is VERIFIED ALIVE: a direct probe (`C:\rwh\d3d12check`,
+   compiled on the PC) returned all adapters S_OK (Intel 0x8086/0x7D67,
+   NVIDIA RTX 5080 0x10DE/0x2C02, WARP, default feature level 12_0),
+   and the 2026-12-06 live session reached the encoder (the crash was
+   INSIDE the encoder), proving D3D12 worked on this boot — so SKIP
+   the power-cycle for this re-run. STANDING REMEDY (for FUTURE soft
+   boots): D3D12 on this PC has been restored ONLY by a physical power
+   cycle — the encoder was dead after the 2026-12-04 SOFT
+   shutdown/boot (`D3D12CreateDevice` fails `0x80004002` while the
+   GPU/driver report healthy — the 2026-12-04 finding; the 2026-12-04/05
+   live session ran on a soft-booted PC and EVERY launched app failed
+   with `capture.share_failed reason="internal_error"`, zero frames).
+   A soft power-off/boot does NOT restore it; there is NO WoL on this
+   PC (user declined), so use the physical power button. Nuance
+   (2026-12-06): a Fast Startup hybrid resume happened to suffice on
+   that boot, but a true cold boot via Windows **Restart** is the
+   reliable path. Wait for the desktop (if the wired link lost its IP,
+   the on-logon `netfix_wired` task restores it — Host
+   `docs/TROUBLESHOOTING.md` §8; the D3D12 remedy itself is §9).
 2. **(b) [H] AT THE PC'S CONSOLE (the interactive user session — NOT
-   over SSH): launch the NEW host image:**
-   `Start-Process "C:\rwh\release\e04ff2ce6b3d50756477520694524f9d32650251\rwh-host.exe"`.
+   over SSH): launch the NEW host image (the 9b8cca4 encode-crash-fix
+   build — do NOT launch the superseded e04ff2ce image, which CRASHED
+   0xC0000374 on the 2026-12-06 live E2E):**
+   `Start-Process "C:\rwh\release\9b8cca4d803228fbcf5c1d74f595091d642c3bbe\rwh-host.exe"`.
    Verify you launched the right image:
-   `Get-FileHash C:\rwh\release\e04ff2ce6b3d50756477520694524f9d32650251\rwh-host.exe -Algorithm SHA256`
-   → `D3C81209C23641B737881ED313C89D06DEAE61C66040CED000A3FBEBFBE902A3`
-   (3,149,824 bytes). The console is REQUIRED: the WGC consent prompt
-   (step d) can only be answered in the interactive session (session 0
-   cannot), and the host has NO auto-start — after a reboot, nothing
-   restarts it.
+   `Get-FileHash C:\rwh\release\9b8cca4d803228fbcf5c1d74f595091d642c3bbe\rwh-host.exe -Algorithm SHA256`
+   → `96E4377AFA88F12E45854ADC5A97FB615E0283D17BC24B8C26AE354EA43DDA30`
+   (3,149,824 bytes — the same byte count as the superseded image, so
+   the HASH is the discriminator). The console is REQUIRED: the WGC
+   consent prompt (step d) can only be answered in the interactive
+   session (session 0 cannot), and the host has NO auto-start — after
+   a reboot, nothing restarts it.
 3. **(c) [H] FIREWALL:** allow inbound TCP **47987** (signaling/control)
-   + **47988** (media) for the NEW exe on the **private** network — and
-   on **public** too if public access is wanted (the user allowed
-   public on the previous image). A blocked 47988 is the single most
-   common "no video" cause — Host `docs/TROUBLESHOOTING.md` §2.
+   + **47988** (media) for the NEW exe (the 9b8cca4 build) on the
+   **private** network — and on **public** too if public access is
+   wanted (the user allowed public on the previous image). The NEW exe
+   is a NEW program path, so Windows will likely show a FRESH firewall
+   prompt on first listen — allow it. A blocked 47988 is the single
+   most common "no video" cause — Host `docs/TROUBLESHOOTING.md` §2.
 4. **(d) [H] WGC CONSENT (MAY prompt):** on the FIRST app capture with
-   this NEW image Windows MAY show the screen-capture consent prompt
+   this NEW image (the 9b8cca4 build — a NEW image, so a FRESH consent
+   prompt is likely) Windows MAY show the screen-capture consent prompt
    for `rwh-host.exe` — **click Allow at the console if it appears**.
    Not certain: with the previous image the same-session capture passed
    without a consent-store entry. Consent is per-IMAGE — a grant to an
@@ -215,16 +264,21 @@ re-run; item 6 — second Mac — is independent).
 
 ## 1. One-time WGC consent for the production `rwh-host.exe`
 
-- **STATUS (2026-12-05):** PENDING for the current image (sha256
-  `d3c81209c23641b737881ed313c89d06deae61c66040ced000a3fbebfbe902a3`) —
+- **STATUS (2026-12-06):** PENDING for the current image (the 9b8cca4
+  encode-crash-fix build — sha256
+  `96e4377afa88f12e45854adc5a97fb615e0283d17bc24b8c26ae354ea43dda30`) —
   re-run step (d). The prompt MAY NOT appear: with the previous image
   the same-session capture passed without a consent-store entry; if it
   does appear, click Allow once. Consent is per-IMAGE and the image
-  rotated at the SLEEP-FIX merge (`e04ff2ce6b3d50756477520694524f9d32650251`):
-  a grant to any older image (e.g. the `66f6aeca…` image — sha256
-  `66f6aecab21bfcff27a889ed88494aad2f1f41918926fbe090e66ff8127d34be` —
-  or the `dec3167d…` image) or to a test binary does NOT cover the new
-  image.
+  rotated AGAIN at the ENCODE-CRASH-FIX merge (`9b8cca4…`) after the
+  SLEEP-FIX merge (`e04ff2ce6b3d50756477520694524f9d32650251`): a
+  grant to any older image — including the SUPERSEDED `d3c81209…`
+  image (sha256
+  `d3c81209c23641b737881ed313c89d06deae61c66040ced000a3fbebfbe902a3`),
+  the `66f6aeca…` image (sha256
+  `66f6aecab21bfcff27a889ed88494aad2f1f41918926fbe090e66ff8127d34be`),
+  or the `dec3167d…` image — or to a test binary does NOT cover the
+  new image.
 - **WHAT.** Grant the one-time Windows.Graphics.Capture consent for the
   production `rwh-host.exe` image, on DESKTOP-PC, in the INTERACTIVE
   user session (not over SSH).
@@ -356,7 +410,7 @@ re-run; item 6 — second Mac — is independent).
   client; (c) the client-driven path IS re-run step (g)8–9: power UI
   → SLEEP (expect `action="sleep" state="accepted"`; the 2026-12-04
   first-call `privilege_denied` bug is fixed at
-  `e04ff2ce6b3d5075647756477520694524f9d32650251`), verify
+  `e04ff2ce6b3d50756477520694524f9d32650251`), verify
   unreachability, wake (power button), power UI → SHUTDOWN (the
   10 s CANCELABLE dialog at the console — DO NOT cancel), verify
   unreachability. After a full reboot the PC may be unreachable until
@@ -454,23 +508,26 @@ re-run; item 6 — second Mac — is independent).
 
 ## PC state (as of this update)
 
-DESKTOP-PC is **ON** (re-verified over SSH 2026-12-05) — it served the
-2026-12-04/05 live E2E sessions (host.log 2026-12-04 08:40–18:29Z).
-The `rwh-host.exe` process is **NOT running** at the time of this
-writing — it exited after that session; the user relaunched it
-manually at the PC console for that run (there is NO auto-start). The
-NEW staged image is in place:
-`C:\rwh\release\e04ff2ce6b3d50756477520694524f9d32650251\rwh-host.exe`
-(sha256 `d3c81209c23641b737881ed313c89d06deae61c66040ced000a3fbebfbe902a3`,
-re-verified via `Get-FileHash` 2026-12-05). D3D12 is STILL dead — the
-next re-run starts with a full **PHYSICAL POWER-CYCLE** (re-run step
-(a); no WoL; a soft power-off does not restore it), then the console
-launch of the staged image (step (b)) + the one-time WGC consent IF
-prompted (step (d)). **END STATE after the re-run: the PC is OFF**
+DESKTOP-PC is **ON** (re-verified over SSH 2026-12-06) — it served the
+2026-12-04/05 live E2E sessions (host.log 2026-12-04 08:40–18:29Z) and
+the 2026-12-06 live session, in which the SUPERSEDED e04ff2ce-era
+image CRASHED (`0xc0000374` STATUS_HEAP_CORRUPTION — WER dump
+preserved; see the artifacts section). The NEW staged image is in
+place (staged + independently `Get-FileHash`-verified 2026-12-06):
+`C:\rwh\release\9b8cca4d803228fbcf5c1d74f595091d642c3bbe\rwh-host.exe`
+(sha256 `96e4377afa88f12e45854adc5a97fb615e0283d17bc24b8c26ae354ea43dda30`,
+3,149,824 bytes). The crashed host process is gone (there is NO
+auto-start) and the NEW image has NOT been launched for the re-run yet
+— step (b) does that at the console. D3D12 is VERIFIED ALIVE on the
+CURRENT boot (probe — all adapters S_OK; step (a)), so the next re-run
+does NOT need a power-cycle this time; it is the console launch of the
+staged image (step (b)) + the one-time WGC consent IF prompted (step
+(d)) + a fresh firewall prompt IF it appears (step (c); the new exe
+path = first listen). **END STATE after the re-run: the PC is OFF**
 (re-run step (h)). The Mac mini stays ON. The 2026-12-04 shutdown event
 itself (shutdown command + output, ssh-fail + ping verification,
 auto-start check) remains recorded in
-`remote-windows-host/docs/STATUS.md` (top closeout entry).
+`remote-windows-host/docs/STATUS.md` (its dated closeout entry).
 
 ---
 
@@ -486,14 +543,20 @@ written into docs, chat, or commits (Client `docs/TROUBLESHOOTING.md`
 
 **Honest limitation.** Until the re-run above is done on this image,
 the current version is **"agent-verified, human-unconfirmed on this
-image"**: every automated baseline is green at main
-`7ce7ffcb00c8a6b452fe59418b785b991113e98b`, the sleep fix is
-live-verified on the Windows runner (`Win32PowerSmoke
-.FirstCallNotWronglyDenied` = Passed at
-`e04ff2ce6b3d50756477520694524f9d32650251`), and the user verified
-favorites + the 10 s cancelable shutdown dialog live on 2026-12-04/05
-(the user CANCELLED that shutdown — it did not complete) — but no
-agent-run has ever produced real WGC pixels on a real display, and the
-live E2E for this image (video on UGREEN NAS / NVIDIA App / Clash
-Verge, close button, close-app, sleep, completed shutdown) is QUEUED
-behind the human power-cycle (re-run step (a)).
+image"**: every automated baseline is green at the current code head
+`9b8cca4d803228fbcf5c1d74f595091d642c3bbe` (main
+`109b3987b9d59278d8331dcdea704505066d1007` carries it docs-only), the
+sleep fix is live-verified on the Windows runner (`Win32PowerSmoke
+|.FirstCallNotWronglyDenied` = Passed at
+`e04ff2ce6b3d50756477520694524f9d32650251` — history; the fix is an
+ancestor of the current image), and the user verified favorites + the
+10 s cancelable shutdown dialog live on 2026-12-04/05 (the user
+CANCELLED that shutdown — it did not complete) — but no agent-run has
+ever produced real WGC pixels on a real display (the 2026-12-06 live
+session on the SUPERSEDED image crashed inside the encoder,
+`0xc0000374`, before completing), and the live E2E for this image
+(video on UGREEN NAS / NVIDIA App / Clash Verge, close button,
+close-app, sleep, completed shutdown) is QUEUED behind the human
+console re-run (steps (b)–(g); NO power-cycle needed for the current
+boot — D3D12 verified alive, step (a) is the standing remedy for
+future soft boots).
