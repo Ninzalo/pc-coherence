@@ -34,6 +34,7 @@
 #ifdef _WIN32
 #include "app/PacedMfH264Encoder.hpp"
 #include "app/Win32Env.hpp"
+#include "app/Win32PairingCodePipe.hpp"
 #include "core/capture_session_manager.hpp"
 #include "core/input_router.hpp"
 #include "core/power_service.hpp"
@@ -862,6 +863,32 @@ int AppController::runGui(const Options& opts) {
             {{"addr", addr}, {"port", std::to_string(actual)}});
 
 #ifdef _WIN32
+  // HI-BOX-PAIRING-CODE-QUERY: localhost-only pairing-code query
+  // channel. A machine-wide named pipe (\\.\pipe\rwh-pairing-code):
+  // no TCP port, no firewall surface, no 0.0.0.0 bind — and the
+  // global ("." prefix) namespace makes it reachable from ANY local
+  // session, including the non-interactive SSH session the
+  // coordinating agent runs. The provider is the SAME
+  // rotateOrCurrentCode path the tray's "Show pairing code..." uses,
+  // so a query never weakens the pairing security (300 s TTL,
+  // single-use consume, SourceIpPolicy untouched) and mints a fresh
+  // epoch only when none is active. The code reaches the querying
+  // process's STDOUT ONLY — never logged, never written to a file
+  // (AGENTS rule 9); the log events below carry no code material. A
+  // pipe that cannot be created (e.g. a second host instance —
+  // FILE_FLAG_FIRST_PIPE_INSTANCE) degrades the host like the tray
+  // icon: logged, never fatal.
+  Win32PairingCodePipeServer pairing_pipe(
+      [&handler]() { return handler.rotateOrCurrentCode(); });
+  {
+    std::string pipe_err;
+    if (pairing_pipe.start(pipe_err))
+      log.write(LogLevel::Info, "host.pairing_code_pipe", {});
+    else
+      log.write(LogLevel::Warn, "host.pairing_code_pipe_failed",
+                {{"error", pipe_err}});
+  }
+
   // Window discovery (FR-03) + the dedicated media channel (PROTOCOL §9,
   // ADR-0008: TCP 47988). Both degrade gracefully: a media bind failure
   // does not stop the signaling host (FR-10), and a window-hook failure
@@ -946,11 +973,15 @@ int AppController::runGui(const Options& opts) {
   }
 
 #ifdef _WIN32
-  // Teardown order: media push workers first (they read frame_store /
-  // capture_mgr / key_store — all still alive), then the window hook
-  // (it drives capture_mgr via notifications), then the signaling
-  // server; the capture manager + source tear down last via scope
-  // destruction (reverse construction order).
+  // Teardown order: the pairing-code pipe first (its worker's provider
+  // reads handler.pairing_ — still alive here; joining it before the
+  // rest stops new code queries during teardown), then the media push
+  // workers (they read frame_store / capture_mgr / key_store — all
+  // still alive), then the window hook (it drives capture_mgr via
+  // notifications), then the signaling server; the capture manager +
+  // source tear down last via scope destruction (reverse construction
+  // order).
+  pairing_pipe.stop();
   media_server.stop();
   window_source.stop();
 #endif
@@ -959,6 +990,28 @@ int AppController::runGui(const Options& opts) {
   log.write(LogLevel::Info, "host.stop",
             {{"envelopes", std::to_string(server.envelopesReceived())}});
   return rc;
+}
+
+int AppController::runGetPairingCode(const Options& opts) {
+  (void)opts;  // the query needs no options (fixed pipe name)
+#ifdef _WIN32
+  std::string code, err;
+  if (!QueryPairingCodeViaPipe(code, err)) {
+    // Secret-free reason to stderr; the code NEVER appears here (a
+    // failed query never learned one).
+    std::fprintf(stderr, "error: %s\n", err.c_str());
+    return 3;
+  }
+  // stdout ONLY — the sole sink for the code in this process. Never
+  // logged, never written to a file, never persisted (AGENTS rule 9).
+  std::printf("%s\n", code.c_str());
+  std::fflush(stdout);
+  return 0;
+#else
+  std::fprintf(stderr,
+               "error: --get-pairing-code is only supported on Windows\n");
+  return 3;
+#endif
 }
 
 int AppController::runProbeTray(const Options& opts) {

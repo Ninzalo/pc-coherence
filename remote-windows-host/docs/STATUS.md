@@ -187,6 +187,101 @@ from the records above):**
 
 ---
 
+Last updated: 2026-12-06 (HI-BOX-PAIRING-CODE-QUERY — H-FOUND — branch
+`agent/H-FOUND/HI-BOX-PAIRING-CODE-QUERY`, base main @
+`d29f730eb8dc25c0cf70cd3c7f3d44152e1cd4ad` — PENDING integration. Adds a
+secure LOCALHOST-ONLY way for a local caller on the PC to retrieve the
+host's CURRENT pairing code: a machine-wide named pipe served by the
+running GUI host + `rwh-host --get-pairing-code` (pure query-and-exit,
+prints ONLY the 6-digit code to stdout). Purpose: the coordinating agent
+(over SSH on the PC) can fetch the live pairing code to drive automated
+E2E pairing — replacing the human "read the code off the tray MessageBox"
+relay. Explicitly user-approved feature.)
+
+**WHY A NAMED PIPE (task requirement 1).** `\\.\pipe\rwh-pairing-code`
+— the leading "." puts it in the GLOBAL namespace, so it is visible to
+every session (session-0 services, non-interactive SSH). A named pipe is
+inherently local: no TCP port, no firewall surface, no 0.0.0.0 bind. A
+127.0.0.1 TCP listener was the fallback; the pipe was preferred (no port
+at all). Created with NULL security attributes → the process token's
+default SD (creator owner + SYSTEM + Administrators); other local
+standard users are denied.
+
+**SERVER (runGui).** `Win32PairingCodePipeServer`
+(app/Win32PairingCodePipe.hpp/.cpp, WIN32-only) starts AFTER
+`server.start` succeeds, is stopped FIRST in teardown (its worker's
+provider reads `handler.pairing_` — joined while the handler is alive).
+One worker thread; ONE persistent pipe instance reset between clients
+with DisconnectNamedPipe (the pipe NAME never disappears mid-life).
+`FILE_FLAG_FIRST_PIPE_INSTANCE` → a second host instance fails cleanly
+instead of shadowing. The code provider is
+`SignalingSessionHandler::rotateOrCurrentCode` — the SAME path the tray's
+"Show pairing code..." uses — so a query never weakens the pairing
+security (300 s TTL, single-use consume, SourceIpPolicy untouched) and
+mints a fresh epoch only when none is active (mirrors SessionAuth.cpp:605).
+Every wait is bounded or stop-interruptible (silent client 5 s, answer
+write 2 s, drain 1 s); a query can never hang the host. A pipe that
+cannot be created is logged and the host keeps serving (degraded, like
+the tray icon). Log events (`host.pairing_code_pipe`,
+`host.pairing_code_pipe_failed`) carry NO code material.
+
+**CLIENT (`--get-pairing-code`).** `AppController::runGetPairingCode` is
+pure query-and-exit: NEVER starts the tray/signaling/media server, never
+initializes the logger. Bounded connect (one ERROR_PIPE_BUSY retry),
+sends the exact request token, bounded read (CLI can never hang),
+validates the wire format, prints ONLY the code to stdout, exit 0.
+Host not running / no answer / bad format → secret-free stderr reason,
+exit 3. Exit codes: 0 = code printed, 1 = selftest failure, 2 = usage,
+3 = query failure.
+
+**SECRET POLICY (AGENTS rule 9 — explicit confirmation).** The code is
+secret material. It travels over the pipe to the querying process's
+STDOUT ONLY. It is NEVER logged (no new log field anywhere carries code
+material), NEVER written to a file, NEVER persisted. Garbage requests
+get NO answer and NO mint (the provider is not called), so a stray or
+probing connect can never read or rotate the code. The provider's return
+value is validated ("the code and nothing else") before it goes on the
+wire, and the client validates again before printing. The portable logic
+(app/PairingCodeQuery.hpp/.cpp) contains no logging whatsoever.
+
+**FILES.** NEW app/PairingCodeQuery.hpp/.cpp (portable request/response
+logic — unit-testable on any host); NEW app/Win32PairingCodePipe.hpp/.cpp
+(WIN32 named-pipe server + client); app/main.cpp (`--get-pairing-code`
+flag + usage); app/AppController.hpp/.cpp (Options.get_pairing_code,
+runGetPairingCode, runGui pipe start/stop); CMakeLists.txt (rwh-host
+sources); tests/CMakeLists.txt + NEW tests/pairing_code_query_test.cpp
+(portable) + NEW tests/win32_pairing_code_pipe_test.cpp (WIN32-only).
+
+**TESTS.** Portable (RAN on macOS, 2026-12-06): `pairing_code_query_test`
+— 5 tests, ALL PASS: exact-match contract, garbage-gets-no-answer-
+and-no-mint, malformed-provider-value defense, wire-format validation,
+and an E2E over the REAL SignalingSessionHandler + loopback channel
+(query → active code; client pairs with it → consumed; garbage → no
+answer; next query MINTS a fresh epoch; a second client pairs with the
+minted code). Full portable ctest: `100% tests passed out of 372`
+(baseline 367 + 5 new; unchanged elsewhere). Win32 pipe transport
+(app/Win32PairingCodePipe.cpp + win32_pairing_code_pipe_test):
+**NOT RUN on macOS by design** (named pipes do not compile there) —
+NOT RUN, never PASS; the Windows runner (DESKTOP-PC) is the compile+run
+gate at integration. The transport test is hermetic: TEST pipe name
+(never the production pipe), fake code provider, bounded waits, no host
+process touched. Tests never print live codes (boolean-form assertions
+even on failure).
+
+**Ownership verdict.** Touched host paths — app/ (H-FOUND shell),
+tests/, CMakeLists.txt, docs/STATUS.md — within file-level ownership
+for host app/infrastructure. No cross-owner edits (core/, network/,
+win32/, protocol/, client tree untouched); no AGENTS.md change; no
+protocol/snapshot/test-vector changes. **Verdict: in-ownership; no
+cross-owner edits.**
+
+**NEXT ACTION (parent-gated).** Integrate the branch; the Windows runner
+compile-gates app/Win32PairingCodePipe.cpp + win32_pairing_code_pipe_test;
+then the live E2E can use `rwh-host --get-pairing-code` over SSH instead
+of the tray MessageBox relay.
+
+---
+
 Last updated: 2026-12-06 (HI-BOX-WGC-THREAD-FIX — H-MEDIA — branch
 `agent/H-MEDIA/HI-BOX-WGC-THREAD-FIX`, base main @
 `694b8f182a08f68a824539c761f1cea20fcde26f` (== origin/main at branch

@@ -29,6 +29,10 @@ struct Options {
   bool selftest = false;
   // Diagnostic: window-creation bisect (see runProbeTray).
   bool probe_tray = false;
+  // HI-BOX-PAIRING-CODE-QUERY: query the running host's current
+  // pairing code over the localhost-only named pipe and print it to
+  // stdout (pure query-and-exit; never starts the server/tray).
+  bool get_pairing_code = false;
 };
 
 struct SelftestResult {
@@ -74,6 +78,14 @@ class AppController {
   // creation (a standalone probe process succeeds; TrayController::run
   // fails with GetLastError()==0). Windows-only.
   int runProbeTray(const Options& opts);
+  // HI-BOX-PAIRING-CODE-QUERY: pure query-and-exit. Connects to the
+  // running host's localhost-only pairing-code pipe, prints ONLY the
+  // current 6-digit code to stdout, exits. NEVER starts the tray /
+  // signaling / media server. On failure (host not running, no answer,
+  // bad format) prints a secret-free reason to stderr and returns
+  // non-zero. The code is secret material: stdout ONLY — never logged,
+  // never written to a file (AGENTS rule 9).
+  int runGetPairingCode(const Options& opts);
 };
 
 }  // namespace remotewindows::app

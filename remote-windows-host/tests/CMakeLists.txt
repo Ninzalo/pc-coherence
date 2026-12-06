@@ -38,6 +38,12 @@ set(RWH_TESTS
   framing_test
   signaling_e2e_test
   session_auth_test
+  # HI-BOX-PAIRING-CODE-QUERY (H-FOUND): the portable pairing-code query
+  # logic (app/PairingCodeQuery.*) — exact-match request contract,
+  # garbage-gets-no-answer-and-no-mint, "code and nothing else"
+  # validation, wire format, and the mint-if-absent path over the REAL
+  # SignalingSessionHandler + loopback channel.
+  pairing_code_query_test
   window_emission_test
   media_server_test
   media_key_lifecycle_test
@@ -109,6 +115,12 @@ set(RWH_TESTS
 # empty.
 set(session_auth_test_sources
     ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp)
+# HI-BOX-PAIRING-CODE-QUERY: the query service + the same app-layer
+# session state machine so the mint-if-absent path runs over the REAL
+# SignalingSessionHandler on any host.
+set(pairing_code_query_test_sources
+    ../app/PairingCodeQuery.cpp ../app/SessionAuth.cpp
+    ../app/Logger.cpp ../app/PairedKeyStore.cpp)
 set(input_router_test_sources
     ../app/SessionAuth.cpp ../app/Logger.cpp ../app/PairedKeyStore.cpp)
 set(window_action_test_sources
@@ -373,4 +385,27 @@ if(WIN32)
     gdi32
     user32)
   gtest_discover_tests(win32_media_e2e_test DISCOVERY_TIMEOUT 60)
+endif()
+
+# Win32 localhost pairing-code pipe transport test (HI-BOX-PAIRING-
+# CODE-QUERY, H-FOUND). Created ONLY on Windows: app/Win32PairingCodePipe.cpp
+# (and this test) must NOT compile on macOS. Hermetic: a TEST pipe name
+# (never the production pipe — a running host is never touched or
+# collided with), a fake code provider (never a real pairing code
+# path), and bounded waits (the test can never hang). SAFETY: no host
+# process is started or stopped; no registry or settings are touched;
+# the only kernel object is a test-named pipe the test creates and
+# destroys. The portable query logic is covered on any host by
+# pairing_code_query_test.
+if(WIN32)
+  add_executable(win32_pairing_code_pipe_test
+    win32_pairing_code_pipe_test.cpp
+    ../app/Win32PairingCodePipe.cpp
+    ../app/PairingCodeQuery.cpp)
+  target_link_libraries(win32_pairing_code_pipe_test PRIVATE
+    rwh_core
+    GTest::gtest
+    GTest::gtest_main
+    Threads::Threads)
+  gtest_discover_tests(win32_pairing_code_pipe_test DISCOVERY_TIMEOUT 30)
 endif()

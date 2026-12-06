@@ -7,6 +7,13 @@
 //     Headless smoke test for the build/test runner: real server on
 //     127.0.0.1 + real in-process HELLO/pairing-challenge exchange,
 //     machine-readable JSON report on stdout. Exit 0 on pass.
+//   rwh-host --get-pairing-code
+//     Query mode (HI-BOX-PAIRING-CODE-QUERY): connect to the running
+//     host's localhost-only pairing-code pipe, print ONLY the 6-digit
+//     code to stdout, exit. Never starts the tray/signaling/media
+//     server. The code is secret material: stdout ONLY — never logged,
+//     never written to a file (AGENTS rule 9). Exit non-zero with a
+//     secret-free stderr reason if the host is not running.
 
 #include <cstdint>
 #include <cstdio>
@@ -19,7 +26,8 @@ namespace {
 void printUsage() {
   std::fprintf(stderr,
                "usage: rwh-host [--port N] [--addr A] | "
-               "rwh-host --selftest [--port N]\n");
+               "rwh-host --selftest [--port N] | "
+               "rwh-host --get-pairing-code\n");
 }
 }  // namespace
 
@@ -35,13 +43,16 @@ int main(int argc, char** argv) {
       opts.selftest = true;
     } else if (a == "--probe-tray") {
       opts.probe_tray = true;
+    } else if (a == "--get-pairing-code") {
+      opts.get_pairing_code = true;
     } else {
       printUsage();
       return 2;
     }
   }
   remotewindows::app::AppController controller;
-  return opts.selftest      ? controller.runSelftest(opts)
-         : opts.probe_tray  ? controller.runProbeTray(opts)
-                            : controller.runGui(opts);
+  return opts.selftest          ? controller.runSelftest(opts)
+         : opts.probe_tray      ? controller.runProbeTray(opts)
+         : opts.get_pairing_code ? controller.runGetPairingCode(opts)
+                                 : controller.runGui(opts);
 }

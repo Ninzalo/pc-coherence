@@ -182,12 +182,14 @@ if(WIN32)
   add_executable(rwh-host
     app/main.cpp
     app/AppController.cpp
+    app/PairingCodeQuery.cpp
     app/SessionAuth.cpp
     app/TrayController.cpp
     app/Logger.cpp
     app/PairedKeyStore.cpp
     app/LatestFrameStore.cpp
     app/window_emitter.cpp
+    app/Win32PairingCodePipe.cpp
     app/resources/en-US.rc)
   # RW-H-014: production media pipeline — the real MF H.264 backend
   # (rwh_win32_video), WGC capture (rwh_win32_capture), window
