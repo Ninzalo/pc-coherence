@@ -187,6 +187,223 @@ from the records above):**
 
 ---
 
+Last updated: 2026-12-06 (HI-BOX-ENCODE-CRASH-FIX — H-MEDIA — branch
+`agent/H-MEDIA/HI-BOX-ENCODE-CRASH-FIX`, base main @
+`33d70ff1728ddd1cc023ec29569e943d7905cb04` (== origin/main, clean
+tree); code commit `aa54041cff1fa44625069311706fdc14918f55fa` + this
+docs entry — **NOT MERGED** (branch pushed; the INTEGRATION child
+reviews + merges). Protocol UNCHANGED: canonical `remote_windows.proto`
+sha256 `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+byte-identical in BOTH trees, re-verified before the work and at the
+branch head (host canonical + client pinned snapshot; no
+protocol/snapshot/test-vector edits in this change).
+
+**Fixes the rwh-host heap-corruption crash — Windows Application Error
+1000, exception 0xc0000374 (STATUS_HEAP_CORRUPTION), faulting module
+ntdll.dll+0x112FC5, pid 13096, 2026-12-06 live E2E — ~6 s after the
+first video-capture attempt (UGREEN NAS window, Electron app), on the
+per-session capture worker thread.**
+
+**Crash verdict (read-only DIAG, 2026-12-06; WER dump hand-parsed in
+Python — no debugger on the PC; dump + PDB on the Mac scratch;
+PDB<->EXE CodeView match confirmed):** faulting thread = the
+per-session capture worker; symbolized stack innermost->outermost:
+std::_Zero_range<char*> (rwh+0x3DC36) <- unnamed helper (rwh+0xC596D)
+<- MfH264Encoder::encodeFrame (rwh+0xC524D) <- PacedMfH264Encoder::
+encodeFrame (rwh+0x54407) <- capture-worker frames (FrameGate::pop
+region rwh+0x15DF62, rwh+0xF49D5, rwh+0xF26DE) <- ntdll heap code.
+The 0xc0000374 site is the DETECTION site (a deferred heap-metadata
+check during the NV12 vector allocation/zero-fill inside
+MfH264Encoder::encodeFrame), NOT the corrupting write — a user-mode
+minidump cannot pinpoint the source without page heap. The encode
+path itself is bounds-clean (DIAG bounds audit at main 33d70ff:
+bgra_to_nv12 writes exactly match its allocation; make_nv12_sample
+memcpy bounded by the just-created MFCreateMemoryBuffer).
+
+**Root cause (H1):** ~MfH264Encoder (win32/video/h264_encoder_mf.cpp
+:417-434 at the base) RELEASED the shared D3D12 device + DXGI device
+manager UNCONDITIONALLY — while the leaked MFT's async worker thread
+(spawned at START_OF_STREAM) may still reference the D3D12 device via
+the device manager (the manager holds the device; the MFT holds the
+manager) => use-after-free of D3D12/DXGI objects => heap-metadata
+corruption detected at the next allocation (the encode path). The
+destructor's comment premise ("stop() released the MFT last") had
+been FALSE since RW-H-012 (`58e997894c21770ae1fdb71a8189004bc91bb97c`,
+2026-12-01): stop() now leaks the COM set in BOTH branches (the
+measured caller-driven-release AV — SEH 0xc0000005 in mft_->Release(),
+"the MFT's async worker thread races its own destruction" — applies to
+the CLEAN branch too), so the destructor freed the device under a
+leaked (still-alive) MFT.
+REGRESSION SCOPE: latent, gated by D3D12 being ALIVE — 2026-12-04:
+D3D12 dead => setupMft failed (d3d12_unavailable) => start() failed
+BEFORE encodeFrame (84x capture.share_failed, NO crash); 2026-12-06:
+D3D12 alive => the DX12 MFT is adopted => encode + 8-frame batch
+recycle runs for the FIRST time => the latent lifecycle bug is exposed.
+
+**LEAK-MODEL READING (verified against the code, not the DIAG
+paraphrase — the task asked for exactly this check):** the leak is
+PER-STOP, not per-wedge — `wedged_leaked_` is set in BOTH branches of
+stop() (the wedged branch AND the clean branch; the clean branch sets
+it because releasing a caller-driven MFT after EOS+drain faults the
+process regardless of wedge state, measured 2026-12-01). So
+`wedged_leaked_ == true` means exactly "stop() leaked the MFT COM set"
+(the flag name is a historical artifact of the wedge-only era), and
+releaseOwned() skips the whole COM-set release iff it is set.
+
+**Fix 1 (PRIMARY, win32/video/h264_encoder_mf.cpp ~MfH264Encoder):**
+the D3D12 device + DXGI device manager are released in the destructor
+ONLY when `!wedged_leaked_` (releaseOwned ran the non-leak path, or
+the device was never created — the never-started / MFT-died-before-
+stop paths still release exactly as today); when the COM set was
+leaked, the device leaks TOGETHER with it so it outlives any leaked
+MFT worker thread (the lifecycle invariant — documented in the
+destructor comment + the PacedMfH264Encoder.hpp LEAK MODEL header).
+DEVIATION from the DIAG's recommended scope (documented per the
+task's "if the real model differs, adapt + document" instruction):
+the DIAG/task framed the leak as per-wedge ("a CLEAN stop must still
+release the D3D12 device") — under the REAL per-stop model that is
+unsound: a clean stop ALSO leaks the COM set
+(`58e997894c21770ae1fdb71a8189004bc91bb97c`), so releasing
+the device then reproduces the exact UAF being fixed. Consequence:
+every started-then-stopped encoder session leaks one device pair —
+the SAME bounded rate as the already-documented COM-set leak (one
+session = one 8-frame batch under PacedMfH264Encoder; at the measured
+1-2 fps on this PC, ~one batch per 4-8 s). A process-wide shared
+device pool would remove the growth but is an UNMEASURED redesign
+(the 2026-12-01 measurement requires the production MFT to be the
+FIRST instance on its own device — a shared pool changes that) —
+recorded as a follow-up option, NOT implemented here.
+
+**Fix 2 (diagnostic completeness — detail="" can no longer reach
+capture.encoder_start_failed):** (a) PacedMfH264Encoder::start
+zero-geometry early return now sets `invalid_geometry w=<w> h=<h>`
+(the window 2c5d32d3 path — ensureInner never runs there, so the
+inner encoder's own "invalid_geometry" token never reached the
+wrapper); (b) MfH264Encoder::startInner MFTEnum2 failure now sets
+`mft_enum_failed 0x%08X` with the HRESULT (0x00000000 = the S_OK-but-
+null-array case); (c) the wrapper's ensureInner() adds a defensive
+`inner_no_detail` fallback so the non-empty-detail contract is local
+to the wrapper. FULL AUDIT of every start()-failure path (all now
+non-empty): invalid_geometry (inner startInner zero-geometry),
+mft_enum_failed (fixed), the per-candidate fallback detail /
+no_candidate_kept (decideEncoderFallback), mft_cxx_exception,
+inner_no_detail (defensive).
+
+**Fix 3 (zero-geometry guard, core/capture_session_manager.cpp
+startSession):** a record with w==0||h==0 is refused BEFORE any
+session/encoder/worker/surface is created — structured reason
+`zero_geometry` through the encoded sink (the app layer logs WARN
+capture.encoder_start_failed detail="zero_geometry", immediately
+preceding the caller's capture.share_failed line for the returned
+SourceUnavailable → token "source_unavailable"). Window identity
+only; never window contents. (NOTE: the task/DIAG referenced
+"win32/capture/capture_session_manager.cpp" — that file does not
+exist; win32/capture/ holds only the WGC adapter. The manager file
+item 3 names is core/capture_session_manager.cpp — the DIAG line refs
+:342-343/:407/:141/:144 match the core/ file exactly. startSession is
+the single choke point for the explicit-share, registry
+AutoStart/Recreate, and onSourceError-restart paths.)
+
+**H3 VERDICT (requestKeyframe/recycle thread race): REAL — FIXED.**
+Call-graph trace: the only external requestKeyframe callers are
+(a) startSession's start-path call (:431 — SAFE, unchanged: the old
+worker is joined at :315 before the new encoder is created and the new
+worker does not exist yet; it is also a no-op on a fresh batch), and
+(b) the resume path's call (pre-fix :741 — RACY: it ran on the
+registry-notify thread while the worker could still be draining
+pre-minimize frames — the Pause path stops the SURFACE, not the
+worker; requestKeyframe -> recycle mutates the encoder's inner_
+unique_ptr/batch state concurrently with the worker's encodeFrame —
+data race, UAF/double-free class; PacedMfH264Encoder has no internal
+locking). The wrapper's own start()->inner requestKeyframe (:290)
+runs on the start caller's thread before any worker exists — safe. No
+app-layer callers (AppController/SessionAuth traced — clean). FIX:
+the resume path now defers the request through a per-session
+`keyframe_pending` flag in the worker's cv predicate; the worker
+services it in its loop (the only thread that touches the encoder) and
+skips it while stopping. The Session pointer is pinned by the
+teardown_mu the resume path already holds (unshare/recreate serialize
+on it). Portable regression test pins the thread affinity
+(CapturePipeline.ResumeKeyframeRequestRunsOnWorkerThread).
+
+**Tests:** portable (mac ctest, GREEN):
+CapturePipeline.ZeroGeometryShareRefusedWithReason +
+CapturePipeline.ResumeKeyframeRequestRunsOnWorkerThread (new);
+CapturePipeline.MinimizePauseResumeWithFreshFrameAndIdr UPDATED (the
+resume-path encoder-level keyframe count is now ASYNCHRONOUS by design
+— bounded-wait instead of a synchronous check; the namesake
+frame-after-resume IDR assertion stays live and deterministic).
+Windows-runner-only (NOT RUN on macOS — Win32-only header, by design):
+H264EncoderMf.PacedZeroGeometryStartCarriesDetail (construction-only;
+the guard returns before any COM/MFT call — no encoder side effects,
+the win32 test safety contract). The MFTEnum2-failure token path is
+NOT mockable portably (no injection seam; adding one would be a
+production refactor) — not faked on macOS per the task instruction.
+The destructor-leak fix itself is Win32-runtime — NOT testable on
+macOS; the live E2E re-run is the empirical gate.
+
+**Baselines:** macOS-portable core: `cmake --build
+remote-windows-host/build -j` clean + ctest verbatim `100% tests
+passed out of 364` (362 pre-branch baseline + 2 new portable tests;
+the thread-sensitive cases stress-run 20/20). Windows runner: NOT RUN
+pending the integrator's runner (build + unit-tests + selftest at the
+merged head is the compile gate for the win32/ changes — they are NOT
+compiled on macOS by design).
+
+**Live E2E re-run gate:** PENDING — the re-run procedure in
+`USER-ACTIONS.md` (repo root) is the single source of truth (human
+power-cycle + console launch of the re-staged exe, then the agent E2E
+checklist). Do NOT re-stage before integration. If the 0xc0000374
+crash RECURS after this fix: the definitive regression gate is a
+PAGE-HEAP (gflags page heap for rwh-host.exe) live re-run to pinpoint
+the corrupting write — that requires human approval + a PC change and
+was NOT performed by this branch (the PC was left untouched: rwh-host
+stopped, UGREEN NAS running).
+
+**Ownership adjudication (file-level via `git log --follow`; house
+rule: file ownership wins over the AGENTS.md directory table; every
+SHA below rev-parse-verified at the branch head):**
+- win32/video/h264_encoder_mf.cpp — H-MEDIA: the entire file lineage
+  is RW-H-012/HI-BOX-ENC-FIX media work — origin
+  `29180ab89701d17fc3be4053e5b10ad4e4b130fe` (RW-H-012 backend), most
+  recent prior code touch
+  `a7c464d91430d9e22076544fc9c242b8550fe21e` (HI-BOX-ENC-FIX); the
+  file header declares RW-H-012 (H-MEDIA).
+- app/PacedMfH264Encoder.hpp — H-FOUND: created by RW-H-014
+  (`23c43a521b3b132c6d6097ea81235bc1dedea308` "production
+  capture->encode->media-channel wiring (H-FOUND)"); the file header
+  declares RW-H-014 (H-FOUND). TOUCHED here by the H-MEDIA-led
+  encoder-lifecycle fix (one coherent fix per the task packet): the
+  zero-geometry start_detail_ token + the ensureInner defensive
+  fallback + the leak-model header note. CROSS-OWNER touch — recorded
+  for the merge record; AGENTS.md untouched (house rule).
+- core/capture_session_manager.cpp — H-MEDIA: the file history is
+  exclusively H-MEDIA media-pipeline work inside the H-FOUND-assigned
+  core/ directory — the file-level-ownership-wins precedent (the same
+  adjudication the FLAKE-CAP/VIDEO-FIX entries recorded). Lineage:
+  `078ea4cc1bd5e5e47fd7553ceb4557162317c04a` (RW-H-011 origin),
+  `90302cc28c4d05a7c6397077bc8bee42ccc25550` (RW-H-023),
+  `2d27b1bac9b0686b37ed6eb5d97ce815c9410a75` (FLAKE-CAP),
+  `018ae219db276a2ae00fcc7a408c33b808c096a1` (HI-BOX-VIDEO-FIX),
+  `a7c464d91430d9e22076544fc9c242b8550fe21e` (HI-BOX-ENC-FIX). The
+  zero-geometry guard + H3 deferral land here because startSession/
+  the worker/resume path are the only choke points.
+- tests/capture_pipeline_test.cpp — H-MEDIA (mirrors the manager's
+  lineage); tests/win32_h264_encoder_test.cpp — H-MEDIA (RW-H-012
+  lineage). docs/STATUS.md — shared (dated module entries).
+
+**Deviation summary:** (1) the fix touches core/capture_session_manager.cpp
+(the task's scope list said "win32/capture/" — that directory holds
+only the WGC adapter; the manager file item 3 names lives in core/);
+(2) the destructor-leak gate follows the REAL per-stop leak model (the
+device pair leaks on every started-then-stopped session — the same
+bounded rate as the documented COM-set leak), not the DIAG's per-wedge
+paraphrase (the per-wedge reading is unsound under the actual code: a
+clean stop leaks the COM set too). Both documented above per the
+task's "adapt + document" instruction.
+
+---
+
 Last updated: 2026-12-05 (H-POWER — FR-08 first-power-request denial
 fix — branch `agent/H-POWER/SLEEP-FIX` @ code commit
 `38b5904e00d248721102fcdc7517587a3d05d8bd`) — **MERGED (FF) @
