@@ -187,12 +187,132 @@ from the records above):**
 
 ---
 
+Last updated: 2026-12-06 (HI-BOX-ENCODE-CRASH-FIX integration —
+INTEGRATION — MERGED (FF) @ `9b8cca4d803228fbcf5c1d74f595091d642c3bbe`:
+main fast-forwarded from `33d70ff1728ddd1cc023ec29569e943d7905cb04` to
+`9b8cca4d803228fbcf5c1d74f595091d642c3bbe` — exact (merge-base ==
+pre-merge main; zero conflicts; host-tree only, 6 files, +535/-20; no
+protocol/snapshot/client-tree/test-vector/AGENTS.md edits). The branch
+was already based on main's pre-merge head, so the merge was a pure
+fast-forward. Independent integration re-verify at the EXACT merged
+code head `9b8cca4d803228fbcf5c1d74f595091d642c3bbe` (re-verified, not
+trusted from the branch's own claims):
+
+**macOS host tree:** `cmake --build remote-windows-host/build -j`
+clean; ctest verbatim `100% tests passed out of 364` — run TWICE at
+the head (the thread-sensitive H3 / zero-geometry cases): both runs
+`100% tests passed out of 364` (364 = 362 pre-branch main baseline +
+2 new portable tests CapturePipeline.ZeroGeometryShareRefusedWithReason
++ CapturePipeline.ResumeKeyframeRequestRunsOnWorkerThread). The three
+relevant cases stress-run 20/20 (no flake). git status clean at the
+head.
+
+**Windows runner at 9b8cca4** (DESKTOP-PC; `C:\rwh\pc-coherence`
+`prepare -Sha 9b8cca4...` moved the checkout from the old detached
+`e04ff2ce6b3d50756477520694524f9d32650251` to the merged head;
+`package` NOT run — final staging is a separate later step; `clean`
+NOT run; rwh-host left STOPPED and the UGREEN NAS left running — the
+PC was otherwise untouched). FIRST MSVC compile of the new win32/app
+encoder code: `[1/59] core\capture_session_manager.cpp.obj`,
+`[3/59] win32\video\h264_encoder_mf.cpp.obj`, `[21/59]
+tests\win32_h264_encoder_test.cpp.obj` (includes
+app/PacedMfH264Encoder.hpp), `[59/59] rwh-host.exe` linked. Key lines
+verbatim:
+- prepare: `RWH status=prepared` + `RWH
+  sha=9b8cca4d803228fbcf5c1d74f595091d642c3bbe`
+- build: `RWH sha=9b8cca4d803228fbcf5c1d74f595091d642c3bbe` + `RWH
+  status=build_ok`
+- unit-tests: `RWH ctest_exit=0` + `RWH status=tests_ok`, ctest
+  `100% tests passed out of 412` (412 = 409 prior-head baseline + 3
+  new; 405 executed + the SAME 7 by-design session-0 GTEST_SKIPs as
+  the e04ff2ce baseline). The new tests all pass and are NOT
+  session-0-skipped: CapturePipeline.ZeroGeometryShareRefusedWithReason,
+  CapturePipeline.ResumeKeyframeRequestRunsOnWorkerThread, and
+  H264EncoderMf.PacedZeroGeometryStartCarriesDetail (construction-only,
+  0.01 sec).
+- selftest: `RWH selftest_exit=0` + `RWH status=selftest_ok`
+  (`{"selftest":true,"passed":true,...,"media_keyframe":"received",
+  "media_packets":3}`).
+
+Prior runner baseline (NOT re-run, quoted for the record): host code
+head `e04ff2ce6b3d50756477520694524f9d32650251` = build_ok / 402
+executed (409 reported, 7 by-design session-0 skips) / selftest_ok.
+
+Protocol sha256 `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+UNCHANGED in both trees (host canonical + client pinned snapshot,
+byte-identical), re-verified at the merged head; snapshot
+`shasum -a 256 -c SHA256SUMS` = 30/30 OK.
+
+**Ownership verdict (file-level via git log --follow; house rule: file
+ownership wins over the AGENTS.md table; AGENTS.md untouched):**
+- win32/video/h264_encoder_mf.cpp — H-MEDIA (RW-H-012 / HI-BOX-ENC-FIX
+  lineage; origin `29180ab89701d17fc3be4053e5b10ad4e4b130fe`, prior
+  touch `a7c464d91430d9e22076544fc9c242b8550fe21e` — both rev-parse +
+  file-touch verified).
+- app/PacedMfH264Encoder.hpp — H-FOUND RW-H-014 (created as
+  paced_h264_encoder.hpp by `23c43a521b3b132c6d6097ea81235bc1dedea308`,
+  renamed to PascalCase by `87200f4b1fb32d22855b78d19b71a8b1d65e82fa`
+  — git log --diff-filter=A --follow verified). CROSS-OWNER touch by
+  the H-MEDIA-led encoder-lifecycle fix; one coherent change; recorded
+  here, AGENTS.md untouched.
+- core/capture_session_manager.cpp — H-MEDIA file-level lineage
+  (`078ea4cc1bd5e5e47fd7553ceb4557162317c04a` RW-H-011 origin,
+  `90302cc28c4d05a7c6397077bc8bee42ccc25550` RW-H-023,
+  `2d27b1bac9b0686b37ed6eb5d97ce815c9410a75` FLAKE-CAP,
+  `018ae219db276a2ae00fcc7a408c33b808c096a1` VIDEO-FIX,
+  `a7c464d91430d9e22076544fc9c242b8550fe21e` ENC-FIX — all file-touch
+  verified); file-level-wins precedent over the AGENTS.md core/ =
+  H-FOUND/H-NET table entry.
+- tests/capture_pipeline_test.cpp + tests/win32_h264_encoder_test.cpp
+  — H-MEDIA (mirror the production lineages); docs/STATUS.md — shared.
+
+**Leak-model deviation (documented):** the destructor-leak gate
+follows the REAL per-stop leak model, not the DIAG's per-wedge
+paraphrase. stop() sets wedged_leaked_ in BOTH branches (the wedged
+branch AND the clean branch — the 2026-12-01 measured
+caller-driven-release fault, SEH 0xc0000005 in mft_->Release(), applies
+regardless of wedge state), so ~MfH264Encoder releases the D3D12 device
++ DXGI device manager ONLY when !wedged_leaked_; when the COM set was
+leaked the device leaks TOGETHER with it (it must outlive any leaked
+MFT async worker). Consequence: every started-then-stopped session
+leaks one device pair — the SAME bounded rate as the already-documented
+COM-set leak (one session = one 8-frame batch; ~one batch per 4-8 s at
+the measured 1-2 fps). A process-wide shared device pool would remove
+the growth but is an UNMEASURED redesign (the 2026-12-01 measurement
+requires the production MFT to be the FIRST instance on its own device)
+— recorded as a follow-up option, NOT implemented. The never-started /
+MFT-died-before-stop paths still release the device as before (no new
+leak there).
+
+**H3 verdict (requestKeyframe/recycle thread race): REAL — FIXED.**
+The resume path's requestKeyframe now defers through a per-session
+keyframe_pending flag in the worker's cv predicate (notifyWorker holds
+worker_mu across the notify — no lost wakeup); the worker services it
+(the only thread that touches the encoder) and skips it while stopping.
+The portable regression test pins the thread affinity.
+
+The branch's own pre-merge entry (immediately below) is superseded only
+in its "NOT MERGED" marker (updated to MERGED (FF) @
+`9b8cca4d803228fbcf5c1d74f595091d642c3bbe`); its branch-head
+verification is confirmed by this re-verify at the exact merged head.
+
+**Closing / empirical gate:** (a) the LIVE E2E re-run — the
+USER-ACTIONS.md (repo root) procedure after re-staging the new exe —
+is the empirical gate for the destructor-leak fix; a PAGE-HEAP (gflags
+page heap for rwh-host.exe) live re-run is the definitive regression
+gate IF the 0xc0000374 crash recurs (requires human approval + a PC
+change). (b) Next ops: re-stage (runner `package` at the new head) +
+human console launch + fresh pairing code + full E2E checklist.
+
+---
+
 Last updated: 2026-12-06 (HI-BOX-ENCODE-CRASH-FIX — H-MEDIA — branch
 `agent/H-MEDIA/HI-BOX-ENCODE-CRASH-FIX`, base main @
 `33d70ff1728ddd1cc023ec29569e943d7905cb04` (== origin/main, clean
 tree); code commit `aa54041cff1fa44625069311706fdc14918f55fa` + this
-docs entry — **NOT MERGED** (branch pushed; the INTEGRATION child
-reviews + merges). Protocol UNCHANGED: canonical `remote_windows.proto`
+docs entry — **MERGED (FF) @ `9b8cca4d803228fbcf5c1d74f595091d642c3bbe`**
+(INTEGRATION record above; this pre-merge marker is superseded).
+Protocol UNCHANGED: canonical `remote_windows.proto`
 sha256 `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
 byte-identical in BOTH trees, re-verified before the work and at the
 branch head (host canonical + client pinned snapshot; no
