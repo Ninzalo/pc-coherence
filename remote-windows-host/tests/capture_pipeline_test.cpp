@@ -23,9 +23,11 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "core/capture_session_manager.hpp"
+#include "core/encoder_candidates.hpp"
 #include "core/encoder_fallback.hpp"
 #include "core/window_registry.hpp"
 
@@ -190,6 +192,10 @@ class FakeEncoder : public core::IVideoEncoder {
     // HI-BOX-ENC-FIX: scripted start failure (the encoder-first
     // share path).
     if (st_->fail_start) return false;
+    // HI-BOX-NO-VIDEO-FIX (Fix 7): mirror the production MFT backend —
+    // a successful start reports the adoption through the sink chain
+    // (CountingSink -> noteEncoderAdopted -> the app sink).
+    sink_.onEncoderAdopted(id_, "fake_avc_dx12", "");
     return true;
   }
   std::string lastStartDetail() const override { return st_->start_detail; }
@@ -302,6 +308,22 @@ class EncodedSink : public core::IEncodedFrameConsumer {
     std::lock_guard<std::mutex> lk(mu_);
     encoder_start_failures_.emplace_back(window_id, detail);
   }
+  // HI-BOX-NO-VIDEO-FIX (H-FOUND, Fix 3/4): the manager's
+  // registry-driven start result (previously DISCARDED — a failed
+  // auto-start left no signal at all).
+  void onAutoStartResult(const std::string& window_id,
+                         core::CaptureError error) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    autostart_results_.emplace_back(window_id, error);
+  }
+  // HI-BOX-NO-VIDEO-FIX (H-MEDIA, Fix 7): the encoder backend's
+  // adoption report (previously stderr-only).
+  void onEncoderAdopted(const std::string& window_id,
+                        const std::string& encoder,
+                        const std::string& fallback_detail) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    adopted_.emplace_back(window_id, encoder, fallback_detail);
+  }
   int countFor(const std::string& window_id) const {
     std::lock_guard<std::mutex> lk(mu_);
     int n = 0;
@@ -342,6 +364,34 @@ class EncodedSink : public core::IEncodedFrameConsumer {
       if (it->first == window_id) return it->second;
     return std::string();
   }
+  // HI-BOX-NO-VIDEO-FIX queries.
+  int autoStartResultCount(const std::string& window_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    int n = 0;
+    for (const auto& [id, err] : autostart_results_)
+      if (id == window_id) n++;
+    return n;
+  }
+  core::CaptureError lastAutoStartResult(const std::string& window_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = autostart_results_.rbegin();
+         it != autostart_results_.rend(); ++it)
+      if (it->first == window_id) return it->second;
+    return core::CaptureError::SourceUnavailable;  // never reported
+  }
+  int encoderAdoptedCount(const std::string& window_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    int n = 0;
+    for (const auto& [id, enc, d] : adopted_)
+      if (id == window_id) n++;
+    return n;
+  }
+  std::string lastEncoderAdopted(const std::string& window_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = adopted_.rbegin(); it != adopted_.rend(); ++it)
+      if (std::get<0>(*it) == window_id) return std::get<1>(*it);
+    return std::string();
+  }
 
  private:
   mutable std::mutex mu_;
@@ -349,6 +399,8 @@ class EncodedSink : public core::IEncodedFrameConsumer {
   std::vector<std::pair<std::string, std::string>> errors_;
   std::vector<std::pair<std::string, core::CaptureError>> resume_failures_;
   std::vector<std::pair<std::string, std::string>> encoder_start_failures_;
+  std::vector<std::pair<std::string, core::CaptureError>> autostart_results_;
+  std::vector<std::tuple<std::string, std::string, std::string>> adopted_;
 };
 
 // ---------------------------------------------------------------- helpers
@@ -1391,6 +1443,89 @@ TEST(EncoderFallback, OutcomesAfterFirstSuccessNotConsulted) {
   EXPECT_TRUE(d.all_fail_detail.empty());
 }
 
+// ------------------------------------------------- HI-BOX-NO-VIDEO-FIX:
+// candidate-selection rules (core/encoder_candidates.hpp — pure,
+// portable; the same decomposition as encoder_fallback.hpp above).
+//
+// Defect (2026-12-06 "no video" DIAG): the production filter kept only
+// "Microsoft AVC" / "Quick Sync" names, so the third activatable
+// in-box candidate ("H264 Encoder MFT") was NEVER tried; and a
+// candidate that starts S_OK but produces no output (the measured
+// dead-QSV state on the dev PC) was adopted on S_OK alone — a session
+// that looked "running" while emitting ~0 fps. Fix 5 broadens the kept
+// set (any non-NVIDIA H.264 encoder MFT) keeping the measured
+// preference order; Fix 6 pins which candidates must pass the
+// throwaway behavior smoke (dead-encoder detection) before adoption.
+
+TEST(EncoderCandidates, SkipsOnlyNvidiaH264) {
+  // Measured 2026-11-28 (RTX 5080): the NVIDIA MFT activates but
+  // rejects system-memory NV12 and crashes the host on release —
+  // skipped by name, everything else is kept.
+  EXPECT_TRUE(core::isSkippedEncoderCandidate("NVIDIA H.264 Encoder MFT"));
+  EXPECT_FALSE(core::isSkippedEncoderCandidate("Microsoft AVC DX12 Encoder"));
+  EXPECT_FALSE(core::isSkippedEncoderCandidate(
+      "Intel(R) Quick Sync Video H.264 Encoder MFT"));
+  EXPECT_FALSE(core::isSkippedEncoderCandidate("H264 Encoder MFT"));
+}
+
+TEST(EncoderCandidates, KeepsEveryNonNvidiaH264Encoder) {
+  // Fix 5: the DIAG's third candidate is now reachable.
+  EXPECT_TRUE(core::isKeptEncoderCandidate("H264 Encoder MFT"));
+  EXPECT_TRUE(core::isKeptEncoderCandidate(
+      "Intel(R) Quick Sync Video H.264 Encoder MFT"));
+  EXPECT_TRUE(core::isKeptEncoderCandidate("Microsoft AVC DX12 Encoder"));
+  EXPECT_FALSE(core::isKeptEncoderCandidate("NVIDIA H.264 Encoder MFT"));
+}
+
+TEST(EncoderCandidates, LabelsFollowFallbackConvention) {
+  // decideEncoderFallback's "label: detail" convention — short
+  // structured labels, never OS error text or payload.
+  EXPECT_EQ(core::encoderCandidateLabel("Microsoft AVC DX12 Encoder"),
+            "avc_dx12");
+  EXPECT_EQ(core::encoderCandidateLabel(
+                "Intel(R) Quick Sync Video H.264 Encoder MFT"),
+            "qsv");
+  EXPECT_EQ(core::encoderCandidateLabel("H264 Encoder MFT"), "h264_other");
+}
+
+TEST(EncoderCandidates, PreferenceOrderAvcQsvThenRest) {
+  // Enumeration order: qsv, avc, h264_em, other. Preference: avc
+  // first, qsv second, then every other kept candidate in enumeration
+  // order (Fix 5 — the existing preference order is unchanged).
+  std::vector<std::string> names = {
+      "Intel(R) Quick Sync Video H.264 Encoder MFT",  // 0
+      "Microsoft AVC DX12 Encoder",                   // 1
+      "H264 Encoder MFT",                             // 2
+      "Some Other H.264 Encoder MFT",                 // 3
+  };
+  std::vector<int> pref = core::encoderCandidatePreference(names);
+  ASSERT_EQ(pref.size(), 4u);
+  EXPECT_EQ(pref[0], 1);  // Microsoft AVC DX12 first
+  EXPECT_EQ(pref[1], 0);  // Quick Sync second
+  EXPECT_EQ(pref[2], 2);  // then enumeration order (the new fallbacks)
+  EXPECT_EQ(pref[3], 3);
+}
+
+TEST(EncoderCandidates, PreferenceOrderEmptyAndUnknownNames) {
+  EXPECT_TRUE(core::encoderCandidatePreference(std::vector<std::string>{}).empty());
+  std::vector<std::string> names = {"H264 Encoder MFT", "Other H.264 MFT"};
+  std::vector<int> pref = core::encoderCandidatePreference(names);
+  ASSERT_EQ(pref.size(), 2u);
+  EXPECT_EQ(pref[0], 0);  // no known names: enumeration order
+  EXPECT_EQ(pref[1], 1);
+}
+
+TEST(EncoderCandidates, BehaviorSmokeExemptsOnlyMicrosoftAvc) {
+  // Fix 6: every kept candidate is smoked (dead-encoder detection)
+  // EXCEPT "Microsoft AVC DX12" — the measured 2026-12-01 second-
+  // instance fault requires the production MFT to be the FIRST
+  // instance of that MFT type in the process.
+  EXPECT_FALSE(core::candidateNeedsBehaviorSmoke("Microsoft AVC DX12 Encoder"));
+  EXPECT_TRUE(core::candidateNeedsBehaviorSmoke(
+      "Intel(R) Quick Sync Video H.264 Encoder MFT"));
+  EXPECT_TRUE(core::candidateNeedsBehaviorSmoke("H264 Encoder MFT"));
+}
+
 // ------------------------------------------------- HI-BOX-ENC-FIX: the
 // encoder detail rides the InternalError typed error to the file log.
 //
@@ -1486,6 +1621,152 @@ TEST(CapturePipeline, ZeroGeometryShareRefusedWithReason) {
   EXPECT_EQ(fx.source.startCount("zero-geo-2"), 0);
   EXPECT_EQ(fx.sink.encoderStartFailureCount("zero-geo-2"), 1);
   EXPECT_EQ(fx.sink.lastEncoderStartFailure("zero-geo-2"), "zero_geometry");
+}
+
+// ------------------------------------------------- HI-BOX-NO-VIDEO-FIX:
+// the geometry-arrival re-correlation + the registry-driven start
+// result surfacing.
+//
+// Proven chain (2026-12-06 DIAG): a window first sighted hidden/unsized
+// is tracked 0x0 (MakeFullInfo publishes client-area geometry ONLY for
+// a non-empty rect); the anchor heuristic requires a non-zero client
+// area AT FIRST SIGHT, and geometry arriving later never re-triggered
+// correlation — the window stayed uncorrelated, unannounced and
+// unstarted forever (the UGREEN-NAS pattern). The registry now
+// re-correlates on the 0 -> non-zero geometry transition (mergeInto),
+// and the launch flow anchors deterministically
+// (anchorSessionPrimaryWindow — pinned in tests/window_registry_test.cpp).
+// The registry-driven start result is no longer DISCARDED: it rides
+// IEncodedFrameConsumer::onAutoStartResult (the app layer logs
+// capture.autostart_ok / capture.autostart_failed — pre-fix the host
+// logged NO success events and a failed auto-start left no signal).
+
+TEST(CapturePipeline, GeometryArrivalReCorrelatesZeroGeometryWindow) {
+  Fixture fx;
+  fx.start();
+  fx.reg.registerSession("sess", 100);
+
+  // First sight: hidden, NO geometry (the MakeFullInfo 0x0 case —
+  // has_geometry stays false). PID alone never correlates (ADR-0006
+  // rule 3 needs corroboration; the anchor heuristic skips 0x0), so
+  // the window stays uncorrelated.
+  auto info = makeInfo("0xWG", 100);
+  info.has_geometry = false;
+  info.width_px = 0;
+  info.height_px = 0;
+  info.visible = false;  // created hidden
+  appApply(fx.reg, *fx.mgr,
+           core::WindowEvent{core::WinEventKind::Create, std::move(info)});
+  auto rec0 = fx.reg.findByHwnd("0xWG").value();
+  EXPECT_EQ(rec0.app_session_id, "");
+  EXPECT_FALSE(fx.mgr->isShared(rec0.window_id));
+
+  // The window renders: geometry arrives -> the registry re-correlates
+  // (the anchor heuristic's second chance) -> session assigned, role
+  // Main, and the Reannounce reaches the wire (the client finally
+  // learns of the window).
+  core::NativeWindowInfo geo;
+  geo.hwnd = "0xWG";
+  geo.has_geometry = true;
+  geo.x = 10;
+  geo.y = 20;
+  geo.width_px = 640;
+  geo.height_px = 480;
+  geo.dpi_scale_percent = 100;
+  auto notifs = fx.reg.applyEvent(
+      core::WindowEvent{core::WinEventKind::LocationChange, std::move(geo)});
+  fx.mgr->onRegistryNotifications(notifs);
+  bool saw_reannounce = false;
+  for (const auto& n : notifs) {
+    if (n.kind == core::RegistryNotificationKind::Reannounce &&
+        n.record.app_session_id == "sess")
+      saw_reannounce = true;
+  }
+  EXPECT_TRUE(saw_reannounce);
+  auto rec1 = fx.reg.findByHwnd("0xWG").value();
+  EXPECT_EQ(rec1.app_session_id, "sess");
+  EXPECT_EQ(rec1.role, core::WindowRole::Main);
+  // Still hidden: the gate (and AutoStart) must NOT share yet.
+  EXPECT_FALSE(fx.mgr->isShared(rec1.window_id));
+
+  // The window is shown: the Update path's gate fires -> the session
+  // starts (the full chain: correlated -> announced -> started).
+  appShow(fx.reg, *fx.mgr, "0xWG");
+  EXPECT_TRUE(fx.mgr->isShared(rec1.window_id));
+  EXPECT_EQ(fx.mgr->stateOf(rec1.window_id),
+            core::CaptureSessionState::Running);
+}
+
+// The registry-driven start result is no longer DISCARDED (Fix 3/4).
+// Pre-fix the AutoStart caller discarded startSession's return: the
+// zero-geometry guard's comment even promised the capture.share_failed
+// line "the caller emits" — but the AutoStart caller emitted nothing,
+// so a failed auto-start left NO trace in host.log.
+TEST(CapturePipeline, AutoStartZeroGeometryFailureSurfacesViaSink) {
+  Fixture fx;
+  fx.start();
+  fx.reg.registerSession("sess", 100, {100});
+  const std::string idm = createWin(fx.reg, *fx.mgr, "0xM", 100);
+  ASSERT_EQ(fx.share(idm), core::CaptureError::None);
+  ASSERT_EQ(fx.mgr->stateOf(idm), core::CaptureSessionState::Running);
+
+  // The auxiliary dialog appears 0x0 (first sight hidden/unsized) but
+  // correlates via the owner edge (rule 1) -> Announce with session ->
+  // AutoStart (another session of the app is Running) -> the
+  // zero-geometry guard refuses the start.
+  const std::string idd =
+      createWin(fx.reg, *fx.mgr, "0xD", 100, 0, 0, 100, std::string("0xM"));
+  ASSERT_FALSE(idd.empty());
+  EXPECT_EQ(fx.reg.find(idd).value().app_session_id, "sess");
+
+  // The failure surfaces through the sink hook (pre-fix: discarded).
+  EXPECT_EQ(fx.sink.autoStartResultCount(idd), 1);
+  EXPECT_EQ(fx.sink.lastAutoStartResult(idd),
+            core::CaptureError::SourceUnavailable);
+  // The structured reason still rides the encoder-start hook.
+  EXPECT_EQ(fx.sink.encoderStartFailureCount(idd), 1);
+  EXPECT_EQ(fx.sink.lastEncoderStartFailure(idd), "zero_geometry");
+  // No session, no surface: nothing created.
+  EXPECT_FALSE(fx.mgr->isShared(idd));
+  EXPECT_EQ(fx.source.startCount(idd), 0);
+}
+
+// The success side of the same hook (Fix 4): pre-fix the host logged
+// NO success events, so "never tracked" vs "tracked-but-uncorrelated"
+// vs "running-but-silent" were indistinguishable in host.log.
+TEST(CapturePipeline, AutoStartSuccessReportsViaSink) {
+  Fixture fx;
+  fx.start();
+  fx.reg.registerSession("sess", 100, {100});
+  const std::string idm = createWin(fx.reg, *fx.mgr, "0xM", 100);
+  ASSERT_EQ(fx.share(idm), core::CaptureError::None);
+  ASSERT_EQ(fx.mgr->stateOf(idm), core::CaptureSessionState::Running);
+
+  // The auxiliary dialog appears with geometry: AutoStart succeeds.
+  const std::string idd =
+      createWin(fx.reg, *fx.mgr, "0xD", 100, 64, 40, 100, std::string("0xM"));
+  ASSERT_FALSE(idd.empty());
+  EXPECT_EQ(fx.sink.autoStartResultCount(idd), 1);
+  EXPECT_EQ(fx.sink.lastAutoStartResult(idd), core::CaptureError::None);
+  EXPECT_EQ(fx.mgr->stateOf(idd), core::CaptureSessionState::Running);
+  EXPECT_TRUE(fx.mgr->isShared(idd));
+  EXPECT_EQ(fx.m(idd).auto_shared, true);
+}
+
+TEST(CapturePipeline, EncoderAdoptionReportsViaSinkChain) {
+  // HI-BOX-NO-VIDEO-FIX (Fix 7, manager-side segment): the encoder
+  // backend reports the ADOPTION through its per-session sink;
+  // CountingSink forwards it (noteEncoderAdopted) to the app sink —
+  // pre-fix the selection was stderr-only and host.log could not say
+  // WHICH encoder a session adopted. (The Win32 backend's emission is
+  // covered on the Windows gate; the pure selection rules are covered
+  // by the EncoderCandidates suite above.)
+  Fixture fx;
+  fx.start();
+  const std::string id = createWin(fx.reg, *fx.mgr, "0x1", 100);
+  ASSERT_EQ(fx.share(id), core::CaptureError::None);
+  EXPECT_EQ(fx.sink.encoderAdoptedCount(id), 1);
+  EXPECT_EQ(fx.sink.lastEncoderAdopted(id), "fake_avc_dx12");
 }
 
 // HI-BOX-ENCODE-CRASH-FIX (H3): the resume path's IDR request is

@@ -68,6 +68,13 @@ struct CountingSink : public IEncodedFrameConsumer {
                       const std::string& reason) override {
     mgr.noteEncoderError(window_id, reason);
   }
+  // HI-BOX-NO-VIDEO-FIX (Fix 7): forward the encoder backend's
+  // adoption report to the app-layer sink (no metrics).
+  void onEncoderAdopted(const std::string& window_id,
+                        const std::string& encoder,
+                        const std::string& fallback_detail) override {
+    mgr.noteEncoderAdopted(window_id, encoder, fallback_detail);
+  }
 };
 
 struct CaptureSessionManager::Impl {
@@ -709,7 +716,18 @@ void CaptureSessionManager::onRegistryNotification(const RegistryNotification& n
     // AutoStart: the auto-share policy started it (no manual request).
     // Recreate: keep the existing session's auto_shared flag.
     const bool as = (action == Action::AutoStart) ? true : auto_shared;
-    startSession(rec, as, now);
+    // HI-BOX-NO-VIDEO-FIX (Fix 3/4): the startSession result was
+    // DISCARDED pre-fix — a failed registry-driven start (e.g. the
+    // zero-geometry guard) left NO log line, so a failed auto-start
+    // was indistinguishable from a running session in host.log (the
+    // explicit share path at app/AppController.cpp logs its own
+    // capture.share_failed; this path had no equivalent). Report the
+    // typed error through the encoded sink (unlock-before-callback
+    // channel, like onEncoderStartFailed): None = the session started
+    // (the app layer logs the INFO success line), otherwise the app
+    // layer logs the WARN failure line.
+    const CaptureError auto_err = startSession(rec, as, now);
+    impl_->encoded_sink.onAutoStartResult(rec.window_id, auto_err);
   }
 
   if (need_resume) {
@@ -896,6 +914,14 @@ void CaptureSessionManager::noteEncoderError(const std::string& window_id,
     if (it != impl_->sessions.end()) it->second->metrics.error_count++;
   }
   impl_->encoded_sink.onEncoderError(window_id, reason);  // outside the lock
+}
+
+void CaptureSessionManager::noteEncoderAdopted(
+    const std::string& window_id, const std::string& encoder,
+    const std::string& fallback_detail) {
+  // HI-BOX-NO-VIDEO-FIX (Fix 7): pure forward — no metrics to update.
+  // Outside the lock like the sibling notes (the app sink may log).
+  impl_->encoded_sink.onEncoderAdopted(window_id, encoder, fallback_detail);
 }
 
 }  // namespace remotewindows::core

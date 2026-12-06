@@ -46,13 +46,16 @@ struct IMFMediaEvent;
 //   negotiation, an 8-frame throwaway smoke encode — the measured
 //   healthy burst, see tryCandidate) and selects the first one that
 //   actually PRODUCES output in this process/session. The throwaway
-//   MFT is released before adoption; the production MFT is a FRESH
-//   instance so the client's first frame is its first input (no
-//   retained/dropped smoke frames). Candidates that negotiate but
-//   produce no output (e.g. Intel QSV in a headless session-0 context
-//   on the dev PC) are rejected at start, so a failed start is honest
-//   (the pipeline reports "start_failed") instead of a silent
-//   zero-byte stream.
+//   MFT is LEAKED, never released (HI-BOX-NO-VIDEO-FIX Fix 6: the
+//   measured second-instance fault requires a previously RELEASED
+//   predecessor in the process; one leaked set per candidate per
+//   process); the production MFT is a FRESH instance so the client's
+//   first frame is its first input (no retained/dropped smoke frames).
+//   Candidates that negotiate but produce no output (e.g. Intel QSV in
+//   a dead MFT state on the dev PC) are rejected at start, so a failed
+//   start is honest (the pipeline reports "start_failed") instead of a
+//   silent zero-byte stream. Exception: "Microsoft AVC DX12" skips the
+//   smoke (the measured first-instance constraint — see startInner).
 // * The measured output layout (Microsoft AVC DX12 Encoder, 8-frame
 //   burst — the one reliably healthy mode on the dev PC): Annex-B
 //   (4-byte 00 00 00 01 start codes), one access unit per output
@@ -212,10 +215,15 @@ class MfH264Encoder final : public core::IVideoEncoder {
   // Safe on an all-null set (a failed setupMft).
   void releaseSetup(MftSetup* s);
 
-  // Throwaway candidate verification: 8-frame burst into a FRESH,
-  // disposable MFT, verify the first AU is the stream-start IDR +
-  // in-band SPS/PPS, then END_OF_STREAM + release. The candidate MFT is
-  // never adopted (startInner adopts a separate fresh instance) — no
+  // Throwaway candidate verification (HI-BOX-NO-VIDEO-FIX Fix 6 —
+  // re-wired into startInner for every non-MS-AVC candidate): 8-frame
+  // burst into a FRESH, disposable MFT, verify the first AU is the
+  // stream-start IDR + in-band SPS/PPS, then END_OF_STREAM + bounded
+  // drain + LEAK (never released — the measured second-instance fault
+  // requires a previously RELEASED predecessor; see leakSetup). A
+  // candidate that fails the smoke is rejected (start_detail_ token)
+  // and the next fallback is tried. The candidate MFT is never adopted
+  // (startInner adopts a separate fresh instance) — no
   // retained/dropped smoke frames. See the probe7e measurement in the
   // .cpp for the full measured envelope.
   bool tryCandidate(IMFActivate* act, const std::string& name,

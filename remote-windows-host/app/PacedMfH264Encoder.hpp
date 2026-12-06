@@ -137,6 +137,21 @@ class PacedMfH264Encoder final : public core::IVideoEncoder {
                         const std::string& reason) override {
       owner.real_sink_.onEncoderError(window_id, reason);
     }
+    // HI-BOX-NO-VIDEO-FIX (H-MEDIA, Fix 7): forward the inner MFT's
+    // adoption report to the real sink — ONCE per capture session
+    // only. Later batches re-adopt silently (the selection is
+    // established at session start; the process-scoped smoke cache
+    // keeps it stable across batches). Atomic: the first adoption
+    // fires on the manager thread (start()), later ones on the worker
+    // thread (recycle) — exactly one report reaches the app sink.
+    void onEncoderAdopted(const std::string& window_id,
+                          const std::string& encoder,
+                          const std::string& fallback_detail) override {
+      bool expected = false;
+      if (!owner.adoption_reported_.compare_exchange_strong(expected, true))
+        return;
+      owner.real_sink_.onEncoderAdopted(window_id, encoder, fallback_detail);
+    }
   };
 
   // Create + start a fresh inner MFT at the current geometry. The
@@ -169,6 +184,9 @@ class PacedMfH264Encoder final : public core::IVideoEncoder {
   uint32_t batch_count_ = 0;  // inputs fed to the current inner (worker
                               // thread only)
   std::atomic<uint32_t> delivered_this_session_{0};
+  // HI-BOX-NO-VIDEO-FIX (Fix 7): the adoption report fired once per
+  // capture session (InnerSink::onEncoderAdopted gate).
+  std::atomic<bool> adoption_reported_{false};
   size_t sessions_ = 0;
   std::string selected_;
   // HI-BOX-ENC-FIX: per-candidate failure detail of the last failed

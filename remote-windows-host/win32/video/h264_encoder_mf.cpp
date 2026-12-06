@@ -40,6 +40,7 @@
 
 #include "win32/video/h264_encoder_mf.hpp"
 
+#include "core/encoder_candidates.hpp"
 #include "core/encoder_fallback.hpp"
 #include "core/nv12_convert.hpp"
 
@@ -55,6 +56,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <utility>
 
 #pragma comment(lib, "mfplat.lib")
@@ -104,6 +107,27 @@ UINT32 bitrate_heuristic(uint32_t w, uint32_t h, uint32_t fps) {
   const uint64_t bps = static_cast<uint64_t>(w) * h * fps * 4 / 100;
   return static_cast<UINT32>(
       std::min<uint64_t>(std::max<uint64_t>(bps, 200000), 8000000));
+}
+
+// HI-BOX-NO-VIDEO-FIX (Fix 6): process-scoped candidate smoke cache.
+// The behavior smoke (tryCandidate) runs AT MOST ONCE per candidate
+// name per process — the dead/alive state is machine state, stable
+// within a host-process lifetime (a restart re-probes). Bounded leak:
+// one smoke COM set per candidate per process (leakSetup below).
+// Guarded because start() runs on the manager thread (first start) and
+// the session worker thread (recycles); a concurrent first smoke of
+// the same candidate is harmless (bounded duplicate, identical result).
+struct SmokeCacheEntry {
+  bool ok = false;
+  std::string detail;  // reject token when !ok
+};
+struct SmokeCache {
+  std::mutex mu;
+  std::map<std::string, SmokeCacheEntry> entries;
+};
+SmokeCache& candidateSmokeCache() {
+  static SmokeCache c;
+  return c;
 }
 
 // Annex-B scan: does the access unit contain an IDR slice (NAL type 5)?
@@ -263,6 +287,35 @@ HRESULT pull_one_output(IMFTransform* t, IMFMediaEventGenerator* gen,
     ev->Release();
   }
   return kNoSample;  // bounded timeout, no sample
+}
+
+// LEAK teardown for a SMOKED candidate (HI-BOX-NO-VIDEO-FIX Fix 6):
+// EOS + bounded drain (quiesce the MFT's worker thread), then LEAK the
+// whole COM set — deliberately NOT released. Measured fault model: the
+// second-instance fault requires a previously RELEASED MFT instance in
+// the process (the 2026-12-01 throwaway-smoke sequence — see the
+// candidate-selection comment in startInner); a leaked predecessor + a
+// fresh instance is measured green (the stop() wedge-leak path leaks
+// the same set, bounded). One set per candidate per process.
+void leakSetup(MftSetup* s) {
+  if (s->t && s->started) {
+    (void)s->t->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+    IMFSample* o = nullptr;
+    if (s->gen && s->sink)
+      (void)pull_one_output(s->t, s->gen, s->sink, now_ms() + 2000, &o);
+    if (o) o->Release();
+  }
+  // Deliberately leaked: the added refs on t/gen/attrs/mgr/dev12/
+  // out/in/sink stay held. Null the struct so no caller double-releases.
+  s->t = nullptr;
+  s->gen = nullptr;
+  s->attrs = nullptr;
+  s->mgr = nullptr;
+  s->dev12 = nullptr;
+  s->out = nullptr;
+  s->in = nullptr;
+  s->sink = nullptr;
+  s->started = false;
 }
 
 // Bounded teardown of a stream that has already been STARTED:
@@ -645,11 +698,14 @@ bool MfH264Encoder::startInner(uint32_t width, uint32_t height,
     std::string name(nlen, '\0');
     for (UINT32 k = 0; k < nlen; k++) name[k] = static_cast<char>(nm[k]);
     CoTaskMemFree(nm);
-    if (name.find("NVIDIA H.264") != std::string::npos) continue;
-    if (name.find("Quick Sync") == std::string::npos &&
-        name.find("Microsoft AVC") == std::string::npos) {
-      continue;
-    }
+    // HI-BOX-NO-VIDEO-FIX (Fix 5): keep EVERY enumerated H.264
+    // encoder MFT except the measured-fatal NVIDIA one (the pure
+    // rule, core::isKeptEncoderCandidate). The previous filter also
+    // dropped every other activatable candidate — "H264 Encoder MFT"
+    // among them (the 2026-12-06 DIAG's third candidate) — so a
+    // working fallback could never be reached after the preferred
+    // ones died.
+    if (!core::isKeptEncoderCandidate(name)) continue;
     order.push_back({arr[i], std::move(name)});
   }
   // (Candidate order: enumeration order — the NVIDIA-first sort was
@@ -690,29 +746,94 @@ bool MfH264Encoder::startInner(uint32_t width, uint32_t height,
   // and, on exhaustion, accumulates the per-candidate failure detail
   // (the pure decision, core::decideEncoderFallback — tested in
   // tests/capture_pipeline_test.cpp).
-  std::vector<int> pref;
-  for (size_t i = 0; i < order.size(); i++) {
-    if (order[i].name.find("Microsoft AVC") != std::string::npos)
-      pref.push_back(static_cast<int>(i));
-  }
-  for (size_t i = 0; i < order.size(); i++) {
-    if (order[i].name.find("Quick Sync") != std::string::npos)
-      pref.push_back(static_cast<int>(i));
-  }
+  // HI-BOX-NO-VIDEO-FIX (Fix 5/6, 2026-12-06 DIAG) UPDATES the above:
+  //  * The kept-candidate set is broadened (core::isKeptEncoderCandidate):
+  //    every enumerated H.264 encoder MFT except the measured-fatal
+  //    NVIDIA one — "H264 Encoder MFT" (the DIAG's third activatable
+  //    candidate) is now reachable as an additional fallback. The
+  //    preference order is unchanged for the two known candidates
+  //    (core::encoderCandidatePreference: MS-AVC first, QSV second,
+  //    the rest in enumeration order).
+  //  * The behavior smoke (tryCandidate) is RE-WIRED for every
+  //    candidate EXCEPT "Microsoft AVC DX12" (the measured
+  //    first-instance constraint above applies to that MFT type only —
+  //    core::candidateNeedsBehaviorSmoke). The smoke instance is
+  //    LEAKED, never released (leakSetup): the measured 2026-12-01
+  //    fault required a previously RELEASED smoke instance in the
+  //    process; a leaked predecessor + a fresh instance is the
+  //    measured-green state (the stop() wedge-leak model). A
+  //    candidate that starts with S_OK but produces no output (the
+  //    measured dead QSV state: ~2-3 frames then MEError status 0) is
+  //    now REJECTED instead of adopted, and the next fallback is
+  //    tried; if none produces output, start() fails honestly (the
+  //    session never looks "running" at ~0 fps). The smoke result is
+  //    cached per candidate per process (candidateSmokeCache).
+  std::vector<std::string> names;
+  names.reserve(order.size());
+  for (const auto& c : order) names.push_back(c.name);
+  std::vector<int> pref = core::encoderCandidatePreference(names);
 
   std::vector<core::EncoderCandidateAttempt> attempts;
   attempts.reserve(pref.size());
   bool ok = false;
   for (size_t ci = 0; ci < pref.size(); ci++) {
     const int c = pref[ci];
-    std::string label =
-        (order[c].name.find("Microsoft AVC") != std::string::npos)
-            ? "avc_dx12"
-            : "qsv";
+    const std::string label = core::encoderCandidateLabel(order[c].name);
     selected_ = order[c].name;  // the candidate currently being adopted
                                 // (on all-fail this is the last tried)
     std::fprintf(stderr, "[h264-enc] selected=%s\n",
                  order[c].name.c_str());
+
+    // HI-BOX-NO-VIDEO-FIX (Fix 6): BEHAVIOR SMOKE before adoption for
+    // every candidate except "Microsoft AVC DX12" (the measured
+    // first-instance constraint — core::candidateNeedsBehaviorSmoke;
+    // see the candidate-selection comment above). Pre-fix the loop
+    // adopted on setupMft S_OK alone: the measured dead QSV state on
+    // this PC (negotiates, starts, ~2-3 frames then MEError status 0)
+    // looked "running" while emitting ~0 fps, and the DIAG's third
+    // candidate was never reached. The smoke (tryCandidate: 8-frame
+    // burst on a FRESH disposable MFT, verify the first AU is the
+    // stream-start IDR + in-band SPS/PPS) runs AT MOST ONCE per
+    // candidate per process (the cache); a rejected candidate is
+    // recorded as a failed attempt and the next fallback is tried.
+    // The smoke instance is LEAKED, never released (leakSetup — the
+    // released-predecessor condition the measured second-instance
+    // fault requires).
+    if (core::candidateNeedsBehaviorSmoke(order[c].name)) {
+      bool have_cached = false;
+      bool smoke_ok = false;
+      std::string smoke_detail;
+      {
+        // Never hold the cache mutex across the smoke — it can run
+        // for the full bounded wait (feed pump + pull deadline).
+        auto& cache = candidateSmokeCache();
+        std::lock_guard<std::mutex> lk(cache.mu);
+        auto hit = cache.entries.find(order[c].name);
+        if (hit != cache.entries.end()) {
+          have_cached = true;
+          smoke_ok = hit->second.ok;
+          smoke_detail = hit->second.detail;
+        }
+      }
+      if (!have_cached) {
+        smoke_ok = tryCandidate(order[c].act, order[c].name, width, height,
+                                fps_, &smoke_detail);
+        auto& cache = candidateSmokeCache();
+        std::lock_guard<std::mutex> lk(cache.mu);
+        cache.entries[order[c].name] =
+            SmokeCacheEntry{smoke_ok, smoke_detail};
+      }
+      if (!smoke_ok) {
+        std::fprintf(stderr,
+                     "[h264-enc] smoke rejected candidate=%s detail=%s\n",
+                     order[c].name.c_str(), smoke_detail.c_str());
+        attempts.push_back({label, false, smoke_detail});
+        continue;  // the dead candidate is NOT adopted
+      }
+      std::fprintf(stderr, "[h264-enc] smoke ok candidate=%s\n",
+                   order[c].name.c_str());
+    }
+
     // ADOPT A FRESH MFT for production: a brand-new instance whose
     // FIRST stream is the production stream. The client's first frame
     // is the first input, and its first output (IDR + in-band SPS/PPS)
@@ -761,6 +882,28 @@ bool MfH264Encoder::startInner(uint32_t width, uint32_t height,
                    start_detail_.c_str());
   } else {
     start_detail_.clear();
+    // HI-BOX-NO-VIDEO-FIX (Fix 7): report the ADOPTION through the
+    // sink chain (the app layer logs capture.encoder_selected) — the
+    // adopted encoder's friendly name + the per-candidate failure
+    // detail of the candidates tried and rejected BEFORE it ("" when
+    // the first preference won). Pre-fix the selection was
+    // stderr-only ("[h264-enc] selected=") and the file log could not
+    // say WHICH encoder a session adopted or why. Short tokens only —
+    // never payload or OS error text.
+    std::string fallback_detail;
+    for (int i = 0; i < decision.adopted; i++) {
+      if (!fallback_detail.empty()) fallback_detail += "; ";
+      fallback_detail += attempts[i].label + ": " +
+                         (attempts[i].detail.empty() ? "unknown"
+                                                     : attempts[i].detail);
+    }
+    try {
+      sink_.onEncoderAdopted(window_id_, selected_, fallback_detail);
+    } catch (...) {
+      // Reporting is best-effort: the encoder is adopted and streaming
+      // regardless (the markMftAbort discipline — a sink failure must
+      // never take the process down).
+    }
   }
 
   // ActivateObject hands out new objects; the enumeration's activate
@@ -1185,7 +1328,7 @@ bool MfH264Encoder::tryCandidate(IMFActivate* act, const std::string& name,
     }
     IMFSample* sp = nullptr;
     if (FAILED(make_nv12_sample(w, h, fps, f, nv12, &sp))) {
-      releaseSetup(&s);
+      leakSetup(&s);
       *detail = "smoke_alloc_failed";
       return false;
     }
@@ -1203,7 +1346,7 @@ bool MfH264Encoder::tryCandidate(IMFActivate* act, const std::string& name,
       }
       if (!fed) {
         sp->Release();
-        releaseSetup(&s);
+        leakSetup(&s);
         *detail = "smoke_queue_full";
         return false;
       }
@@ -1216,7 +1359,7 @@ bool MfH264Encoder::tryCandidate(IMFActivate* act, const std::string& name,
       char buf[48];
       snprintf(buf, sizeof(buf), "input_rejected=%08X",
                static_cast<unsigned>(hp));
-      releaseSetup(&s);
+      leakSetup(&s);
       *detail = buf;
       return false;
     }
@@ -1231,7 +1374,7 @@ bool MfH264Encoder::tryCandidate(IMFActivate* act, const std::string& name,
     HRESULT hr = pull_one_output(t, gen, sink, now_ms() + 100, &o);
     if (hr == kNoSample) continue;  // no sample yet; bounded by deadline
     if (FAILED(hr)) {
-      releaseSetup(&s);
+      leakSetup(&s);
       *detail = saw_first ? "smoke_pull_error" : "no_output_in_smoke";
       return false;
     }
@@ -1239,8 +1382,13 @@ bool MfH264Encoder::tryCandidate(IMFActivate* act, const std::string& name,
     ++got;
   }
 
-  // EOS + bounded drain + release (safe teardown, probe7e clean exit).
-  releaseSetup(&s);
+  // EOS + bounded drain + LEAK (HI-BOX-NO-VIDEO-FIX Fix 6): the smoke
+  // instance is deliberately never released — the measured
+  // second-instance fault requires a previously RELEASED MFT instance
+  // in the process; a leaked predecessor + a fresh instance is the
+  // measured-green state (the stop() wedge-leak model). One leaked set
+  // per candidate per process (the smoke cache).
+  leakSetup(&s);
 
   if (!saw_first) {
     // Negotiated and started but never produced output (measured on the

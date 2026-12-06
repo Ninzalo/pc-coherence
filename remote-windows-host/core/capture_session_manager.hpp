@@ -244,7 +244,14 @@ class CaptureSessionManager : public IFrameConsumer {
   static bool geometryChanged(const Session& s, const WindowRecord& rec);
   // IEncodedFrameConsumer bookkeeping (unlock-before-callback).
   void noteEncoded(const std::string& window_id, const EncodedFrame& frame);
-  void noteEncoderError(const std::string& window_id, const std::string& reason);
+  void noteEncoderError(const std::string& window_id,
+                        const std::string& reason);
+  // HI-BOX-NO-VIDEO-FIX (Fix 7): forward the encoder backend's
+  // adoption report (CountingSink -> app sink). No metrics: the
+  // adoption is a selection event, not a frame/error count.
+  void noteEncoderAdopted(const std::string& window_id,
+                          const std::string& encoder,
+                          const std::string& fallback_detail);
   uint64_t nowUs() const;
 };
 

@@ -13,6 +13,78 @@ below remain the historical record. LIVE E2E for the current image is
 PENDING — see the pointer at the end of this section (no live
 behavior is claimed verified here).
 
+**2026-12-06 — HI-BOX-NO-VIDEO-FIX (H-FOUND + H-MEDIA coordinated;
+branch `agent/H-FOUND/HI-BOX-NO-VIDEO-FIX`, LOCAL / UNMERGED —
+implementation + macOS tests only; the Windows compile gate, merge,
+deploy and live E2E are the parent pipeline's).** The host-side fix
+for the "no video" defect (2026-12-06 read-only DIAG — three proven
+failures). Protocol UNCHANGED (schema 0.2.0; canonical sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+re-verified at the branch head); no client-tree changes; no new
+user-facing UI text (host-side structured log events only — window
+identity + short tokens, never window contents).
+
+- **Part 1 — window correlation/geometry (the primary "no video"
+  cause).** A window first sighted hidden/unsized is tracked 0x0
+  (`MakeFullInfo` publishes client-area geometry ONLY for a non-empty
+  rect); the anchor heuristic requires a non-zero client area AT FIRST
+  SIGHT; geometry arriving later never re-triggered correlation; and
+  `setSessionAnchor()` had ZERO production callers — such a window
+  stayed uncorrelated, unannounced and unstarted forever (the
+  UGREEN-NAS pattern). Fixes: (1) the launch flow now calls the new
+  `WindowRegistry::anchorSessionPrimaryWindow()` — the deterministic
+  path the registry comment names — for each freshly-eligible session
+  once its primary window has geometry; `registerSession`
+  re-registration is non-destructive (keeps the anchor + members — a
+  wipe would allow double-Main); (2) the registry re-correlates on
+  the 0 → non-zero geometry transition (`mergeInto` + the
+  reconcile-scan path; idempotent — the Reannounce carries the
+  session to the wire); (3) the registry-driven start result
+  (AutoStart/Recreate) is no longer DISCARDED — it rides the new
+  `IEncodedFrameConsumer::onAutoStartResult` hook (app layer logs
+  `capture.autostart_ok` INFO / `capture.autostart_failed` WARN +
+  typed token); (4) minimal success telemetry: `capture.share_ok`
+  INFO (first share only) + `window.announced` INFO (first announce
+  only) — "never tracked" vs "tracked-but-uncorrelated" vs
+  "running-but-silent" are now distinguishable in host.log.
+- **Part 2 — H.264 encoder resilience/observability (CODE side only;
+  the dead AVC-DX12/QSV machine state is the documented post-reboot
+  anomaly — its remedy may be a PC reboot, a human/parent decision,
+  NOT attempted here).** Fixes: (5) the candidate filter keeps EVERY
+  enumerated H.264 encoder MFT except the measured-fatal NVIDIA one
+  (pure rules in the new `core/encoder_candidates.hpp` — portable,
+  tested); "H264 Encoder MFT" (the DIAG's third activatable
+  candidate) is now reachable as an additional fallback; the MS-AVC-
+  first / QSV-second preference order is UNCHANGED. (6) The throwaway
+  behavior smoke (`tryCandidate` — previously DEAD CODE, never
+  called) is RE-WIRED for every candidate except "Microsoft AVC
+  DX12" (the measured first-instance constraint): a candidate that
+  starts S_OK but produces no output (the measured dead-QSV state:
+  ~2-3 frames then MEError status 0) is REJECTED instead of adopted,
+  the next fallback is tried, and if NONE produces output start()
+  fails honestly — the session never looks "running" at ~0 fps. The
+  smoke instance is LEAKED, never released (the measured
+  second-instance fault requires a previously RELEASED predecessor;
+  one leaked set per candidate per process via the process-scoped
+  smoke cache — the stop() wedge-leak model). (7) The adoption is
+  reported through the sink chain (new `onEncoderAdopted` hook →
+  `capture.encoder_selected` INFO: window + encoder name +
+  rejected-candidates detail) — pre-fix the selection was stderr-only
+  and host.log could not say WHICH encoder a session adopted or why.
+- **Tests (macOS, at the branch head):** 14 new portable tests —
+  4 registry-level (geometry-arrival re-correlation on the event +
+  scan paths; `anchorSessionPrimaryWindow` claim / idempotence /
+  no-candidate; non-destructive re-registration), 4 pipeline-level
+  (geometry arrival → correlated → announced → started; AutoStart
+  failure + success surface via the sink; the encoder-adoption sink
+  chain), 6 pure candidate-rule tests (`EncoderCandidates`). Full
+  mac suite: **386/386** ctest (the suite at the base SHA
+  `c02cec25` was 372). **NOT RUN on macOS (Win32-only; compile +
+  behavior gates on the Windows runner):** `win32_h264_encoder_test`
+  (the MF encoder), `AppController.cpp` + `PacedMfH264Encoder.hpp`
+  (`rwh-host` is WIN32-only), Win32WindowSource, the WGC source, the
+  named pipe.
+
 **2026-12-05 session — the 7 merges on main (each: branch head →
 integration record):**
 

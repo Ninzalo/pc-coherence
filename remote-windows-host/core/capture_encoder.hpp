@@ -88,6 +88,34 @@ class IEncodedFrameConsumer {
   // onWindowReleased / onSurfaceResumeFailed pattern).
   virtual void onEncoderStartFailed(const std::string& window_id,
                                     const std::string& detail) {}
+  // HI-BOX-NO-VIDEO-FIX (H-FOUND, Fix 3/4): the manager's REGISTRY-
+  // DRIVEN start (the AutoStart/Recreate path in onRegistryNotification)
+  // completed with `error`. Before this hook the returned CaptureError
+  // was DISCARDED — a failed auto-start (e.g. the zero-geometry guard)
+  // left no log line at all, so "tracked-but-uncorrelated",
+  // "auto-start-failed" and "running" were indistinguishable in
+  // host.log. `error == CaptureError::None` = the session started
+  // (the app layer logs the INFO success line; otherwise the WARN
+  // failure line). Recreate rides the same hook (the same discarded
+  // call site). A sink without a logging need ignores it (default
+  // no-op) — existing sinks are unaffected (the onSurfaceResumeFailed
+  // pattern).
+  virtual void onAutoStartResult(const std::string& window_id,
+                                 CaptureError error) {}
+  // HI-BOX-NO-VIDEO-FIX (H-MEDIA, Fix 7): the per-session encoder
+  // ADOPTION. `encoder` is the friendly name of the adopted MFT;
+  // `fallback_detail` carries the per-candidate failure detail of the
+  // candidates tried and rejected BEFORE the adopted one ("" when the
+  // first preference won). Before this hook the selection was
+  // stderr-only ("[h264-enc] selected=...") and the file log could not
+  // say WHICH encoder a session adopted or why — the app layer logs
+  // it as the structured INFO event capture.encoder_selected (window
+  // identity + encoder name + short tokens; never payload or OS text).
+  // Fires once per session start; a sink without a logging need
+  // ignores it (default no-op).
+  virtual void onEncoderAdopted(const std::string& window_id,
+                                const std::string& encoder,
+                                const std::string& fallback_detail) {}
 };
 
 // Portable video encoder seam — ONE INSTANCE PER CAPTURE SESSION

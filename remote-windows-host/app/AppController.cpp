@@ -330,6 +330,10 @@ class ProductionWindowSink : public win32::WindowSourceSink {
   // only. nullptr = no emission (pre-RW-H-017 behavior).
   app::WindowSignalEmitter* emitter;
   std::set<std::string> live_sessions;  // last observed launch sessions
+  // HI-BOX-NO-VIDEO-FIX (Fix 1): the launch sessions this sink has
+  // already anchored (once per session — the deterministic anchor is
+  // claimed on the batch where its primary window first has geometry).
+  std::set<std::string> anchored_sessions;
 
   void onWindowEvent(const core::WindowEvent& event) override {
     handleNotifications(registry->applyEvent(event));
@@ -344,43 +348,69 @@ class ProductionWindowSink : public win32::WindowSourceSink {
 
   void handleNotifications(const std::vector<core::RegistryNotification>& ns) {
     syncLaunchSessions();
-    for (const core::RegistryNotification& n : ns) {
-      capture_mgr->onRegistryNotification(n);
-      // RW-H-017: emit the window lifecycle to paired clients (the
-      // capture path above is unchanged).
-      if (emitter) emitter->onNotification(n);
-      // HI-BOX-VIDEO-FIX (H-MEDIA): the explicit share gate (the single
-      // testable decision, core::explicitShareGate) now covers the
-      // UPDATE path too — a window created hidden or minimized is
-      // announced to the client WITHOUT a capture session (the gate
-      // was false at Announce time), and the later hidden→visible /
-      // minimize→restore transition must share it. Before this fix the
-      // gate ran only on Announce/Reannounce and was never re-run on a
-      // visibility transition, so such a window stayed unshared forever
-      // (permanently blank video window on the client, zero capture
-      // events in the log — the UGREEN-NAS pattern). The transition
-      // arrives as an Update notification on BOTH delivery paths:
-      // event-driven (Win32WindowSource SHOW/HIDE/STATECHANGE/
-      // LOCATIONCHANGE state refresh) and the ~2 s reconciliation scan
-      // (Win32WindowSource::Impl::RunScanCadence → registry
-      // reconcile → this same loop), so one hook covers both.
-      // The Announce/Reannounce behavior is unchanged (idempotent
-      // re-assert through the manager's startSession early return);
-      // the Update path additionally requires "not yet shared" so the
-      // manager's own Update policy (pause/resume/recreate, including
-      // its bounded recreation attempts) is never shadowed.
-      if (core::explicitShareGate(n) &&
-          (n.kind != core::RegistryNotificationKind::Update ||
-           !capture_mgr->isShared(n.record.window_id))) {
-        // Explicit share of the anchor (and any session-associated
-        // independent top-level). Idempotent: re-asserts the session.
-        const core::CaptureError ce = capture_mgr->shareWindow(n.record);
-        if (log && ce != core::CaptureError::None) {
+    for (const core::RegistryNotification& n : ns) processNotification(n);
+  }
+
+  // One registry notification through the full app pipeline: capture
+  // policy -> emission -> explicit-share gate. Shared by the
+  // event/scan delivery loop AND the Fix-1 launch-flow anchor
+  // Reannounces (syncLaunchSessions) — the anchor's Reannounce must
+  // ride the SAME pipeline so a visible anchored window starts
+  // capturing in the batch that anchors it.
+  void processNotification(const core::RegistryNotification& n) {
+    capture_mgr->onRegistryNotification(n);
+    // RW-H-017: emit the window lifecycle to paired clients (the
+    // capture path above is unchanged).
+    // HI-BOX-NO-VIDEO-FIX (Fix 4): the emitter returns true ONLY for
+    // the FIRST window_announce of a window — the structured INFO
+    // line that makes "announced" visible in host.log (window
+    // identity only; never window contents). Pre-fix the host logged
+    // NO success events, so "never tracked", "tracked-but-
+    // uncorrelated" and "announced" were indistinguishable.
+    if (emitter && emitter->onNotification(n) && log) {
+      log->write(app::LogLevel::Info, "window.announced",
+                 {{"window", n.window_id}});
+    }
+    // HI-BOX-VIDEO-FIX (H-MEDIA): the explicit share gate (the single
+    // testable decision, core::explicitShareGate) now covers the
+    // UPDATE path too — a window created hidden or minimized is
+    // announced to the client WITHOUT a capture session (the gate
+    // was false at Announce time), and the later hidden→visible /
+    // minimize→restore transition must share it. Before this fix the
+    // gate ran only on Announce/Reannounce and was never re-run on a
+    // visibility transition, so such a window stayed unshared forever
+    // (permanently blank video window on the client, zero capture
+    // events in the log — the UGREEN-NAS pattern). The transition
+    // arrives as an Update notification on BOTH delivery paths:
+    // event-driven (Win32WindowSource SHOW/HIDE/STATECHANGE/
+    // LOCATIONCHANGE state refresh) and the ~2 s reconciliation scan
+    // (Win32WindowSource::Impl::RunScanCadence → registry
+    // reconcile → this same loop), so one hook covers both.
+    // The Announce/Reannounce behavior is unchanged (idempotent
+    // re-assert through the manager's startSession early return);
+    // the Update path additionally requires "not yet shared" so the
+    // manager's own Update policy (pause/resume/recreate, including
+    // its bounded recreation attempts) is never shadowed.
+    if (core::explicitShareGate(n) &&
+        (n.kind != core::RegistryNotificationKind::Update ||
+         !capture_mgr->isShared(n.record.window_id))) {
+      // Explicit share of the anchor (and any session-associated
+      // independent top-level). Idempotent: re-asserts the session.
+      const bool was_shared = capture_mgr->isShared(n.record.window_id);
+      const core::CaptureError ce = capture_mgr->shareWindow(n.record);
+      if (log) {
+        if (ce != core::CaptureError::None) {
           // Structured, secret-free: the typed error token only
           // (ConsentRequired = the user must grant screen-capture
           // access once — a USER ACTION, never logged with detail).
           log->write(app::LogLevel::Info, "capture.share_failed",
                      {{"reason", captureErrorToken(ce)}});
+        } else if (!was_shared) {
+          // HI-BOX-NO-VIDEO-FIX (Fix 4): ONE concise INFO line per
+          // share success (window identity only). Idempotent
+          // re-asserts (already shared) stay quiet.
+          log->write(app::LogLevel::Info, "capture.share_ok",
+                     {{"window", n.record.window_id}});
         }
       }
     }
@@ -405,6 +435,34 @@ class ProductionWindowSink : public win32::WindowSourceSink {
           if (rec.app_session_id == gone)
             capture_mgr->unshareWindow(rec.window_id);
         }
+      }
+    }
+    // HI-BOX-NO-VIDEO-FIX (Fix 1): forget the anchor memory for gone
+    // sessions (a relaunch gets a fresh session id anyway).
+    for (auto it = anchored_sessions.begin(); it != anchored_sessions.end();) {
+      if (now.count(*it) == 0) it = anchored_sessions.erase(it);
+      else ++it;
+    }
+    // HI-BOX-NO-VIDEO-FIX (Fix 1): the launch flow's DETERMINISTIC
+    // anchor path (the registry comment's "setSessionAnchor() is the
+    // deterministic path for that edge case"): for every freshly
+    // eligible session, once, claim its primary window (the first
+    // tracked top-level of the primary pid with a real client area)
+    // as the session anchor. This closes the "main window first
+    // sighted without geometry" edge case — pre-fix setSessionAnchor
+    // had ZERO production callers, so a window first sighted 0x0
+    // (hidden/unsized, MakeFullInfo publishes no geometry) was never
+    // anchored and never announced. The Reannounce rides the same
+    // pipeline as an event notification (capture policy + emission +
+    // share gate). Returns false until a candidate window has
+    // geometry — retried on the next batch (a cheap locked lookup).
+    for (const std::string& sid : now) {
+      if (anchored_sessions.count(sid)) continue;
+      std::vector<core::RegistryNotification> anchor_notifs;
+      if (registry->anchorSessionPrimaryWindow(sid, anchor_notifs)) {
+        anchored_sessions.insert(sid);
+        for (const core::RegistryNotification& an : anchor_notifs)
+          processNotification(an);
       }
     }
     live_sessions = std::move(now);
@@ -669,6 +727,45 @@ int AppController::runGui(const Options& opts) {
                    {{"window", window_id}, {"detail", detail}});
       }
       inner->onEncoderStartFailed(window_id, detail);
+    }
+    // HI-BOX-NO-VIDEO-FIX (H-FOUND, Fix 3/4): the manager's
+    // registry-driven start (AutoStart/Recreate) COMPLETED — pre-fix
+    // the startSession result was DISCARDED, so a failed auto-start
+    // (e.g. the zero-geometry guard) left no log line at all. INFO on
+    // success (capture.autostart_ok), WARN on failure
+    // (capture.autostart_failed + the typed token) — window identity
+    // only, never window contents.
+    void onAutoStartResult(const std::string& window_id,
+                           core::CaptureError error) override {
+      if (log) {
+        if (error == core::CaptureError::None) {
+          log->write(app::LogLevel::Info, "capture.autostart_ok",
+                     {{"window", window_id}});
+        } else {
+          log->write(app::LogLevel::Warn, "capture.autostart_failed",
+                     {{"window", window_id},
+                      {"reason", captureErrorToken(error)}});
+        }
+      }
+      inner->onAutoStartResult(window_id, error);
+    }
+    // HI-BOX-NO-VIDEO-FIX (H-MEDIA, Fix 7): the encoder backend
+    // ADOPTED an MFT for this session — the friendly name + the
+    // rejected-candidates detail ("" when the first preference won).
+    // Pre-fix the selection was stderr-only ("[h264-enc] selected=")
+    // and the file log could not say WHICH encoder a session adopted
+    // or why. INFO; window identity + short tokens only.
+    void onEncoderAdopted(const std::string& window_id,
+                          const std::string& encoder,
+                          const std::string& fallback_detail) override {
+      if (log) {
+        std::vector<std::pair<std::string, std::string>> fields = {
+            {"window", window_id}, {"encoder", encoder}};
+        if (!fallback_detail.empty())
+          fields.push_back({"fallbacks", fallback_detail});
+        log->write(app::LogLevel::Info, "capture.encoder_selected", fields);
+      }
+      inner->onEncoderAdopted(window_id, encoder, fallback_detail);
     }
   } resume_log_sink{&frame_store, &log};
   win32::WgcCaptureSource capture_source;

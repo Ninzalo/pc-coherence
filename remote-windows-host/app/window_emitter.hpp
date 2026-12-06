@@ -87,7 +87,13 @@ class WindowSignalEmitter {
   //   Remove -> window_remove, but ONLY for a window this emitter
   //   previously announced — a client cannot remove a window it never
   //   saw (uncorrelated windows were never announced).
-  void onNotification(const core::RegistryNotification& n);
+  // Returns true ONLY when this call broadcast the FIRST
+  // window_announce for that window (the app layer's window.announced
+  // INFO telemetry seam — HI-BOX-NO-VIDEO-FIX Fix 4: "never tracked"
+  // vs "tracked-but-uncorrelated" vs "announced" were otherwise
+  // indistinguishable in host.log). Re-announces, rejected builds
+  // (gating, Remove) return false.
+  bool onNotification(const core::RegistryNotification& n);
 
  private:
   WindowPushSink* sink_;

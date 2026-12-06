@@ -74,8 +74,8 @@ bool WindowSignalEmitter::buildRemove(const std::string& window_id,
   return true;
 }
 
-void WindowSignalEmitter::onNotification(const core::RegistryNotification& n) {
-  if (!sink_) return;
+bool WindowSignalEmitter::onNotification(const core::RegistryNotification& n) {
+  if (!sink_) return false;
 
   if (n.kind == core::RegistryNotificationKind::Remove) {
     bool was_announced = false;
@@ -85,15 +85,15 @@ void WindowSignalEmitter::onNotification(const core::RegistryNotification& n) {
     }
     // A client cannot remove a window it never saw: uncorrelated
     // windows were never announced, so their Remove is a no-op.
-    if (!was_announced) return;
+    if (!was_announced) return false;
     {
       std::lock_guard<std::mutex> lk(mu_);
       announced_.erase(n.window_id);
     }
     protocol::Envelope e;
-    if (!buildRemove(n.window_id, n.remove_reason, e)) return;
+    if (!buildRemove(n.window_id, n.remove_reason, e)) return false;
     sink_->broadcastToPaired(e);
-    return;
+    return false;  // a Remove is never a first announce
   }
 
   // Announce / Update / Reannounce: a (re-)sent window_announce — the
@@ -101,12 +101,14 @@ void WindowSignalEmitter::onNotification(const core::RegistryNotification& n) {
   // session/role are only expressible in window_announce; the client
   // upserts idempotently on window_id).
   protocol::Envelope e;
-  if (!buildAnnounce(n.record, e)) return;
+  if (!buildAnnounce(n.record, e)) return false;
+  bool first_announce = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    announced_.insert(n.window_id);
+    first_announce = announced_.insert(n.window_id).second;
   }
   sink_->broadcastToPaired(e);
+  return first_announce;
 }
 
 }  // namespace remotewindows::app
