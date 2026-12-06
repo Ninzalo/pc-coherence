@@ -41,6 +41,7 @@
 #include "win32/video/h264_encoder_mf.hpp"
 
 #include "core/encoder_fallback.hpp"
+#include "core/nv12_convert.hpp"
 
 #include <mferror.h>
 #include <mfidl.h>
@@ -140,47 +141,12 @@ bool has_sps_pps_nals(const uint8_t* p, size_t n) {
   return sps && pps;
 }
 
-// BT.601 limited-range BGRA -> NV12 (the MFT's input type).
-std::vector<uint8_t> bgra_to_nv12(const CapturedFrame& f) {
-  const uint32_t w = f.width, h = f.height;
-  std::vector<uint8_t> nv12(static_cast<size_t>(w) * h * 3 / 2);
-  const uint8_t* p = f.pixels.data();
-  uint8_t* y = nv12.data();
-  uint8_t* c = y + static_cast<size_t>(w) * h;
-  for (uint32_t py = 0; py < h; py++) {
-    for (uint32_t px = 0; px < w; px++) {
-      const uint32_t B = p[0], G = p[1], R = p[2];
-      p += 4;
-      y[px] = static_cast<uint8_t>(
-          std::min<uint32_t>(235u,
-                             std::max<uint32_t>(16u,
-                                                16u + (66 * R + 129 * G +
-                                                       25 * B) >>
-                                                           8)));
-      if ((py & 1u) == 0 && (px & 1u) == 0) {
-        const int r = static_cast<int>(R), g = static_cast<int>(G),
-                  b = static_cast<int>(B);
-        c[0] = static_cast<uint8_t>(
-            std::min<uint32_t>(255u,
-                               std::max<uint32_t>(0u,
-                                                  128u + (uint32_t)((-38 * r -
-                                                                      74 * g +
-                                                                      112 * b) >>
-                                                                    8))));
-        c[1] = static_cast<uint8_t>(
-            std::min<uint32_t>(255u,
-                               std::max<uint32_t>(
-                                   0u,
-                                   128u + (uint32_t)((112 * r - 94 * g -
-                                                      18 * b) >>
-                                                    8))));
-        c += 2;
-      }
-    }
-    y += w;
-  }
-  return nv12;
-}
+// BT.601 limited-range BGRA -> NV12 conversion (the MFT's input type):
+// extracted to core/nv12_convert.hpp (HI-BOX-ENCODE-CRASH-FIX-V2) so the
+// pure arithmetic — and its buffer-sizing fix for ODD width/height (the
+// 2026-12-06 rwh-host 0xC0000374 encode crash) — is unit-testable on any
+// host (tests/nv12_convert_test.cpp). encodeFrame calls
+// core::bgra_to_nv12; the conversion stays free of Win32/MF dependencies.
 
 // Build one NV12 input sample; returns an added ref on success.
 HRESULT make_nv12_sample(uint32_t w, uint32_t h, uint32_t fps, uint64_t seq,
@@ -1452,7 +1418,7 @@ bool MfH264Encoder::encodeFrame(const CapturedFrame& frame) {
     // (pumpUntil during its waits). This matches the throwaway smoke
     // (tryCandidate), the one measured-healthy control flow.
     // BGRA -> NV12 (measured seam format: tight B8G8R8A8).
-    std::vector<uint8_t> nv12 = bgra_to_nv12(frame);
+    std::vector<uint8_t> nv12 = core::bgra_to_nv12(frame);
     IMFSample* sample = nullptr;
     if (FAILED(make_nv12_sample(frame.width, frame.height, fps_, frame.seq,
                                 nv12, &sample))) {

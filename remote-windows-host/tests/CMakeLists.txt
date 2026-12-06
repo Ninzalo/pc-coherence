@@ -68,7 +68,14 @@ set(RWH_TESTS
   # keyframe anchor forever).
   media_reconnect_test
   media_multiwindow_load_test
-  media_cleanup_test)
+  media_cleanup_test
+  # HI-BOX-ENCODE-CRASH-FIX-V2 (H-MEDIA): portable regression test for the
+  # NV12 conversion buffer sizing (core/nv12_convert.hpp) — the 2026-12-06
+  # rwh-host encode crash (0xC0000374) was a heap-buffer-overflow for ODD
+  # width/height. The conversion is pure arithmetic, so this runs on any
+  # host (the win32 encoder .cpp is NOT RUN on macOS by design; the
+  # Windows runner is its compile gate).
+  nv12_convert_test)
 
 # session_auth_test additionally compiles the portable app-layer session
 # state machine + logger (RW-H-004) so the full handler is testable on

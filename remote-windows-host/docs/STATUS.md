@@ -187,6 +187,121 @@ from the records above):**
 
 ---
 
+Last updated: 2026-12-06 (HI-BOX-ENCODE-CRASH-FIX-V2 — H-MEDIA — branch
+`agent/H-MEDIA/HI-BOX-ENCODE-CRASH-FIX-V2`, base main @
+`7eb11f2a19a41754838bea6dd5e74c1b6361cc47` (== origin/main at branch
+time; clean tree) — **NOT MERGED**; left unmerged for integration
+review. Root cause of the 0xC0000374 encode crash FOUND and FIXED —
+VERDICT: **OURS (fixable), code-level proof** — `bgra_to_nv12`
+under-allocates the NV12 buffer for ODD width/height.
+
+**THE BUG (live encode path, every frame).** `win32/video/
+h264_encoder_mf.cpp` `bgra_to_nv12` sized the NV12 buffer `w*h*3/2`
+bytes, but the chroma loop writes a UV pair for every even `(py, px)` —
+`ceil(w/2)*ceil(h/2)` pairs, 2 bytes each. For ODD width or height that
+is MORE than the `w*h/2` bytes implied by the classic total, so the
+chroma writes (`c[0]`/`c[1]`) run past the end of the heap buffer =>
+heap corruption => 0xC0000374 (STATUS_HEAP_CORRUPTION) detected at the
+NEXT NV12 allocation on the per-session capture worker. Deferred
+detection (detection site != write site) is why the v1 fix
+(`aa54041cff1fa44625069311706fdc14918f55fa`, MERGED FF @
+`9b8cca4d803228fbcf5c1d74f595091d642c3bbe`) did NOT hold: v1 touched
+only the destructor leak-gate and the H3 resume race — neither is the
+write site, and neither was exercised in CRASH 2 (no stop, no
+minimize/restore).
+
+**CODE-LEVEL PROOF (three independent legs).**
+1. ASAN (verbatim extraction of `bgra_to_nv12`, `-fsanitize=address`):
+   `heap-buffer-overflow WRITE of size 1` for ODD geometry — 321x200,
+   320x201, 321x201, 1367x769, and the dump-proven 937x661; EVEN
+   geometry (320x200, 640x480, 938x662, 1920x1080) PASSES. Overflow is
+   at the chroma write — exactly the mechanism above.
+2. DUMP FORENSICS (`rwh-host.exe.18772.dmp`, the 2026-12-06 12:59
+   crash, hand-parsed, no debugger): the crashing capture-worker thread
+   (tid 9828) stack holds a `CapturedFrame` with width=937 (0x3a9),
+   height=661 (0x295) — BOTH ODD — format=Bgra8, pixels vector of
+   exactly 2,477,428 bytes = 937*661*4; the ONLY such candidate across
+   all 47 thread stacks. Exception 0xC0000374 at ntdll+0x112FC5 = the
+   heap-corruption DETECTION site. Crash geometry was odd; odd geometry
+   overflows (leg 1).
+3. ARITHMETIC (937x661): `w*h` = 619,357; pre-fix alloc `w*h*3/2` =
+   929,035; Y plane = 619,357; chroma space = 309,678; chroma writes =
+   `ceil(937/2)*ceil(661/2)*2` = 469*331*2 = 310,478 => **800 bytes
+   past the end per frame**. Fix alloc `w*h + ceil(w/2)*ceil(h/2)*2` =
+   929,835 (+800) — exactly covers the chroma writes. For EVEN geometry
+   the fix is a NO-OP (938x662: 931,434 -> 931,434; 1920x1080:
+   3,110,400 -> 3,110,400) — no behavior change for the common case.
+
+**THE FIX (host tree only).** The conversion is pure arithmetic with no
+Win32/MF dependency, so it is extracted verbatim from the win32 .cpp
+(anonymous namespace => not unit-testable) into the portable core layer:
+NEW `core/nv12_convert.hpp` (`core::bgra_to_nv12`) with the buffer sized
+to the ACTUAL chroma footprint `w*h + ceil(w/2)*ceil(h/2)*2` (identical
+to `w*h*3/2` for even geometry). `win32/video/h264_encoder_mf.cpp`
+includes that header and calls `core::bgra_to_nv12` (the local copy is
+removed; the `using core::CapturedFrame;` is retained — still used by
+`encodeFrame`). NO change to the MFT boundary, sample ownership, batch
+recycle, or output pump — the live-path audit below found them clean.
+
+**LIVE-PATH MFT OWNERSHIP AUDIT (targets 1-5): CLEAN — no our-side
+lifetime/race bug.** The v1 hypothesis (c) (MFT async/output race during
+active encoding) is NOT supported by the code: (1) `encodeFrame` hands
+the MFT a freshly-allocated `MFCreateMemoryBuffer` per input sample and
+the input vector is a stack local released only after the synchronous
+`ProcessInput` returns; (2) the 8-frame batch recycle
+(`app/PacedMfH264Encoder.hpp`) drains (EOS + bounded drain) and releases
+the MFT before creating a fresh one — no sample/buffer is freed while
+the MFT can still reference it; (3) output samples are delivered and
+released on the caller (capture-worker) thread via the synchronous
+`ProcessOutput` pump — no detached MFT output thread outlives a buffer;
+(4) the NV12 vector is freshly allocated each call (not reused) — no
+reuse race; (5) the capture-worker frame lifecycle (WGC -> FrameGate ->
+encode -> send) uses value-semantics `CapturedFrame` (`std::vector`
+pixels, deque of copies) — no aliased frame buffer crosses the MFT
+boundary. The ONE concrete our-side bug on this path is the buffer
+SIZING above — a plain heap overflow, not a lifetime/race, consistent
+with the deferred 0xC0000374 detection and the ~6 s (multi-batch-
+recycle) crash timing (the overflow fires every frame; the heap
+corruption is detected when the allocator next validates).
+
+**CORRECTION to the 2026-12-06 crash-fix record:** that entry's "bounds
+audit found the encode path bounds-clean (`bgra_to_nv12` writes match
+allocation)" is TRUE ONLY FOR EVEN width/height. For odd width/height
+the chroma writes EXCEED the allocation (proven above). The bounds claim
+is corrected here; the crash-fix branch's other fixes (destructor
+leak-gate, H3 resume race, zero-geometry guard, diagnostic
+completeness) target different paths and stand.
+
+**Tests.** NEW portable `tests/nv12_convert_test.cpp` (3 cases:
+even-geometry size unchanged; odd-geometry size fits the chroma writes
+incl. the dump-proven 937x661; crash-geometry conversion completes in
+range) registered in the portable `RWH_TESTS` list => runs on macOS.
+`win32/video/h264_encoder_mf.cpp` change is NOT compile-verified on
+macOS (Win32-only; AGENTS.md) — **NOT RUN**; the Windows runner is the
+compile gate at integration. No Win32 test is faked on macOS.
+
+**Baselines.** macOS host tree `cmake --build remote-windows-host/build
+-j` clean; ctest verbatim `100% tests passed out of 367` (367 = 364
+pre-branch baseline + 3 new `Nv12Convert` cases). Windows runner:
+**NOT RUN** at this head (the win32 encoder .cpp change is gated to the
+runner; recorded NOT RUN, never PASS).
+
+**Ownership verdict.** Touched host paths — `core/nv12_convert.hpp`
+(NEW), `win32/video/h264_encoder_mf.cpp`, `tests/nv12_convert_test.cpp`
+(NEW), `tests/CMakeLists.txt` — are within file-level ownership
+(H-MEDIA / the encoder owner per `git log --follow` on
+`h264_encoder_mf.cpp`: RW-H-012 lineage `29180ab89701d17fc3be4053e5b10ad4e4b130fe`
+..`a7c464d91430d9e22076544fc9c242b8550fe21e`..`aa54041cff1fa44625069311706fdc14918f55fa`).
+The new `core/nv12_convert.hpp` is created by H-MEDIA for the encoder
+(precedent: the crash-fix branch touched `core/capture_session_manager.cpp`
+for the zero-geometry guard). `tests/CMakeLists.txt` is the shared
+portable-test registration list. No cross-owner edits; AGENTS.md NOT
+edited; no client-tree / protocol / snapshot / test-vector /
+USER-ACTIONS.md changes. **Verdict: in-ownership; no cross-owner
+edits.** **NOT MERGED** — do NOT re-stage before integration.
+
+---
+
 Last updated: 2026-12-06 (HI-BOX-ENCODE-CRASH-FIX integration —
 INTEGRATION — MERGED (FF) @ `9b8cca4d803228fbcf5c1d74f595091d642c3bbe`:
 main fast-forwarded from `33d70ff1728ddd1cc023ec29569e943d7905cb04` to
