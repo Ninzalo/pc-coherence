@@ -461,13 +461,34 @@ MfH264Encoder::~MfH264Encoder() {
   // The paths that still release here: the encoder was never started,
   // or its MFT died (dead_) before stop() — releaseOwned() released
   // the COM set, so no leaked MFT worker can reference the device.
+  //
+  // HI-BOX-NO-VIDEO-FIX-V2: guarded. A destructor is noexcept: a C++
+  // exception from a COM release here (the documented exit-3 family on
+  // this PC — releaseOwned()'s 2026-11-28 note) would std::terminate
+  // the process with no gtest verdict. The all-fail start path reaches
+  // this destructor with d3d_mgr_/d3d12_ SET (the MS-AVC candidate
+  // created the pair and sent it to its MFT via SET_D3D_MANAGER before
+  // that MFT failed negotiation and was released) — one of the
+  // unguarded sites in the 2026-12-06 runner's crash window
+  // (MediaE2E). Contain a throw and LEAK the pair (bounded: one device
+  // pair per encoder instance that never started) — the
+  // releaseOwned() discipline. The handle is nulled either way so a
+  // double release is impossible.
   if (!wedged_leaked_) {
     if (d3d_mgr_) {
-      d3d_mgr_->Release();
+      try {
+        d3d_mgr_->Release();
+      } catch (...) {
+        // Leaked by design (bounded).
+      }
       d3d_mgr_ = nullptr;
     }
     if (d3d12_) {
-      d3d12_->Release();
+      try {
+        d3d12_->Release();
+      } catch (...) {
+        // Leaked by design (bounded).
+      }
       d3d12_ = nullptr;
     }
   }
@@ -909,8 +930,29 @@ bool MfH264Encoder::startInner(uint32_t width, uint32_t height,
   // ActivateObject hands out new objects; the enumeration's activate
   // objects are ours to release in ALL cases (the selected MFT's
   // lifetime is independent of its activate object).
+  //
+  // HI-BOX-NO-VIDEO-FIX-V2: guarded release. This loop was the ONLY
+  // unguarded COM release sequence on the start() failure path, and
+  // the 2026-12-06 Windows runner gate died in this window on the
+  // dead-encoder PC (exit 3, no gtest verdict, no WER — the documented
+  // exit-3 family: a COM release against a dead/abnormal MFT-related
+  // object can throw C++ across the boundary or abort; measured
+  // 2026-11-28 / 2026-12-01, see releaseOwned()'s note). On the
+  // all-fail path these activate objects' MFT instances are dead or
+  // leaked (the behavior smoke's leaked set) — exactly the state the
+  // family was measured in. Contain a throw per-object and LEAK it
+  // (bounded: one activate object per candidate per start — the
+  // releaseOwned() discipline) instead of unwinding through the
+  // failure path; null the handle either way so a double release is
+  // impossible.
   for (auto& c : order) {
-    c.act->Release();
+    if (!c.act) continue;
+    try {
+      c.act->Release();
+    } catch (...) {
+      // Leaked by design (bounded). Keep releasing the rest.
+    }
+    c.act = nullptr;
   }
   CoTaskMemFree(arr);
 
@@ -1688,28 +1730,49 @@ std::vector<MfEncoderCandidate> MfH264Encoder::surveyCandidates() {
   }
   for (UINT32 i = 0; i < count; i++) {
     MfEncoderCandidate c;
-    LPWSTR nm = nullptr;
-    UINT32 nlen = 0;
-    if (SUCCEEDED(arr[i]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute,
-                                             &nm, &nlen)) &&
-        nm) {
-      c.friendly_name.assign(nlen, '\0');
-      for (UINT32 k = 0; k < nlen; k++)
-        c.friendly_name[k] = static_cast<char>(nm[k]);
-      CoTaskMemFree(nm);
+    // HI-BOX-NO-VIDEO-FIX-V2: every COM call below is guarded. The
+    // survey runs right after a failed start() on the dead-encoder PC,
+    // where ActivateObject/Release against the remaining dead or
+    // leaked MFT instances can throw C++ across the boundary or abort
+    // (the documented exit-3 family — releaseOwned()'s note; a survey
+    // test on this PC crashed once in a full-suite run and passed 290
+    // ms later directly — STATUS.md 2026-12-04). A diagnostic must
+    // never take the process down: on a throw the candidate is
+    // reported with an exception token and the object is LEAKED
+    // (bounded: one set per survey) — the file-wide leak-on-throw
+    // discipline.
+    try {
+      LPWSTR nm = nullptr;
+      UINT32 nlen = 0;
+      if (SUCCEEDED(arr[i]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute,
+                                               &nm, &nlen)) &&
+          nm) {
+        c.friendly_name.assign(nlen, '\0');
+        for (UINT32 k = 0; k < nlen; k++)
+          c.friendly_name[k] = static_cast<char>(nm[k]);
+        CoTaskMemFree(nm);
+      }
+      IMFTransform* t = nullptr;
+      HRESULT ha = arr[i]->ActivateObject(IID_PPV_ARGS(&t));
+      if (SUCCEEDED(ha) && t) {
+        // Set BEFORE the release: a throw there must still report the
+        // candidate as activatable (the instance leaks, bounded).
+        c.activatable = true;
+        t->Release();
+      } else {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "activate=%08X",
+                 static_cast<unsigned>(ha));
+        c.detail = buf;
+      }
+    } catch (...) {
+      c.detail = "survey_exception";
     }
-    IMFTransform* t = nullptr;
-    HRESULT ha = arr[i]->ActivateObject(IID_PPV_ARGS(&t));
-    if (SUCCEEDED(ha) && t) {
-      c.activatable = true;
-      t->Release();
-    } else {
-      char buf[32];
-      snprintf(buf, sizeof(buf), "activate=%08X",
-               static_cast<unsigned>(ha));
-      c.detail = buf;
+    try {
+      arr[i]->Release();
+    } catch (...) {
+      // Leaked by design (bounded); keep surveying.
     }
-    arr[i]->Release();
     out.push_back(std::move(c));
   }
   CoTaskMemFree(arr);

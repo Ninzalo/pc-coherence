@@ -13,6 +13,96 @@ below remain the historical record. LIVE E2E for the current image is
 PENDING — see the pointer at the end of this section (no live
 behavior is claimed verified here).
 
+**2026-12-06 — HI-BOX-NO-VIDEO-FIX-V2 (H-FOUND; branch
+`agent/H-FOUND/HI-BOX-NO-VIDEO-FIX-V2`, LOCAL / UNMERGED —
+implementation + macOS tests only; the Windows runner gate, merge and
+deploy are the parent pipeline's).** The crash fix for the 2026-12-06
+Windows runner gate of HI-BOX-NO-VIDEO-FIX (main @ `80c87d0`): the
+build PASSED (all 114 targets — the Win32 code compiles), but the unit
+tests DIED — `win32_h264_encoder_test.exe` exits 3 (abort /
+std::terminate) with NO gtest verdict (no `[ SKIPPED ]`/`[ FAILED ]`,
+no summary, no WER dump) once the all-candidates-failed start path
+runs on the dead-encoder PC: every H.264 candidate is rejected
+(verbatim runner output — MS-AVC DX12 `negotiate_failed=80004005`,
+Intel QSV `smoke_queue_full` ×2 (smoke + cache hit), `H264 Encoder
+MFT` `negotiate_failed=80004002`, then
+`[h264-enc] start failed detail=avc_dx12: ...; qsv: ...; qsv: ...;
+h264_other: ...` and the process dies). MediaE2E.
+RealWindowToH264OverMediaChannel died the same way. The behavior smoke
++ candidate broadening worked CORRECTLY (every dead candidate
+rejected; start() fails honestly) — pre-fix this machine adopted the
+dead QSV (start() returned true → the encode tests GTEST_SKIPped via
+isDeadEncoder), so the all-fail cleanup path — never exercised on this
+machine before — ran for the first time and crashed. Protocol UNCHANGED
+(schema 0.2.0; no client-tree changes; no new user-facing text).
+
+- **The crash window (verified line-by-line against the code at
+  `80c87d0`).** Between the last observed log line (`start failed
+  detail=...`) and the next expected output, the all-fail path
+  executes exactly THREE unguarded COM release sites — the only COM
+  releases that EXECUTE in the window without the file's documented
+  leak-on-throw discipline (releaseOwned / stop / markMftAbort /
+  onEncoderAdopted / pumpUntil are all guarded, precisely because of
+  this PC's measured exit-3 family: a COM release against a
+  dead/abnormal MFT-related object can throw C++ across the boundary
+  or abort the process — exit 3, no WER; measured 2026-11-28 /
+  2026-12-01): (1) the activate-object release loop in startInner
+  (`for (auto& c : order) c.act->Release();`) — the ONLY unguarded COM
+  release sequence common to ALL five failing tests; (2)
+  surveyCandidates' per-candidate GetAllocatedString / ActivateObject
+  / `t->Release()` / `arr[i]->Release()` — the encode tests run it
+  immediately after the failed start, and the MISSING
+  `[h264-test] candidate=` lines prove the death is at or before its
+  first output; (3) `~MfH264Encoder`'s `d3d_mgr_` / `d3d12_` release —
+  inside a NOEXCEPT destructor, where ANY throw is an immediate
+  std::terminate (the MediaE2E window: the all-fail path destroys the
+  encoder with the D3D12 pair SET — the MS-AVC candidate created it
+  and sent it to its MFT via SET_D3D_MANAGER before that MFT failed
+  negotiation and was released). setupMft's own failure paths were
+  audited line-by-line and are refcount-balanced (the `fail` lambda
+  releases attrs+t exactly once; out/in/gen/sink released on every
+  path) — NOT the crash source. gtest (catch_exceptions=true, vendored
+  copy verified) catches C++ AND non-C++ SEH exceptions in test bodies
+  and prints a verdict — so the silent exit-3 death is an abort gtest
+  cannot catch: a noexcept-context terminate, an exception during
+  unwinding, a CRT abort (invalid parameter / pure virtual call /
+  heap), or a fault on a non-test thread.
+- **The fix (win32/video/h264_encoder_mf.cpp, +86/−23).** All three
+  sites now carry the file's leak-on-throw discipline: every COM
+  release in the window is wrapped in try/catch(...); on a throw the
+  handle is leaked (bounded: one activate object per candidate per
+  start / one COM set per survey / one device pair per never-started
+  encoder) and nulled (no double release), and the remaining candidates
+  / the failure path continue. surveyCandidates reports a faulting
+  candidate with the `survey_exception` token instead of dying (a
+  diagnostic must never take the process down). start()'s all-fail
+  path now returns false cleanly in ANY session context for every
+  catchable abort mechanism in the window. The behavior smoke, the
+  candidate broadening, the honest-failure design and BOTH measured
+  smoke-leak constraints (EOS-before-release; leaked smoke instances
+  via the process-scoped cache) are UNCHANGED.
+- **Residual risk (cannot be resolved by code reading — watch for it
+  on Windows).** If the exit-3 death is an UNcatchable MF-internal
+  fault — a hard AV / heap corruption inside the leaked dead-QSV smoke
+  MFT's async worker thread (the one new long-lived thread the smoke
+  creates; an uncaught fault on a non-test thread terminates the
+  process with no gtest verdict), or a pure virtual call on a
+  corrupted vtable — no client-side guard can catch it. The guards
+  eliminate every CATCHABLE mechanism in the window; if the runner
+  still dies, the next step is live instrumentation on the PC (WER
+  LocalDumps / COM tracing around the all-fail path), not more code
+  reading. The documented environment remedy (full power-cycle reboot
+  to restore the MFT-activation state) remains a pending USER action
+  (2026-12-04 entry).
+- **Verification.** macOS: cmake --build + ctest at the branch head —
+  see the integration record for the exact count (the Win32 encoder
+  target is NOT RUN on macOS by design — AGENTS.md; green mac ctest is
+  necessary-but-not-sufficient here; the Win32 compile + the verdict
+  are the Windows gate). Windows runner: PENDING (parent gate —
+  `win32_h264_encoder_test.exe` must print a normal gtest verdict with
+  the encode tests GTEST_SKIPping their "no in-box H.264 encoder MFT
+  produces output" reason and exit 0).
+
 **2026-12-06 — HI-BOX-NO-VIDEO-FIX (H-FOUND + H-MEDIA coordinated;
 branch `agent/H-FOUND/HI-BOX-NO-VIDEO-FIX`, LOCAL / UNMERGED —
 implementation + macOS tests only; the Windows compile gate, merge,
