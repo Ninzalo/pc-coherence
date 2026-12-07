@@ -396,6 +396,25 @@ class WindowRegistry {
   // top-level). Mutates the record + session bookkeeping; emits nothing.
   // Returns the assigned session id (possibly empty).
   std::string correlateWithSession(WindowRecord& rec);
+  // HI-BOX-NO-VIDEO-FIX-V3 (Fix 1): true when a VISIBLE, non-minimized,
+  // sized IndependentTopLevel window of `s.primary_pid` is tracked —
+  // the anchor-claim preference probe (a hidden/minimized candidate
+  // must not claim the anchor while such a window exists; the
+  // hidden-only fallback is preserved when none does).
+  bool hasVisibleAnchorCandidate(const Session& s) const;
+  // HI-BOX-NO-VIDEO-FIX-V3 (Fix 1): end-of-batch re-anchor sweep — for
+  // every session whose anchor is HIDDEN, move the anchor to a visible
+  // candidate (first in HWND order — deterministic): the old anchor is
+  // demoted (keeps its session membership; role recomputed) and its
+  // Reannounce is emitted FIRST, then the new anchor's (ordering
+  // matters: the demotion must reach the app layer before the new
+  // anchor's share starts, or the manager's auto-share policy would
+  // capture the hidden window). Only a HIDDEN anchor is re-anchored —
+  // minimize is a transient user state and stealing on it would churn
+  // the client's Main role (the capture side handles minimize via its
+  // own policy; the share gate re-runs on restore). Called at the end
+  // of applyEvent/reconcile batches (both delivery paths).
+  void reanchorHiddenSessionAnchors(std::vector<RegistryNotification>& out);
   // Focus-transition correlation (ADR-0006 + plan FR-03 focus transitions):
   // an uncorrelated window that gains focus right after a session member,
   // sharing a root-owner chain and belonging to the session's pid set.

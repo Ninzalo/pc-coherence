@@ -129,18 +129,26 @@ bool WindowRegistry::anchorSessionPrimaryWindow(
   // one); with several uncorrelated top-levels the first in iteration
   // order wins — sight-order is not recoverable for windows tracked
   // before the session was registered.
-  for (auto& [hwnd, rec] : by_hwnd_) {
-    if (rec.pid != sit->second.primary_pid) continue;
-    if (rec.surface_kind != WindowSurfaceKind::IndependentTopLevel) continue;
-    if (rec.width_px == 0 || rec.height_px == 0) continue;
+  // HI-BOX-NO-VIDEO-FIX-V3 (Fix 1): VISIBLE preference — pass 1 takes
+  // a visible, non-minimized candidate; pass 2 (the fallback) keeps
+  // the documented hidden-only behavior ("a main window created
+  // hidden but sized still anchors" when it is the only window). The
+  // iteration order within a pass is unchanged (deterministic).
+  for (int pass = 0; pass < 2; pass++) {
+    for (auto& [hwnd, rec] : by_hwnd_) {
+      if (rec.pid != sit->second.primary_pid) continue;
+      if (rec.surface_kind != WindowSurfaceKind::IndependentTopLevel) continue;
+      if (rec.width_px == 0 || rec.height_px == 0) continue;
+      if (pass == 0 && (!rec.visible || rec.minimized)) continue;
 
-    rec.app_session_id = session_id;
-    sit->second.anchor_window_id = rec.window_id;
-    sit->second.member_hwnds.push_back(rec.hwnd);
-    rec.role = WindowRole::Main;
-    refreshModality(rec.hwnd, out);
-    emitReannounce(rec, out);
-    return true;
+      rec.app_session_id = session_id;
+      sit->second.anchor_window_id = rec.window_id;
+      sit->second.member_hwnds.push_back(rec.hwnd);
+      rec.role = WindowRole::Main;
+      refreshModality(rec.hwnd, out);
+      emitReannounce(rec, out);
+      return true;
+    }
   }
   return false;  // no candidate tracked yet — the caller retries
 }
@@ -209,6 +217,12 @@ std::vector<RegistryNotification> WindowRegistry::applyEvent(
       break;
     }
   }
+  // HI-BOX-NO-VIDEO-FIX-V3 (Fix 1): end-of-batch re-anchor sweep — a
+  // window tracked or updated in THIS batch may have exposed a visible
+  // candidate for a session whose anchor is hidden (the V3 DIAG
+  // pattern). One cheap scan per batch; sessions with a visible anchor
+  // exit immediately.
+  reanchorHiddenSessionAnchors(out);
   return out;
 }
 
@@ -539,6 +553,18 @@ std::string WindowRegistry::correlateWithSession(WindowRecord& rec) {
     if (rec.pid == s.primary_pid && !s.anchor_window_id &&
         rec.surface_kind == WindowSurfaceKind::IndependentTopLevel &&
         rec.width_px > 0 && rec.height_px > 0) {
+      // HI-BOX-NO-VIDEO-FIX-V3 (Fix 1): visibility preference — a
+      // hidden/minimized candidate must NOT claim the anchor while a
+      // VISIBLE candidate is tracked for the session (the live
+      // UGREEN-NAS pattern: a hidden 1097x562 helper took the anchor,
+      // the share gate rejected it silently on visible=false, and the
+      // visible main never got a session). The hidden-only fallback is
+      // PRESERVED: with no visible candidate tracked, a hidden window
+      // still anchors (the documented "created hidden but sized still
+      // anchors" case above); the end-of-batch re-anchor sweep moves
+      // the anchor when a visible window appears later.
+      if ((!rec.visible || rec.minimized) && hasVisibleAnchorCandidate(s))
+        continue;
       rec.app_session_id = sid;
       s.anchor_window_id = rec.window_id;
       s.member_hwnds.push_back(rec.hwnd);
@@ -565,6 +591,69 @@ std::string WindowRegistry::correlateWithSession(WindowRecord& rec) {
     }
   }
   return {};
+}
+
+bool WindowRegistry::hasVisibleAnchorCandidate(const Session& s) const {
+  for (const auto& [h, r] : by_hwnd_) {
+    if (r.pid != s.primary_pid) continue;
+    if (r.surface_kind != WindowSurfaceKind::IndependentTopLevel) continue;
+    if (r.width_px == 0 || r.height_px == 0) continue;
+    if (!r.visible || r.minimized) continue;
+    return true;
+  }
+  return false;
+}
+
+void WindowRegistry::reanchorHiddenSessionAnchors(
+    std::vector<RegistryNotification>& out) {
+  for (auto& [sid, s] : sessions_) {
+    if (!s.anchor_window_id) continue;
+    auto ahit = id_to_hwnd_.find(*s.anchor_window_id);
+    // removeRecord resets the anchor on destroy — a missing record here
+    // is a can't-happen; stay defensive and skip.
+    if (ahit == id_to_hwnd_.end()) continue;
+    WindowRecord& old = by_hwnd_.at(ahit->second);
+    // Only a HIDDEN anchor is re-anchored (the V3 DIAG pattern: a
+    // hidden helper holding the anchor while the visible main waits
+    // uncorrelated). A minimized anchor is a transient user state —
+    // stealing on it would churn the client's Main role; the capture
+    // side handles minimize via its own policy and the share gate
+    // re-runs on restore.
+    if (old.visible) continue;
+
+    // The first visible candidate in HWND order (deterministic — the
+    // same criteria as the anchor-claim heuristic).
+    const std::string* cand_hwnd = nullptr;
+    for (const auto& [h, r] : by_hwnd_) {
+      if (r.pid != s.primary_pid) continue;
+      if (r.surface_kind != WindowSurfaceKind::IndependentTopLevel) continue;
+      if (r.width_px == 0 || r.height_px == 0) continue;
+      if (!r.visible || r.minimized) continue;
+      cand_hwnd = &h;
+      break;
+    }
+    if (!cand_hwnd) continue;  // hidden-only session: the fallback stands
+    WindowRecord& nxt = by_hwnd_.at(*cand_hwnd);
+
+    // Move the anchor + session membership to the visible window. The
+    // old anchor KEEPS its session membership (a real window of the
+    // app); only its role changes.
+    s.anchor_window_id = nxt.window_id;
+    if (nxt.app_session_id.empty()) nxt.app_session_id = sid;
+    if (std::find(s.member_hwnds.begin(), s.member_hwnds.end(), nxt.hwnd) ==
+        s.member_hwnds.end())
+      s.member_hwnds.push_back(nxt.hwnd);
+
+    // Demote FIRST, promote second — ordering matters: the demotion
+    // Reannounce must reach the app layer BEFORE the new anchor's
+    // share starts, or the manager's auto-share policy (which keys on
+    // a Running session for the same app_session_id) would capture
+    // the hidden window too.
+    finalizeRole(old);
+    emitReannounce(old, out);
+    finalizeRole(nxt);
+    emitReannounce(nxt, out);
+  }
 }
 
 void WindowRegistry::correlateViaFocusTransition(WindowRecord& rec) {
@@ -810,6 +899,11 @@ std::vector<RegistryNotification> WindowRegistry::reconcile(
   for (const auto& [hwnd, rec] : by_hwnd_)
     if (!seen.count(hwnd)) gone.push_back(hwnd);
   for (const auto& hwnd : gone) removeRecord(hwnd, "unavailable", out);
+
+  // HI-BOX-NO-VIDEO-FIX-V3 (Fix 1): the same end-of-batch re-anchor
+  // sweep as applyEvent (after the missed-destroy removals — a
+  // destroyed anchor is already reset by removeRecord).
+  reanchorHiddenSessionAnchors(out);
 
   return out;
 }

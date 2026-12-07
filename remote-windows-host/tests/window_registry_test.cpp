@@ -924,3 +924,155 @@ TEST(AppSession, AssociateWindowExplicit) {
   EXPECT_EQ(reg.find(idx).value().role, core::WindowRole::Auxiliary);
   EXPECT_EQ(reg.find(idm).value().app_session_id, "sess");
 }
+
+// ------------------------------------------------- HI-BOX-NO-VIDEO-FIX-V3
+//
+// Fix 1: anchor-selection visibility preference + re-anchor.
+//
+// Live DIAG 2026-12-07 (image 659e81ff): pairing + window tracking +
+// announce all PASS, but capture never starts and video never flows.
+// RANK 1: the session ANCHOR had NO visibility check — every launched
+// app owns a HIDDEN (IsWindowVisible=false) sized helper window
+// alongside its visible main (probed live: UGREEN NAS pid 6692, Edge
+// 16124, Steps Recorder 11640 — each a hidden 1097x562 helper). The
+// anchor heuristic claimed the first sized top-level of the primary
+// pid REGARDLESS of visibility, so the hidden helper took the anchor;
+// explicitShareGate then rejected it SILENTLY (visible=false), and the
+// visible main — which PID alone never associates (ADR-0006) — never
+// got a session, was never announced, and the gate never re-ran for
+// it. The fix: visible-preferred anchor claims (hidden fallback only
+// when no visible candidate exists — the documented "main window
+// created hidden but sized still anchors" case is PRESERVED) plus an
+// end-of-batch re-anchor sweep: when a session's anchor is HIDDEN and
+// a visible candidate is tracked, the anchor moves and both
+// Reannounces ride the normal notification pipeline (the app layer's
+// gate re-runs on the new anchor's Reannounce and the share starts).
+
+TEST(AppSessionV3, HiddenHelperDoesNotStealAnchorWhenVisibleMainTracked) {
+  core::WindowRegistry reg;
+  reg.registerSession("sess", 100);
+
+  // The hidden helper is sighted FIRST (its CREATE lands before the
+  // main's — the measured live pattern): with no visible candidate
+  // tracked yet it claims the anchor as the documented hidden-only
+  // fallback.
+  auto helper = makeInfo("0xH", 100);
+  helper.visible = false;   // IsWindowVisible == false
+  helper.width_px = 1097;   // a REAL client area — sized
+  helper.height_px = 562;
+  auto n0 = reg.applyEvent(ev(core::WinEventKind::Create, helper));
+  ASSERT_EQ(n0.size(), 1u);
+  EXPECT_EQ(n0[0].record.app_session_id, "sess");  // hidden-only fallback
+
+  // The visible main arrives: it MUST take the anchor (the hidden
+  // helper is demoted to a non-anchor member). Pre-fix the helper
+  // kept the anchor forever and the main stayed unassociated.
+  auto n1 = reg.applyEvent(ev(core::WinEventKind::Create, makeInfo("0xM", 100)));
+  const auto main = reg.findByHwnd("0xM").value();
+  EXPECT_EQ(main.app_session_id, "sess");
+  EXPECT_EQ(main.role, core::WindowRole::Main);
+
+  // The re-anchor emits a fresh Reannounce for the main carrying the
+  // session (the app layer's share gate re-runs on it) and a demotion
+  // Reannounce for the helper.
+  bool saw_main = false;
+  bool saw_helper = false;
+  for (const auto& n : n1) {
+    if (n.kind != core::RegistryNotificationKind::Reannounce) continue;
+    if (n.record.hwnd == "0xM") saw_main = true;
+    if (n.record.hwnd == "0xH") saw_helper = true;
+  }
+  EXPECT_TRUE(saw_main);
+  EXPECT_TRUE(saw_helper);
+
+  // The helper keeps its session membership but loses role Main.
+  const auto h = reg.findByHwnd("0xH").value();
+  EXPECT_EQ(h.app_session_id, "sess");
+  EXPECT_NE(h.role, core::WindowRole::Main);
+}
+
+TEST(AppSessionV3, ReanchorWhenWindowBecomesVisibleWhileAnchorHidden) {
+  core::WindowRegistry reg;
+  reg.registerSession("sess", 100);
+
+  // A hidden sized helper claims the anchor (the only window yet —
+  // the documented hidden-only fallback).
+  auto helper = makeInfo("0xH", 100);
+  helper.visible = false;
+  reg.applyEvent(ev(core::WinEventKind::Create, helper));
+
+  // The main is tracked HIDDEN (an app that starts hidden) with a
+  // real client area: PID alone never associates and the anchor is
+  // taken, so it waits uncorrelated.
+  auto main = makeInfo("0xM", 100);
+  main.visible = false;
+  reg.applyEvent(ev(core::WinEventKind::Create, main));
+  EXPECT_EQ(reg.findByHwnd("0xM").value().app_session_id, "");
+
+  // The main SHOWS: the end-of-batch sweep moves the anchor to it.
+  auto n = reg.applyEvent(setVisible("0xM", true));
+  const auto m = reg.findByHwnd("0xM").value();
+  EXPECT_EQ(m.app_session_id, "sess");
+  EXPECT_EQ(m.role, core::WindowRole::Main);
+  bool saw_main_reannounce = false;
+  for (const auto& x : n) {
+    if (x.kind == core::RegistryNotificationKind::Reannounce &&
+        x.record.hwnd == "0xM")
+      saw_main_reannounce = true;
+  }
+  EXPECT_TRUE(saw_main_reannounce);
+
+  // The hidden helper is demoted but keeps its membership.
+  const auto h = reg.findByHwnd("0xH").value();
+  EXPECT_EQ(h.app_session_id, "sess");
+  EXPECT_NE(h.role, core::WindowRole::Main);
+}
+
+TEST(AppSessionV3, AnchorSessionPrimaryWindowPrefersVisibleCandidate) {
+  core::WindowRegistry reg;
+  // Both tracked BEFORE the session registration (the launch flow
+  // registers post-launch). The hidden helper sorts FIRST in the
+  // HWND-ordered map ("0xH" < "0xM") — pre-fix it won the claim.
+  auto helper = makeInfo("0xH", 100);
+  helper.visible = false;
+  reg.applyEvent(ev(core::WinEventKind::Create, helper));
+  reg.applyEvent(ev(core::WinEventKind::Create, makeInfo("0xM", 100)));
+
+  reg.registerSession("sess", 100);
+  std::vector<core::RegistryNotification> out;
+  EXPECT_TRUE(reg.anchorSessionPrimaryWindow("sess", out));
+
+  const auto m = reg.findByHwnd("0xM").value();
+  EXPECT_EQ(m.app_session_id, "sess");
+  EXPECT_EQ(m.role, core::WindowRole::Main);
+  const auto h = reg.findByHwnd("0xH").value();
+  EXPECT_NE(h.role, core::WindowRole::Main);
+  EXPECT_EQ(h.app_session_id, "");  // untouched by the claim
+}
+
+TEST(AppSessionV3, HiddenOnlyWindowStillAnchorsFallbackPreserved) {
+  // The DOCUMENTED behavior the V3 visibility preference must NOT
+  // regress (the correlateWithSession comment): "A main window
+  // created hidden but sized still anchors" — when it is the ONLY
+  // window of the session. This test is green before AND after the
+  // fix; it pins the fallback.
+  core::WindowRegistry reg;
+  reg.registerSession("sess", 100);
+  auto hidden_main = makeInfo("0xH", 100);
+  hidden_main.visible = false;
+  auto n0 = reg.applyEvent(ev(core::WinEventKind::Create, hidden_main));
+  ASSERT_EQ(n0.size(), 1u);
+  EXPECT_EQ(n0[0].record.app_session_id, "sess");
+  EXPECT_EQ(n0[0].record.role, core::WindowRole::Main);
+
+  // The deterministic launch path claims a hidden-only candidate too
+  // (no visible candidate exists to prefer).
+  core::WindowRegistry reg2;
+  auto h2 = makeInfo("0xH2", 200);
+  h2.visible = false;
+  reg2.applyEvent(ev(core::WinEventKind::Create, h2));
+  reg2.registerSession("sess2", 200);
+  std::vector<core::RegistryNotification> out;
+  EXPECT_TRUE(reg2.anchorSessionPrimaryWindow("sess2", out));
+  EXPECT_EQ(reg2.findByHwnd("0xH2").value().role, core::WindowRole::Main);
+}
