@@ -194,20 +194,32 @@ still looks stuck:
    activation to the app model, which never completes for a non-
    interactive session (indefinite block, no child process visible).
 
-## 8. Wired adapter fails to get an IP at boot (PC unreachable after reboot)
+## 8. Wired adapter: no IP, or stuck on "Unidentified network" (PC unreachable / left Public after reboot)
 
-At boot the wired link sometimes fails DHCP (or Wi-Fi grabs the default
-route); the manual fix was toggling the adapter. This is automated by
-the **`netfix_wired`** scheduled task (ONLOGON, runs as Ninzalo):
-`C:\Users\Ninzalo\netfix\fix-wired.ps1` (log
-`C:\Users\Ninzalo\netfix\netfix.log`). Behavior: wait up to 90 s for a
-real DHCP IP on "Ethernet 3" (a 169.254.* APIPA address counts as
-failure) → disable/enable toggle up to 3 rounds (the manual fix) → set
-PERSISTENT metrics Ethernet 3=20 / Wi-Fi=60 (wired preferred, Wi-Fi
-fallback when the cable is out). If the PC is still unreachable after
-boot, check that log + `ipconfig /all` next time it is reachable, and
-run the task manually (`schtasks /Run /TN netfix_wired`) to confirm it
-works. "Wi-Fi 2"/"Wi-Fi 3" are phantom adapters — never target them.
+Two boot-time wired-link failure modes, both automated by the
+**`netfix_wired`** scheduled task (ONLOGON, runs as Ninzalo with
+**RunLevel=Highest** — the adapter toggle and `Set-NetIPInterface` need
+elevation; without it the task runs on a standard token and silently
+no-ops): `C:\Users\Ninzalo\netfix\fix-wired.ps1` (log
+`C:\Users\Ninzalo\netfix\netfix.log`).
+
+- **No IP:** wait up to 90 s for a real IP on "Ethernet 3" (a
+  169.254.* APIPA address counts as failure), then disable/enable
+  toggle up to 3 rounds (the manual fix).
+- **"Unidentified network":** the port holds a correct IP but NLR never
+  identified the network at boot (the adapter comes up before the
+  network is ready and NLR does not retry), so Windows labels it
+  "Unidentified network" and leaves it on the Public profile. The
+  script detects this (`Get-NetConnectionProfile` name matching
+  `*Unidentified*`, or no profile at all) and runs the same
+  disable/enable toggle to force re-identification.
+
+Either way it then sets PERSISTENT metrics Ethernet 3=20 / Wi-Fi=60
+(wired preferred, Wi-Fi fallback when the cable is out) and verifies
+the default route via the wired port. If the PC is still unreachable
+after boot, check that log + `ipconfig /all` next time it is reachable,
+and run the task manually (`schtasks /Run /TN netfix_wired`) to confirm
+it works. "Wi-Fi 2"/"Wi-Fi 3" are phantom adapters — never target them.
 
 ## 9. No video on EVERY window: `d3d12_unavailable` / `capture.share_failed` internal_error
 
