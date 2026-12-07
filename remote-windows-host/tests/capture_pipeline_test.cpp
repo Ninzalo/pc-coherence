@@ -1234,6 +1234,72 @@ TEST(CapturePipeline, ExplicitShareGateStateMatrix) {
       notif(RegistryNotificationKind::Remove, true, false, true, top)));
 }
 
+// HI-BOX-NO-VIDEO-FIX-V3 (Fix 2): the rejection TOKEN — why
+// explicitShareGate returned false. RANK 3 of the 2026-12-07 DIAG:
+// gate rejections were SILENT (the hidden-helper anchor was rejected
+// on visible=false with zero host.log signature), so "capture never
+// starts" was undiagnosable from the log. The app layer logs this
+// token (with the window's values) when the gate rejects a window the
+// client should see; the token is a stable structured identifier —
+// never window contents (titles are not part of the decision and
+// never surface here).
+TEST(CapturePipeline, ExplicitShareGateRejectionTokens) {
+  using core::RegistryNotificationKind;
+  using core::WindowSurfaceKind;
+  const WindowSurfaceKind top = WindowSurfaceKind::IndependentTopLevel;
+  const WindowSurfaceKind child = WindowSurfaceKind::ChildControl;
+  // Remove never shares — wrong_kind, not a content rejection.
+  EXPECT_STREQ(core::explicitShareGateRejection(
+                   notif(RegistryNotificationKind::Remove, true, false,
+                         true, top)),
+               "wrong_kind");
+  // The four content conditions, in the gate's evaluation order.
+  EXPECT_STREQ(core::explicitShareGateRejection(
+                   notif(RegistryNotificationKind::Announce, true, false,
+                         /*session=*/false, top)),
+               "session_empty");
+  EXPECT_STREQ(core::explicitShareGateRejection(
+                   notif(RegistryNotificationKind::Announce,
+                         /*visible=*/false, false, true, top)),
+               "not_visible");
+  EXPECT_STREQ(core::explicitShareGateRejection(
+                   notif(RegistryNotificationKind::Announce, true,
+                         /*min=*/true, true, top)),
+               "minimized");
+  EXPECT_STREQ(core::explicitShareGateRejection(
+                   notif(RegistryNotificationKind::Announce, true, false,
+                         true, child)),
+               "not_own_surface");
+  // Gate passes -> empty token.
+  EXPECT_STREQ(core::explicitShareGateRejection(
+                   notif(RegistryNotificationKind::Reannounce, true, false,
+                         true, top)),
+               "");
+  // The two decisions NEVER disagree: the rejection token is non-empty
+  // exactly when the gate is false (full kind x state matrix).
+  for (auto kind : {RegistryNotificationKind::Announce,
+                    RegistryNotificationKind::Reannounce,
+                    RegistryNotificationKind::Update,
+                    RegistryNotificationKind::Remove}) {
+    for (bool visible : {false, true}) {
+      for (bool minimized : {false, true}) {
+        for (bool session : {false, true}) {
+          for (auto surface : {top, child}) {
+            const auto n = notif(kind, visible, minimized, session, surface);
+            const char* tok = core::explicitShareGateRejection(n);
+            ASSERT_NE(tok, nullptr);
+            EXPECT_EQ(tok[0] != '\0', !core::explicitShareGate(n))
+                << "kind=" << static_cast<int>(kind)
+                << " visible=" << visible << " minimized=" << minimized
+                << " session=" << session
+                << " child=" << (surface == child) << " token=" << tok;
+          }
+        }
+      }
+    }
+  }
+}
+
 // Defect 1, end to end at the app seam: hidden creation → no session;
 // the later Show (Update) shares the window; already-shared Updates are
 // NOT re-shared (idempotency; the manager's own Update policy owns the

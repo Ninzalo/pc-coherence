@@ -168,6 +168,38 @@ inline bool explicitShareGate(const RegistryNotification& n) {
          requiresOwnCaptureSurface(r);
 }
 
+// HI-BOX-NO-VIDEO-FIX-V3 (Fix 2): WHY explicitShareGate returned false
+// — the stable rejection token the app layer logs (host.log) when the
+// gate rejects a notification. RANK 3 of the 2026-12-07 DIAG: the
+// hidden-helper anchor was rejected on visible=false with ZERO log
+// signature, so "capture never starts" was undiagnosable from the log.
+// Returns "" when the gate PASSES, else the FIRST failed condition in
+// the gate's evaluation order:
+//   "wrong_kind"     — not an Announce/Reannounce/Update (e.g. Remove)
+//   "session_empty"  — record carries no app_session_id (ADR-0006:
+//                      PID alone never associates; the window is not a
+//                      session member and must not be captured)
+//   "not_visible"    — IsWindowVisible == false (the V3 anchor case)
+//   "minimized"      — IsIconic (the manager's minimize policy owns it)
+//   "not_own_surface"— not an independently-rendered top level
+// The token is a structured identifier only — never window contents.
+// The two decisions NEVER disagree (test: full kind x state matrix).
+inline const char* explicitShareGateRejection(const RegistryNotification& n) {
+  if (n.kind != RegistryNotificationKind::Announce &&
+      n.kind != RegistryNotificationKind::Reannounce &&
+      n.kind != RegistryNotificationKind::Update)
+    return "wrong_kind";
+  const WindowRecord& r = n.record;
+  // Same evaluation order as explicitShareGate — the FIRST failed
+  // condition wins (so the token names the condition the gate would
+  // have short-circuited on).
+  if (r.app_session_id.empty()) return "session_empty";
+  if (!r.visible) return "not_visible";
+  if (r.minimized) return "minimized";
+  if (!requiresOwnCaptureSurface(r)) return "not_own_surface";
+  return "";  // the gate passes — no rejection
+}
+
 class CaptureSessionManager : public IFrameConsumer {
  public:
   // `source` / `encoder_factory` / `encoded_sink` must outlive the

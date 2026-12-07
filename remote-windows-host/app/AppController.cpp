@@ -317,6 +317,13 @@ const char* captureErrorToken(core::CaptureError e) {
   return "unknown";
 }
 
+// HI-BOX-NO-VIDEO-FIX-V3 (Fix 2): stable token for the window's
+// surface kind — a structured log field only (never window contents).
+const char* surfaceKindToken(core::WindowSurfaceKind k) {
+  return k == core::WindowSurfaceKind::IndependentTopLevel ? "top_level"
+                                                           : "child_control";
+}
+
 class ProductionWindowSink : public win32::WindowSourceSink {
  public:
   core::WindowRegistry* registry;
@@ -334,6 +341,12 @@ class ProductionWindowSink : public win32::WindowSourceSink {
   // already anchored (once per session — the deterministic anchor is
   // claimed on the batch where its primary window first has geometry).
   std::set<std::string> anchored_sessions;
+  // HI-BOX-NO-VIDEO-FIX-V3 (Fix 2): (window_id, rejection token) pairs
+  // already logged — a gate rejection is logged ONCE per window per
+  // reason (bounded: a flapping window or a desktop full of uncorrelated
+  // windows cannot flood host.log; a window that changes reason — e.g.
+  // becomes minimized — logs the new token once).
+  std::set<std::pair<std::string, std::string>> gate_reject_logged_;
 
   void onWindowEvent(const core::WindowEvent& event) override {
     handleNotifications(registry->applyEvent(event));
@@ -368,8 +381,21 @@ class ProductionWindowSink : public win32::WindowSourceSink {
     // NO success events, so "never tracked", "tracked-but-
     // uncorrelated" and "announced" were indistinguishable.
     if (emitter && emitter->onNotification(n) && log) {
+      // HI-BOX-NO-VIDEO-FIX-V3 (Fix 2): RANK 3 — window.announced
+      // logged ONLY the window uuid; the V3 failure (a hidden helper
+      // holding the session anchor while the visible main waited
+      // uncorrelated) was undiagnosable from it. The announce now
+      // carries the admission-relevant fields: surface kind,
+      // visibility state and geometry. Window TITLE is NEVER logged
+      // (house rule: titles can contain document names — no window
+      // contents/typed text).
       log->write(app::LogLevel::Info, "window.announced",
-                 {{"window", n.window_id}});
+                 {{"window", n.window_id},
+                  {"surface_kind", surfaceKindToken(n.record.surface_kind)},
+                  {"visible", n.record.visible ? "true" : "false"},
+                  {"minimized", n.record.minimized ? "true" : "false"},
+                  {"width", std::to_string(n.record.width_px)},
+                  {"height", std::to_string(n.record.height_px)}});
     }
     // HI-BOX-VIDEO-FIX (H-MEDIA): the explicit share gate (the single
     // testable decision, core::explicitShareGate) now covers the
@@ -412,6 +438,35 @@ class ProductionWindowSink : public win32::WindowSourceSink {
           log->write(app::LogLevel::Info, "capture.share_ok",
                      {{"window", n.record.window_id}});
         }
+      }
+    } else if (log) {
+      // HI-BOX-NO-VIDEO-FIX-V3 (Fix 2): RANK 3 — a gate rejection was
+      // SILENT (the V3 hidden-helper anchor was rejected on
+      // visible=false with ZERO host.log signature, so "capture never
+      // starts" was undiagnosable from the log). Log WHICH condition
+      // failed — the stable token from core::explicitShareGateRejection
+      // (the same evaluation order as the gate, unit-tested on Mac) —
+      // with the window's values, deduped per (window, token). Only
+      // the gate-relevant kinds: Remove is not a gate decision, and a
+      // gate-passing Update on an already-shared window is the
+      // manager's policy handoff (isShared guard), not a rejection —
+      // both produce an empty/mismatched token and stay quiet.
+      const char* rej = core::explicitShareGateRejection(n);
+      const bool gate_kind =
+          n.kind == core::RegistryNotificationKind::Announce ||
+          n.kind == core::RegistryNotificationKind::Reannounce ||
+          n.kind == core::RegistryNotificationKind::Update;
+      if (*rej != '\0' && gate_kind &&
+          gate_reject_logged_.insert({n.record.window_id, rej}).second) {
+        log->write(app::LogLevel::Info, "capture.gate_rejected",
+                   {{"window", n.record.window_id},
+                    {"session", n.record.app_session_id},
+                    {"reason", rej},
+                    {"surface_kind", surfaceKindToken(n.record.surface_kind)},
+                    {"visible", n.record.visible ? "true" : "false"},
+                    {"minimized", n.record.minimized ? "true" : "false"},
+                    {"width", std::to_string(n.record.width_px)},
+                    {"height", std::to_string(n.record.height_px)}});
       }
     }
   }
@@ -461,6 +516,35 @@ class ProductionWindowSink : public win32::WindowSourceSink {
       std::vector<core::RegistryNotification> anchor_notifs;
       if (registry->anchorSessionPrimaryWindow(sid, anchor_notifs)) {
         anchored_sessions.insert(sid);
+        // HI-BOX-NO-VIDEO-FIX-V3 (Fix 2): RANK 3 — anchor selection
+        // was UNLOGGED; the V3 failure was a hidden helper holding
+        // the anchor while the visible main waited uncorrelated, with
+        // zero log signature. Log WHICH window anchored, its
+        // visibility state, and whether it was a HIDDEN fallback
+        // (fallback = the anchor is not visible&&!minimized — the
+        // registry's two-pass claim prefers a visible candidate and
+        // only falls back to a hidden/minimized window when none is
+        // tracked). The anchored record rides the Reannounce the
+        // registry emits for the claim. Window TITLE is never logged.
+        if (log) {
+          for (const core::RegistryNotification& an : anchor_notifs) {
+            if (an.kind == core::RegistryNotificationKind::Reannounce &&
+                an.record.app_session_id == sid) {
+              log->write(app::LogLevel::Info, "capture.anchor",
+                         {{"session", sid},
+                          {"window", an.record.window_id},
+                          {"visible",
+                           an.record.visible ? "true" : "false"},
+                          {"minimized",
+                           an.record.minimized ? "true" : "false"},
+                          {"fallback",
+                           (an.record.visible && !an.record.minimized)
+                               ? "false"
+                               : "true"}});
+              break;
+            }
+          }
+        }
         for (const core::RegistryNotification& an : anchor_notifs)
           processNotification(an);
       }
