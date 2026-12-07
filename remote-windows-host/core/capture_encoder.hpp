@@ -145,6 +145,28 @@ class IVideoEncoder {
   // given at construction (B-frames may reorder). Returns false on
   // failure (the pipeline counts the error and keeps the session alive).
   virtual bool encodeFrame(const CapturedFrame& frame) = 0;
+  // HI-BOX-NO-VIDEO-FIX-V4 (Fix 2, H-FOUND, 2026-12-07): bounded idle
+  // pump. The capture manager's worker calls this when the frame gate
+  // is EMPTY and the session is not stopping, so outputs an encoder is
+  // still holding reach the sink WITHOUT requiring a subsequent feed.
+  // THE GAP (live DIAG 2026-12-07): the in-box MFT delivers a fed
+  // frame's access unit only when the encoder is PUMPED — encodeFrame
+  // (ProcessInput) alone delivers nothing. Pre-fix the worker waited
+  // INDEFINITELY on an empty gate, so a SPARSE stream (one frame, then
+  // silence — the production signature: 1 frame fed over 25.8 min)
+  // held its IDR inside the MFT until teardown: zero packets sent,
+  // client Decode 0.0 fps blank. `timeout_ms` bounds the pump.
+  // CALL-SITE CONTRACT (both halves are load-bearing):
+  //  * the manager WORKER thread — the only thread allowed to touch an
+  //    encoder (HI-BOX-ENCODE-CRASH-FIX invariant);
+  //  * never concurrently with encodeFrame — a pull WHILE feeding
+  //    hard-faults the in-box MFT (SEH 0xc0000005, measured
+  //    2026-11-28); the worker's control flow runs the pump only after
+  //    encodeFrame returned (pure pump, the measured-safe pattern).
+  // Backends with no in-flight state do nothing (default no-op — the
+  // onWindowReleased/onSurfaceResumeFailed pattern; existing fakes and
+  // backends are unaffected).
+  virtual void pumpOutputs(uint32_t /*timeout_ms*/) {}
   // Force an IDR in the next encoded output.
   virtual void requestKeyframe() = 0;
   // Flush and release codec state. Idempotent; safe after a failed start.

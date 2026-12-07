@@ -95,6 +95,7 @@ constexpr int kClientH = 200;
 constexpr uint64_t kFrameTimeoutMs = 15000;  // bounded: never hangs
 const char kTestId[] = "6f9c3a2e-1b4d-4c7a-9e2f-8a3d5b7c9e01";  // v4-style
 const char kTestId2[] = "6f9c3a2e-1b4d-4c7a-9e2f-8a3d5b7c9e02";  // RW-H-012
+const char kTestId4[] = "6f9c3a2e-1b4d-4c7a-9e2f-8a3d5b7c9e04";  // V4 cadence
 const wchar_t kTestClass[] = L"RWH_WGC_TEST_WINDOW";  // WNDCLASSEXW form
 
 // ------------------------------------------------------ test window
@@ -429,6 +430,201 @@ TEST(WgcCapture, HermeticConsentGatedPipeline) {
       WaitFor([&source] { return source.surfaceCount() == 0u; }, 5000));
   EXPECT_EQ(source.surfaceCount(), 0u);
   EXPECT_FALSE(mgr.isShared(kTestId));
+
+  ::DestroyWindow(hwnd);
+}
+
+// ------------------------------------------------- HI-BOX-NO-VIDEO-FIX-V4
+//
+// THE REAL production cadence path — the gap every other test in this
+// file leaves open. HermeticConsentGatedPipeline / LiveWgcEncodeToH264 /
+// LiveWgcEncodeToMediaChannel all repaint the window from the OWNING
+// thread (synchronous RDW_INVALIDATE|RDW_UPDATENOW|RDW_ALLCHILDREN), so
+// the adapter's own cadence thread never runs (frame_requests stays 0 —
+// the DIAG logs of all three show frame_req=0) and the PRODUCTION redraw
+// flags are never exercised. The V4 defect (cadence flags missing
+// RDW_INVALIDATE: RDW_UPDATENOW over an EMPTY update region paints
+// nothing; live DIAG 2026-12-07: 47,003 cadence ticks -> exactly 1
+// frame) therefore passed every test in this file.
+//
+// This test wires the cadence EXACTLY like production (the manager's
+// fps_target_resolver -> CaptureSurfaceRequest::frame_request_fps_live
+// -> the adapter's cadence thread) and then NEVER repaints the window
+// itself: the ONLY redraw source is the adapter's cadence thread. The
+// test thread runs a message pump (what every real application's message
+// loop does) so the cadence's invalidations are painted by the window
+// owner — the production contract (the owner paints on ITS pump).
+//
+// Proves the cadence end to end:
+//   * frame_requests > 0  — the cadence thread ran (ticks fired)
+//   * frames_arrived > 1  — WGC delivered MORE than the initial
+//                           composite (cadence-driven frames flowed)
+//   * the pipeline carried them (manager metrics + encoder fake + sink)
+//
+// Pre-fix (flags without RDW_INVALIDATE) this test FAILS at the V4
+// assertions: frame_req grows but arrived stays at 1 (the DIAG
+// signature). Headless session (session 0): WGC delivers no frames —
+// the test GTEST_SKIPs exactly like the hermetic test above (run
+// interactive via schtasks to verify). Consent gate: same typed skip.
+TEST(WgcCaptureCadence, ProductionCadenceDrivesFrames) {
+  winrt::init_apartment(winrt::apartment_type::multi_threaded);
+  HWND hwnd = CreateTestWindow();
+  ASSERT_TRUE(hwnd != nullptr) << "test window creation failed";
+
+  // DPI: physical pixels at the window's actual scale (same as the
+  // hermetic test — the frame size WGC delivers must equal the client
+  // area in PHYSICAL pixels). GetDpiForWindow returns a DPI value
+  // (96 = 100%), NOT a percent: scale = dpi/96.
+  UINT dpi = ::GetDpiForWindow(hwnd);
+  if (dpi == 0) dpi = 96;  // fallback: unscaled
+  const uint32_t dpi_u = static_cast<uint32_t>(dpi);
+  const uint32_t dpi_pct = (dpi_u * 100 + 95) / 96;
+  const uint32_t phys_w =
+      static_cast<uint32_t>((static_cast<int64_t>(kClientW) * dpi_u + 95) / 96);
+  const uint32_t phys_h =
+      static_cast<uint32_t>((static_cast<int64_t>(kClientH) * dpi_u + 95) / 96);
+
+  FakeEncoderFactory factory;
+  EncodedSink sink;
+  win32::WgcCaptureSource source;
+  // PRODUCTION cadence wiring: the resolver is what
+  // applyFrameRequestPolicy turns into frame_request_fps +
+  // frame_request_fps_live (the adapter re-queries it every tick).
+  // 30 Hz: a real cadence rate, inside the adapter's <=60 clamp.
+  core::CaptureManagerConfig cfg;
+  cfg.fps_target_resolver = [](const std::string&) { return 30u; };
+  core::CaptureSessionManager mgr(source, factory, sink, cfg);
+
+  core::WindowRecord rec;
+  rec.window_id = kTestId4;
+  rec.hwnd = win32::HwndKey(hwnd);
+  rec.width_px = phys_w;
+  rec.height_px = phys_h;
+  rec.dpi_scale_percent = dpi_pct;
+  rec.minimized = false;
+  rec.visible = true;
+  rec.surface_kind = core::WindowSurfaceKind::IndependentTopLevel;
+  rec.app_session_id = "rwh-wgc-test";
+
+  const core::CaptureError err = mgr.shareWindow(rec);
+  if (err == core::CaptureError::ConsentRequired) {
+    if (g_diag) PrintDiagTable(source, mgr, factory, sink, kTestId4);
+    mgr.unshareWindow(kTestId4);
+    EXPECT_FALSE(mgr.isShared(kTestId4));
+    EXPECT_EQ(source.surfaceCount(), 0u);
+    ::DestroyWindow(hwnd);
+    GTEST_SKIP() << "capture consent not granted — typed ConsentRequired "
+                    "path verified; granting consent is a USER ACTION "
+                    "(human at the PC). Re-run after consent to verify "
+                    "the live-capture assertions.";
+  }
+  ASSERT_EQ(err, core::CaptureError::None)
+      << "shareWindow failed with a non-consent error";
+  ASSERT_EQ(mgr.stateOf(kTestId4), core::CaptureSessionState::Running);
+  ASSERT_EQ(source.surfaceCount(), 1u);
+
+  // Bounded wait WITH a message pump and NO test-driven repaint: the
+  // only redraw source is the adapter's cadence thread. The pump is the
+  // owner-paints-on-pump contract (the async invalidation posts
+  // WM_PAINT to THIS thread's queue; TestWndProc paints the cycling
+  // shade). >=3 arrived frames proves cadence-driven delivery (the
+  // initial composite alone is 1).
+  bool got_frames = false;
+  const auto frame_deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(kFrameTimeoutMs);
+  while (!got_frames) {
+    MSG msg;
+    while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+      if (msg.message != WM_QUIT) {
+        ::TranslateMessage(&msg);
+        ::DispatchMessageW(&msg);
+      }
+    }
+    win32::WgcCaptureSource::FrameStats fs{};
+    got_frames = source.frameStats(kTestId4, fs) && fs.frames_arrived >= 3;
+    if (got_frames) break;
+    if (std::chrono::steady_clock::now() >= frame_deadline) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  // RW-H-011b: in diagnostic mode, print the full stage table while the
+  // surface is still live (before any unshare), in both outcomes.
+  if (g_diag) PrintDiagTable(source, mgr, factory, sink, kTestId4);
+
+  win32::WgcCaptureSource::FrameStats fs{};
+  const bool have_stats = source.frameStats(kTestId4, fs);
+  if (!got_frames || !have_stats) {
+    const uint64_t req = have_stats ? fs.frame_requests : 0;
+    const uint64_t arr = have_stats ? fs.frames_arrived : 0;
+    // Session discriminator: session 0 (headless) delivers NO WGC
+    // frames at all (arrived=0) — the typed SKIP below, matching the
+    // hermetic test's contract. On an INTERACTIVE desktop the initial
+    // composite always arrives (arrived>=1) and a WORKING cadence
+    // drives arrived far past 1 inside the deadline; if the cadence
+    // ticked but arrived stayed below 3, that is the V4 defect
+    // signature (47,003 ticks -> 1 frame) and the test MUST FAIL — a
+    // SKIP would hide exactly the regression this test exists to catch
+    // (the gap that let V4 ship: every other test repaints from the
+    // owner thread, so the cadence flags were never exercised).
+    DWORD sid = 0;
+    ::ProcessIdToSessionId(::GetCurrentProcessId(), &sid);
+    const bool interactive = (sid != 0);
+    mgr.unshareWindow(kTestId4);
+    EXPECT_EQ(source.surfaceCount(), 0u);
+    ::DestroyWindow(hwnd);
+    if (interactive && have_stats && fs.frame_requests == 0) {
+      FAIL() << "cadence thread never started (frame_requests=0 after "
+             << kFrameTimeoutMs << " ms, interactive session " << sid
+             << ") — the fps resolver / surface-request wiring is broken.";
+    }
+    if (interactive && have_stats && fs.frames_arrived < 3) {
+      FAIL() << "PRODUCTION CADENCE DEFECT (HI-BOX-NO-VIDEO-FIX-V4): "
+             << "interactive session " << sid << ", cadence ticked "
+             << fs.frame_requests << " times but WGC delivered only "
+             << fs.frames_arrived
+             << " frame(s) (<3) — the redraw flags never invalidate the "
+                "captured window (pre-fix signature: arrived=1).";
+    }
+    GTEST_SKIP() << "fewer than 3 cadence-driven WGC frames within "
+                 << kFrameTimeoutMs << " ms (frame_req=" << req
+                 << " arrived=" << arr << ", session " << sid
+                 << ") — headless session (no desktop; WGC delivers "
+                    "none) or the capture is not delivering; "
+                    "live-capture assertions NOT RUN in this context. "
+                    "Run interactive (schtasks) to verify.";
+  }
+
+  // THE V4 ASSERTIONS: the cadence ran AND WGC delivered cadence-driven
+  // frames (more than the initial composite). Pre-fix (flags without
+  // RDW_INVALIDATE) this fails HERE: frame_req grows but arrived stays
+  // at 1 (the DIAG signature: 47,003 ticks -> 1 frame).
+  EXPECT_GT(fs.frame_requests, 0u);  // the cadence thread ticked
+  EXPECT_GT(fs.frames_arrived, 1u);  // > the initial composite
+  EXPECT_GT(fs.emitted, 1u);         // frames reached the manager
+  EXPECT_EQ(fs.handler_errors, 0u);
+
+  // The pipeline carried them: manager metrics + the encoder fake +
+  // the sink agree (delivery, not just arrival).
+  const auto m = mgr.metrics(kTestId4);
+  EXPECT_GE(m.frames_received, 3u);
+  EXPECT_GE(m.frames_delivered, 3u);
+  EXPECT_EQ(m.width_px, phys_w);
+  EXPECT_EQ(m.height_px, phys_h);
+  if (factory.current) {
+    EXPECT_GE(factory.current->encodedCount(), 3u);
+  }
+  EXPECT_EQ(sink.countFor(kTestId4), m.frames_delivered);
+  EXPECT_GE(m.last_frame_ts_us, 1u);  // timestamps are populated
+
+  // Stop: resources released. The cadence thread is joined inside
+  // unshareWindow (surface teardown) — the async invalidation keeps the
+  // join prompt (the cadence never blocks inside RedrawWindow).
+  const core::CaptureError ue = mgr.unshareWindow(kTestId4);
+  EXPECT_EQ(ue, core::CaptureError::None);
+  EXPECT_EQ(mgr.stateOf(kTestId4), core::CaptureSessionState::Inactive);
+  ASSERT_TRUE(
+      WaitFor([&source] { return source.surfaceCount() == 0u; }, 5000));
+  EXPECT_EQ(source.surfaceCount(), 0u);
+  EXPECT_FALSE(mgr.isShared(kTestId4));
 
   ::DestroyWindow(hwnd);
 }

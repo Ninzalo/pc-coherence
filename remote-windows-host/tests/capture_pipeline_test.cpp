@@ -1894,3 +1894,147 @@ TEST(CapturePipeline, ResumeKeyframeRequestRunsOnWorkerThread) {
   EXPECT_EQ(fx.mgr->metrics(id).keyframe_requests, 2u);
   EXPECT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Running);
 }
+
+// ------------------------------------------------- HI-BOX-NO-VIDEO-FIX-V4
+//
+// Fix 2 (encoder pump gap): a SPARSE stream must DELIVER without a
+// subsequent feed. The in-box MFT holds a fed frame's access unit
+// until the encoder is PUMPED — encodeFrame (ProcessInput) alone
+// delivers nothing (measured 2026-11-28 / 2026-12-07). Pre-fix the
+// manager worker waited INDEFINITELY on an empty gate
+// (capture_session_manager.cpp worker cv.wait), so a stream that fed
+// ONE frame and then went quiet held its IDR inside the encoder until
+// stop() — the 2026-12-07 live signature: 1 frame fed over 25.8 min,
+// zero packets sent, client Decode 0.0 fps blank.
+//
+// DeferredOutputEncoder models that contract: encodeFrame accepts the
+// input but delivers NOTHING; the encoded frame surfaces only on
+// pumpOutputs() (exactly the MFT's behavior). The worker's bounded
+// idle pump (timed cv wait + pump between waits) must deliver it
+// without any further feed.
+//
+// RED pre-fix (the worker never pumped on an empty gate): this test
+// times out. GREEN post-fix. The pump runs on the worker thread — the
+// sole-encoder-thread invariant (HI-BOX-ENCODE-CRASH-FIX).
+namespace {
+
+class DeferredOutputEncoder final : public core::IVideoEncoder {
+ public:
+  DeferredOutputEncoder(std::string id, core::IEncodedFrameConsumer& sink)
+      : id_(std::move(id)), sink_(sink) {}
+  bool start(uint32_t, uint32_t, uint32_t) override { return true; }
+  void stop() override {}
+  // Accepts the input; delivers NOTHING (the output stays "inside the
+  // MFT" until pumped — the modeled defect).
+  bool encodeFrame(const core::CapturedFrame& frame) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    pending_seqs_.push_back(frame.seq);
+    accepted_++;
+    return true;
+  }
+  void requestKeyframe() override {}
+  // The pump delivers the accepted-but-undelivered inputs (models the
+  // MFT emitting its queued outputs when polled). Called ONLY from the
+  // worker thread (the seam contract); the mutex keeps the test-side
+  // queries race-free. The sink callback runs OUTSIDE the lock (the
+  // sink takes the manager lock; no cycle back into this encoder).
+  void pumpOutputs(uint32_t /*timeout_ms*/) override {
+    std::vector<uint64_t> seqs;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      seqs.swap(pending_seqs_);
+    }
+    pumps_++;
+    for (uint64_t seq : seqs) {
+      core::EncodedFrame ef;
+      ef.window_id = id_;
+      ef.source_seq = seq;
+      ef.frame_seq = seq_out_++;
+      ef.keyframe = true;
+      ef.payload = {0xDE, 0xC0};
+      sink_.onEncodedFrame(ef);
+    }
+  }
+  int pumpCount() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pumps_;
+  }
+  int acceptedCount() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return accepted_;
+  }
+
+ private:
+  std::string id_;
+  core::IEncodedFrameConsumer& sink_;
+  mutable std::mutex mu_;
+  std::vector<uint64_t> pending_seqs_;
+  int accepted_ = 0;
+  int pumps_ = 0;
+  uint32_t seq_out_ = 0;
+};
+
+class DeferredOutputEncoderFactory final : public core::IVideoEncoderFactory {
+ public:
+  std::unique_ptr<core::IVideoEncoder> create(
+      const std::string& window_id,
+      core::IEncodedFrameConsumer& sink) override {
+    auto enc = std::make_unique<DeferredOutputEncoder>(window_id, sink);
+    std::lock_guard<std::mutex> lk(mu_);
+    current_ = enc.get();
+    return enc;
+  }
+  DeferredOutputEncoder* current() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return current_;
+  }
+
+ private:
+  mutable std::mutex mu_;
+  DeferredOutputEncoder* current_ = nullptr;
+};
+
+}  // namespace
+
+TEST(CapturePipeline, SparseStreamDeliversViaWorkerIdlePump) {
+  FakeSource source;
+  DeferredOutputEncoderFactory factory;
+  EncodedSink sink;
+  core::CaptureManagerConfig config;
+  core::CaptureSessionManager mgr(source, factory, sink, config);
+
+  // A valid, visible, top-level record (mirrors the Win32 hermetic
+  // test's record shape so the share gate accepts it).
+  core::WindowRecord rec;
+  rec.window_id = "idle-pump-1";
+  rec.hwnd = "0xIP";
+  rec.pid = 4242;
+  rec.width_px = 640;
+  rec.height_px = 480;
+  rec.dpi_scale_percent = 100;
+  rec.minimized = false;
+  rec.visible = true;
+  rec.surface_kind = core::WindowSurfaceKind::IndependentTopLevel;
+  rec.app_session_id = "sess";
+  ASSERT_EQ(mgr.shareWindow(rec), core::CaptureError::None);
+  ASSERT_TRUE(waitFor([&] { return mgr.stateOf("idle-pump-1") ==
+                                  core::CaptureSessionState::Running; }));
+
+  // ONE frame, then SILENCE — the sparse-stream case (the production
+  // signature: a single fed frame, no second feed for 25.8 min).
+  source.emit(frame("idle-pump-1", 1, 1000));
+
+  // The worker's idle pump must deliver the fed frame's output WITHOUT
+  // a second feed. Bounded wait; the worker wakes every
+  // kWorkerIdleWakeMs and pumps — delivery lands well inside this
+  // bound. Pre-fix (indefinite cv wait, no pump) this TIMES OUT.
+  ASSERT_TRUE(waitFor([&] { return sink.countFor("idle-pump-1") >= 1; },
+                      5000))
+      << "the worker's idle pump must deliver a fed frame's output "
+         "without a subsequent feed (HI-BOX-NO-VIDEO-FIX-V4 Fix 2)";
+  EXPECT_GE(factory.current()->pumpCount(), 1);
+  EXPECT_EQ(factory.current()->acceptedCount(), 1);
+  // The session stays healthy (the pump is bounded and non-fatal).
+  EXPECT_EQ(mgr.stateOf("idle-pump-1"), core::CaptureSessionState::Running);
+  EXPECT_EQ(mgr.unshareWindow("idle-pump-1"), core::CaptureError::None);
+}
