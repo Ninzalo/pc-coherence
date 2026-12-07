@@ -13,10 +13,130 @@ below remain the historical record. LIVE E2E for the current image is
 PENDING — see the pointer at the end of this section (no live
 behavior is claimed verified here).
 
+**MERGED (FF) to main @ `c51b18cb6b5e7412aa0d0bc7446fe3655dcef0af`**
+(HI-BOX-NO-VIDEO-FIX-V4 integration — INTEGRATION, 2026-12-07):
+main fast-forwarded from `aae58b3cbd1af234cb68b2c4be2a664658f56201`
+(== origin/main pre-merge; merge-base == pre-merge main, zero
+conflicts) to `c51b18cb6b5e7412aa0d0bc7446fe3655dcef0af` (== the
+branch head == origin/agent/H-FOUND/HI-BOX-NO-VIDEO-FIX-V4) — exact:
+6 commits (`0e978516724768d9b2e79ca94fd56ce646b9ddd8` test(capture)
+real-cadence WGC test + deferred-output encoder seam,
+`3f290cd11a7e64c44162d1d43938d431dbfa825e` fix(capture) cadence
+RDW_INVALIDATE|RDW_ALLCHILDREN async,
+`a0fac68b607af166ddb20d46bee451a84da1a446` fix(capture) bounded idle
+pump, `84753c5fb4e66e4aaba5c516017451a4d65dfb41` fix(video)
+encode_failed HRESULT, `e4e5d5e621d86c9a1167fca4a66d5fc69e0d043d`
+test(capture) cadence growth-beyond-churn, `c51b18c…` docs(host)
+STATUS entry), host-tree only, 12 files +885/−17:
+app/PacedMfH264Encoder.hpp, core/cadence_redraw.hpp (NEW),
+core/capture_encoder.hpp, core/capture_session_manager.cpp,
+docs/STATUS.md, tests/CMakeLists.txt, tests/cadence_redraw_test.cpp
+(NEW), tests/capture_pipeline_test.cpp, tests/win32_wgc_capture_test.cpp,
+win32/capture/WgcCaptureSource.cpp, win32/video/h264_encoder_mf.cpp/.hpp
+— zero client-tree/protocol/AGENTS.md/USER-ACTIONS.md edits. The
+branch's own pre-merge entry (immediately below) is superseded ONLY in
+its "LOCAL / UNMERGED" markers; its root-cause analysis stands.
+INTEGRATION re-verified, not trusted from the branch's claims:
+
+**Independent review (all against the exact head `c51b18c`).** Diff
+scope == exactly the 12 files above; full line-by-line read of the
+~900-line diff. Fix 1 (cadence): the flag policy
+(`core/cadence_redraw.hpp` kCadenceRedrawFlags =
+RDW_INVALIDATE|RDW_ALLCHILDREN, async) — the Win32 values
+(0x1/0x4/0x80/0x100) match the SDK ABI and are static_asserted at the
+call site (win32/capture/WgcCaptureSource.cpp); async-without-
+RDW_UPDATENOW is sound under the owner-paints-on-its-pump contract
+(the sync cross-thread variant's unbounded block was the teardown
+hazard the policy documents); `frame_requests.fetch_add` semantics
+unchanged (counter still ticks per cadence call). Fix 2 (idle pump):
+the cv predicate is UNCHANGED (stop_worker || keyframe_pending ||
+gate.depth()>0 — verified verbatim against the pre-fix text); the
+pump is skipped while stopping (`!stop_worker && encoder`), bounded
+(50 ms budget), runs on the worker (sole-encoder-thread invariant),
+never concurrent with a feed, and the worker_mu scope is RELEASED
+before the pump — no interaction with the FLAKE-CAP lock order
+(impl_->mu -> worker_mu) at the fps-gate path; exception containment
+matches the existing MFT entry points (PacedMfH264Encoder catch-all +
+pumpUntil's internal containment). Fix 3 (HRESULT token): the only
+reason-comparing consumer is AppController.cpp `reason !=
+"start_failed"` — no exact-match consumer of `"encode_failed"` exists
+anywhere (grep-verified across both trees), so the
+`"encode_failed 0x%08X"` suffix is safe; the token is a structured
+why-value (counters + HRESULT), no window titles/contents/secrets.
+Tests: the cadence test wires the PRODUCTION fps resolver/cadence and
+never repaints the window from the test (two-phase settle+measure
+growth >= 10 — creation churn cannot fake it; the RED run proved the
+pre-fix flags fail it). Secrets scan over the full diff: 0 credential
+hits (every "token" hit is a structured why-token / house-format
+identifier). Protocol: canonical sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+UNCHANGED; client pinned snapshot `shasum -a 256 -c SHA256SUMS` =
+30/30 OK. SHA-citation sweep of the NEW text (STATUS entry + 6 commit
+messages): 9 hex tokens — 6 resolve as commits, 1 is the sha256 of
+tests/win32_wgc_capture_test.cpp at `e4e5d5e` (verified byte-equal),
+2 are fragments of the synthetic test window UUID
+`6f9c3a2e-…-8a3d5b7c9e04` (already in the repo's test files) — every
+token accounted for; no unresolvable NEW token. Ownership: core/* =
+H-FOUND (this branch's role); win32/capture/WgcCaptureSource.cpp +
+win32/video/h264_encoder_mf.* + app/PacedMfH264Encoder.hpp are
+H-FOUND capture/encoder-fallback lineage files (git log --follow:
+018ae21, 80c87d0, a7c464d, aa54041, 0b43cb3, 18a37f2 …) — in-
+ownership under the fix task's explicit scope, per the V3 integration
+precedent. House rules: no new user-facing strings (the HRESULT token
+is a structured log field, not UI text — Localizable untouched);
+STATUS.md updated in the same change; Conventional Commits; C++20;
+cadence_redraw.hpp is header-only policy — zero new dependencies.
+
+**Re-verify at the exact head (INTEGRATION's own runs).** Mac: fresh
+clean configure+build of remote-windows-host (separate build dir;
+repo left clean) + full ctest = `100% tests passed out of 404` (the
+398 baseline + 6 new: CadenceRedraw x5 + SparseStreamDeliversViaWorker
+IdlePump — all 6 individually green; ZERO flakes this run, the
+fix-child's one transient ResourceCleanup hit did not reproduce).
+Client: `swift build` + `swift run RemoteWindowsAppTests` =
+`TOTAL: 2515 checks across 26 suites, 0 failure(s)` (client tree
+byte-identical to the pre-merge main). Win32 app targets: NOT RUN on
+macOS by design. DESKTOP-PC runner at
+`C:\rwh\pc-coherence` detached @ `c51b18c` (rev-parse verified,
+porcelain empty): prepare `RWH sha=c51b18c…` + `RWH
+status=prepared`; build `RWH status=build_ok`; unit-tests
+`100% tests passed out of 457` / `RWH ctest_exit=0` / `RWH
+status=tests_ok` (456.66 s; the 5 skips are the session-0
+consent-gated WGC/media tests by design); selftest `{"selftest":true,
+"passed":true,…}` / `RWH status=selftest_ok`. Real-cadence test
+RE-RUN INTERACTIVELY by the integrator (one-shot schtasks
+LogonType-Interactive task, deleted + absence-verified; script
+pure-ASCII scp'd + SHA256-verified + deleted):
+`[wgc] stop window_id=6f9c3a2e-1b4d-4c7a-9e2f-8a3d5b7c9e04 …
+arrived=45 wait_ok=45 … emitted=45 handler_err=0 frame_req=42` /
+`[  OK  ] WgcCaptureCadence.ProductionCadenceDrivesFrames (2254 ms)`
+/ `V4_INTEG_CADENCE_EXIT=0` — GREEN at the merge head. Production
+host PID 10596 untouched throughout (alive, session 1).
+
+**Media-seam status — BLOCKED-PENDING-POST-DEPLOY-RESTART
+(environmental, NOT a code defect, does NOT block this merge).** The
+interactive media test still reports `encoded=0` with
+`encoder_error="encode_failed 0x887A0005"` (DXGI_ERROR_DEVICE_REMOVED)
+— control-proven environmental GPU/D3D12 driver-state degradation on
+DESKTOP-PC (bare-encoder control fails with the identical HRESULT;
+D3D12CreateDevice failed 0x887A0020 in the same window; the software
+MFT worked; the signature predates the branch; prime suspect: the
+production host's stuck ~1.077 GB working set with a possibly-open
+WGC session, PID 10596). Per task order the media test was NOT re-run
+pre-merge. Post-deploy re-verification (after the V4 deploy cleanly
+restarts the production host) must confirm encoded>0 end-to-end via
+the software-MFT fallback or recovered AVC DX12. The encoder fallback
+was deliberately NOT extended to DEVICE_REMOVED-after-start
+(measured-fragile wedge/leak/recycle logic, out of scope).
+
+The branch stays pushed; main pushed after the merge-record commit.
+
 **2026-12-07 — HI-BOX-NO-VIDEO-FIX-V4 (H-FOUND; branch
 `agent/H-FOUND/HI-BOX-NO-VIDEO-FIX-V4`, LOCAL / UNMERGED —
 implementation + tests + PC verification; the merge and deploy are the
-parent pipeline's).** The "box has no video" follow-up for the V3 image
+parent pipeline's).** [SUPERSEDED by the MERGED (FF) record above —
+the LOCAL / UNMERGED markers no longer hold; the root-cause analysis
+below stands.] The "box has no video" follow-up for the V3 image
 `aae58b3`: pairing, window tracking, announce, WGC capture and the
 client routing are all intact, but video never reached the client.
 DIAG-ranked root causes (probe + live-run evidence, this PC):
