@@ -13,6 +13,160 @@ below remain the historical record. LIVE E2E for the current image is
 PENDING — see the pointer at the end of this section (no live
 behavior is claimed verified here).
 
+**2026-12-07 — HI-BOX-NO-VIDEO-FIX-V3 (H-FOUND; branch
+`agent/H-FOUND/HI-BOX-NO-VIDEO-FIX-V3`, LOCAL / UNMERGED —
+implementation + macOS tests only; the Windows runner gate, merge and
+deploy are the parent pipeline's).** The "box has no video" fix for
+the live E2E at image `659e81ff`: pairing + window tracking + announce
+all PASS, but capture never starts and video never flows. DIAG-ranked
+root causes (trusted; probe + code + log evidence in the DIAG record):
+RANK 1 — the session ANCHOR selection had NO visibility check: every
+launched app owns a HIDDEN (IsWindowVisible=false) sized helper window
+alongside its visible main (probed live: UGREEN NAS pid 6692, Edge
+16124, Steps Recorder 11640 — each a hidden 1097x562 helper); the
+anchor heuristic claimed the hidden helper, `core::explicitShareGate`
+correctly rejected it on `visible=false` but SILENTLY (zero log
+signature), and the visible main — PID alone never associates
+(ADR-0006) — never got an `app_session_id`, was never announced, and
+the gate never re-ran for it (regression candidate `bc823cb` 2026-12-06
+"deterministic session anchoring + geometry-arrival re-correlation";
+the gate's `r.visible` condition is unchanged since `018ae21`). RANK 2
+— the ONE window that ever passed the gate (947fed80, announced
+13:45:56 UTC) failed encoder start on ALL candidates at the visible
+main's rect (275,87,1188,694) = 913x607 — ODD x ODD
+(`negotiate_failed=C00D3702` MF_E_OUT_OF_RANGE on Microsoft AVC DX12;
+`C00D36B4` MF_E_INVALIDMEDIATYPE on H264 Encoder MFT; the SAME
+binaries pass in isolation at even synthetic sizes). RANK 3 —
+diagnosability gap (total): `window.announced` logged only the window
+uuid, gate rejections were silent, anchor selection was unlogged.
+Three separate conventional commits on the branch (base
+`659e81ff3df86886c13bc3516110d59a219a7f8e` == origin/main at branch
+time; 11 files, all host-tree: core/, app/, win32/video/, tests/,
+docs/STATUS.md — no protocol/, no client-tree, no AGENTS.md/
+USER-ACTIONS.md edits; no secrets; no new user-facing text):
+
+- `9309e1432ee8f65656ea4c85ed86c9bf72ce6266` **fix(core): prefer
+  visible windows for session anchoring + re-anchor** (RANK 1) —
+  `correlateWithSession` + `anchorSessionPrimaryWindow` now PREFER
+  `visible && !minimized` candidates (two-pass claim in the
+  deterministic launch path; iteration order unchanged); the
+  hidden-only fallback is PRESERVED (the documented "main window
+  created hidden but sized still anchors" case — when it is the only
+  window; pinned by a test that is green before AND after). New
+  end-of-batch `reanchorHiddenSessionAnchors` sweep (applyEvent +
+  reconcile): when a session's anchor is HIDDEN and a visible
+  candidate is tracked, the anchor MOVES — the old anchor is demoted
+  (keeps its session membership; role recomputed) and its Reannounce
+  is emitted FIRST, then the new anchor's (ordering matters: the
+  demotion must reach the app layer before the new anchor's share
+  starts, or the manager's auto-share policy would capture the hidden
+  window). The new anchor's Reannounce rides the normal pipeline →
+  the app layer's existing gate path re-runs on it → the share starts.
+  Only a HIDDEN anchor is re-anchored (minimize is a transient user
+  state; the capture side owns minimize policy). The `bc823cb`
+  geometry-arrival re-correlation is unchanged and still green (a
+  hidden window with no visible candidate still anchors). TDD:
+  `AppSessionV3` (4 tests) — RED verbatim: 3 FAILED
+  (HiddenHelperDoesNotStealAnchorWhenVisibleMainTracked:
+  `main.app_session_id` "" vs "sess", `saw_main`/`saw_helper` false;
+  ReanchorWhenWindowBecomesVisibleWhileAnchorHidden:
+  `m.app_session_id` "" vs "sess", `saw_main_reannounce` false;
+  AnchorSessionPrimaryWindowPrefersVisibleCandidate: the HWND-order
+  claim picked the hidden helper — `h.app_session_id` "sess" vs ""),
+  1 passed (the fallback-preservation test pins DOCUMENTED behavior,
+  not the bug — no existing test encoded the buggy behavior, so none
+  needed updating). GREEN: 41/41 window_registry_test.
+- `40dac2b75db6421c687c22a78b67914edf94ba13` **feat(app):
+  observability for capture admission** (RANK 3) —
+  `core::explicitShareGateRejection` (NEW, portable header-only, same
+  evaluation order as the gate: `wrong_kind` / `session_empty` /
+  `not_visible` / `minimized` / `not_own_surface`; "" when the gate
+  passes) + the AppController logging: `window.announced` gains
+  surface_kind / visible / minimized / width / height;
+  `capture.gate_rejected` logs WHICH condition failed with the
+  window's values (deduped per (window_id, token) — bounded: a
+  flapping window or a desktop full of uncorrelated windows cannot
+  flood host.log); `capture.anchor` logs which window anchored, its
+  visibility and whether it was a hidden fallback. WINDOW TITLES ARE
+  NEVER LOGGED (house rule — titles can contain document names);
+  structured event= lines only. TDD:
+  `ExplicitShareGateRejectionTokens` — stub-first RED (token
+  assertions failed; the 32-combination kind x state matrix proves the
+  gate and the token NEVER disagree), GREEN. The AppController wiring
+  is Win32-only — NOT RUN on macOS by design (the Windows runner is
+  its compile gate).
+- `18a37f2181dda1e0e05e2e9dfbe82e57a90656f9` **fix(video): normalize
+  encoder geometry to even dimensions** (RANK 2) — odd-geometry
+  hypothesis CONFIRMED by code reading: the raw window geometry flowed
+  UNNORMALIZED into every media-type site (startInner stored raw
+  width/height; setupMft wrote them into MF_MT_FRAME_SIZE /
+  MF_MT_DEFAULT_STRIDE on the output, the input and the minimal-retry
+  types; encodeFrame fed the raw frame dims with raw sample metadata)
+  and ZERO alignment handling existed anywhere. The fix (house pattern
+  per core/encoder_fallback.hpp — the decision is factored out of the
+  Win32-only MFT backend so it is unit-testable on macOS):
+  `core/encoder_geometry.hpp` (NEW): `even_up` +
+  `normalizeEncodeGeometry` + `nv12_buffer_size`; PAD, never crop —
+  the declared geometry is the input rounded UP to even, alignment 2
+  (the 4:2:0 chroma requirement; NOT 16 — no measured in-box MFT
+  requires macroblock alignment, so even is the codec-required minimum
+  with the least deviation). `bgra_to_nv12_padded` (NEW in
+  core/nv12_convert.hpp): source region top-left, at-most-1px
+  limited-range NEUTRAL edge (Y=16/UV=128 — deterministic, testable);
+  the chroma plane is unaffected by even-up padding (ceil() absorbs
+  the +1) so it is copied as-is; `bgra_to_nv12` sizing now routes
+  through the shared `nv12_buffer_size` (single source of truth — the
+  V2 0xC0000374 class pinned). Win32 wiring (NOT RUN on macOS by
+  design): startInner normalizes the geometry after the zero guard
+  (every downstream consumer — candidate smoke + production setupMft —
+  inherits it); encodeFrame pads the fed NV12 to the DECLARED geometry
+  and carries the declared dims in the sample (declared media type ==
+  ACTUAL fed buffers); a frame LARGER than the declared type is
+  dropped (seam violation) instead of fed against the wrong stride;
+  the smoke NV12 buffer now sizes to the actual chroma footprint (the
+  classic plane+plane/2 under-allocated for odd geometry — latent
+  since before V2). The sync-MFT path (pull_one_output_sync /
+  kSyncDrainFailed, `0b43cb3`/`521d9874`) is UNTOUCHED (only INPUT
+  geometry/buffer sizing changed); the encoder candidate preference
+  order is UNCHANGED (no speculative reorder). TDD:
+  `encoder_geometry_test` (NEW, 7 tests, registered in
+  tests/CMakeLists.txt RWH_TESTS) — stub-first RED verbatim: 6 of 7
+  FAILED (even_up identity, passthrough normalize, classic buffer
+  size, tight padded conversion), GREEN 7/7; coverage: 1x1 (below the
+  4:2:0 minimum → 2x2), odd width, odd height, both odd (913x607 →
+  914x608 — the live DIAG geometry), large even no-op (1920x1080 /
+  3840x2160), zero stays zero (the invalid_geometry guard owns it),
+  937x661 (the V2 dump-proven crash geometry) completion + sizing.
+  `nv12_convert_test` 3/3 still green after the sizing refactor.
+
+**Mac gates (clean-configure, at code head `18a37f2` — the docs entry
+commit is docs-only):** build dir WIPED + re-configured from scratch
+(`cmake -S remote-windows-host -B remote-windows-host/build`, Ninja,
+RelWithDebInfo default) + full build 100% + FULL ctest verbatim
+`100% tests passed out of 398` + `Total Test time (real) =  13.46
+sec` — NEW BASELINE 398 = the 386 at main (the HI-BOX-NO-VIDEO-FIX
+lineage baseline) + 4 `AppSessionV3` + 1
+`ExplicitShareGateRejectionTokens` + 7 `EncoderGeometry`. Client
+(UNTOUCHED by this branch — counts carry): `swift build` Build
+complete! + `swift run RemoteWindowsAppTests` verbatim `TOTAL: 2515
+checks across 26 suites, 0 failure(s)`. **Win32 targets: NOT RUN on
+macOS by design** (AGENTS.md) — the Win32-only edits (AppController
+logging wiring, h264_encoder_mf.cpp geometry normalization) have NO
+compile gate on this host; the Windows runner is the compile gate at
+integration. No pre-existing flaky test hit during any run (no
+isolation reruns needed).
+
+**PC verification PENDING (integration child):** (1) the Windows
+runner clean build at the branch head — the compile gate for the
+Win32-only edits; (2) the live E2E retest on the PC — expected
+signatures in host.log: `capture.anchor` (visible=true, fallback=false
+for the visible main), `window.announced` carrying the main's
+geometry, `capture.share_ok`, encoder adoption at the normalized EVEN
+geometry (913x607 captured → 914x608 declared), video flowing; any
+remaining admission failure now names itself via
+`capture.gate_rejected reason=<token>` instead of silence. The branch
+is NOT merged — do not act on it from main.
+
 **MERGED (FF) to main @ `521d9874f0ba635a6da22e339721db4e15c6cc01`**
 (HI-BOX-ENCODER-SYNC-FALLBACK integration — INTEGRATION, 2026-12-07):
 main fast-forwarded from `670f1245c938df12fa4f5cd28462caff1e7702c3`
