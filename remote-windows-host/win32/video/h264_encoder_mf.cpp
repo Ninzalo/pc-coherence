@@ -1828,7 +1828,20 @@ bool MfH264Encoder::encodeFrame(const CapturedFrame& frame) {
       }
     } else if (FAILED(hp)) {
       sample->Release();
-      sink_.onEncoderError(window_id_, "encode_failed");
+      // HI-BOX-NO-VIDEO-FIX-V4 (Fix 3): carry the ProcessInput HRESULT.
+      // Pre-fix this path reported the bare "encode_failed" token — the
+      // 2026-12-07 live media run hit it 9x (encoded=0, manager_errors=9)
+      // with NO way to tell WHICH MFT rejection it was from the log.
+      // House token convention: "mft_enum_failed 0x%08X" /
+      // "input_rejected=%08X" — short structured tokens only (never
+      // payload/OS text); the logger quotes the reason value, so the
+      // space-separated suffix is safe. The "encode_failed" prefix is
+      // kept verbatim (the only reason-comparing consumer filters on
+      // "start_failed"; everything else prints the token).
+      char buf[64];
+      snprintf(buf, sizeof(buf), "encode_failed 0x%08X",
+               static_cast<unsigned>(hp));
+      sink_.onEncoderError(window_id_, buf);
       return false;
     }
     // Accepted: record the seq for the next output's source_seq.
