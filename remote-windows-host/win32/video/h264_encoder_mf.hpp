@@ -205,6 +205,13 @@ class MfH264Encoder final : public core::IVideoEncoder {
   // time (no-op when not started/dead).
   void pumpUntil(uint32_t timeout_ms);
 
+  // HI-BOX-NO-VIDEO-FIX-V4 (Fix 2): seam override — the manager's
+  // idle pump calls pumpOutputs() through the IVideoEncoder interface.
+  // Delegates straight to pumpUntil (pure pump, no concurrent feed —
+  // the measured-safe pattern; pumpUntil is a no-op when not
+  // started/dead).
+  void pumpOutputs(uint32_t timeout_ms) override { pumpUntil(timeout_ms); }
+
   // Enumerate the in-box H.264 encoder MFTs and report what this
   // process/session can actually use (activation only — no encode; safe
   // in any session context). Used by tests and diagnostics.

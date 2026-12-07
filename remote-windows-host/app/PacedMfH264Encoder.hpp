@@ -106,6 +106,15 @@ class PacedMfH264Encoder final : public core::IVideoEncoder {
   void requestKeyframe() override;
   // Best-effort full drain (bounded), then EOS + release. Idempotent.
   void stop() override;
+  // HI-BOX-NO-VIDEO-FIX-V4 (Fix 2): bounded idle pump — forwards to
+  // the current inner MFT's pumpUntil. The manager's WORKER calls this
+  // when the frame gate is EMPTY (sole encoder thread; never
+  // concurrent with encodeFrame — pull-while-feeding hard-faults the
+  // MFT, SEH 0xc0000005 measured 2026-11-28). Pure pump-without-feed
+  // is the measured-safe pattern (the same call the in-flight drain
+  // and the MF_E_NOTACCEPTING retry use). No-op without an inner
+  // (fresh / failed / mid-recycle stream).
+  void pumpOutputs(uint32_t timeout_ms) override;
 
   // Diagnostics (structured values only — never payload content).
   // Number of MFT instances created by this wrapper (= the bounded
@@ -381,6 +390,27 @@ void PacedMfH264Encoder::stop() {
   }
   batch_count_ = 0;
   started_ = false;
+}
+
+void PacedMfH264Encoder::pumpOutputs(uint32_t timeout_ms) {
+  // HI-BOX-NO-VIDEO-FIX-V4 (Fix 2): sole-encoder-thread contract — the
+  // manager worker calls this with the gate empty and NO feed in
+  // flight (pure pump; pull-while-feeding hard-faults the MFT,
+  // SEH 0xc0000005 measured 2026-11-28). Contained like every other
+  // MFT entry point: an MFT C++ exception must never cross the COM
+  // boundary into the worker (measured 2026-11-28).
+  if (!started_ || !inner_) return;
+  try {
+    inner_->pumpUntil(timeout_ms);
+  } catch (...) {
+    if (inner_) {
+      inner_->stop();
+      inner_.reset();
+    }
+    real_sink_.onEncoderError(window_id_, "encode_exception");
+    batch_count_ = 0;
+    delivered_this_session_ = 0;
+  }
 }
 
 }  // namespace remotewindows::app

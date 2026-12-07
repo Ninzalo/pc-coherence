@@ -14,6 +14,22 @@ uint64_t monotonicUs() {
           .count());
 }
 
+// HI-BOX-NO-VIDEO-FIX-V4 (Fix 2): the worker's idle-pump cadence.
+// The worker's cv wait is TIMED at kWorkerIdleWakeMs so an idle
+// session still wakes periodically; on a wake with an EMPTY gate the
+// worker pumps the encoder for at most kIdlePumpBudgetMs (the same
+// 50 ms budget the encoder's own MF_E_NOTACCEPTING retry pump uses —
+// the measured-safe pure-pump pattern). Bounded + non-busy: the timed
+// wait parks the thread between wakes (blocking, ~zero CPU) and the
+// pump is budgeted. WHY: the in-box MFT delivers a fed frame's access
+// unit only when the encoder is PUMPED — encodeFrame (ProcessInput)
+// alone delivers nothing; pre-fix the worker waited INDEFINITELY on an
+// empty gate, so a SPARSE stream (one frame, then silence — the
+// 2026-12-07 production signature: 1 frame fed over 25.8 min) held its
+// IDR inside the MFT until teardown: zero packets sent, client blank.
+constexpr int64_t kWorkerIdleWakeMs = 250;
+constexpr uint32_t kIdlePumpBudgetMs = 50;
+
 }  // namespace
 
 // --------------------------------------------------------------- internals
@@ -448,10 +464,16 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
       for (;;) {
         {
           std::unique_lock<std::mutex> lk(s->worker_mu);
-          s->worker_cv.wait(lk, [s] {
-            return s->stop_worker.load() || s->keyframe_pending.load() ||
-                   s->gate.depth() > 0;
-          });
+          // HI-BOX-NO-VIDEO-FIX-V4 (Fix 2): TIMED wait — the predicate
+          // is UNCHANGED; the timeout only bounds how long an idle
+          // session sleeps between idle pumps (kWorkerIdleWakeMs). A
+          // notified wait still returns immediately; between wakes the
+          // thread is parked (blocking, ~zero CPU).
+          s->worker_cv.wait_for(
+              lk, std::chrono::milliseconds(kWorkerIdleWakeMs), [s] {
+                return s->stop_worker.load() || s->keyframe_pending.load() ||
+                       s->gate.depth() > 0;
+              });
         }
         if (s->stop_worker.load() && s->gate.depth() == 0) break;
         // HI-BOX-ENCODE-CRASH-FIX (H3): a keyframe request deferred
@@ -469,6 +491,25 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
         CapturedFrame frame;
         if (!s->gate.pop(frame)) {
           if (s->stop_worker.load()) break;
+          // HI-BOX-NO-VIDEO-FIX-V4 (Fix 2): bounded IDLE PUMP. The
+          // gate is empty, but the encoder may still HOLD outputs (the
+          // in-box MFT delivers a fed frame's access unit only when
+          // pumped — encodeFrame alone delivers nothing). Pre-fix the
+          // worker waited INDEFINITELY here, so a SPARSE stream (one
+          // frame, then silence) held its IDR inside the MFT until
+          // teardown: zero packets sent, client blank (2026-12-07
+          // production signature: 1 frame fed over 25.8 min). The pump
+          // runs HERE — the worker thread, the ONLY thread that
+          // touches the encoder (HI-BOX-ENCODE-CRASH-FIX invariant) —
+          // and only after encodeFrame returned, never concurrent
+          // with a feed (pull-while-feeding hard-faults the MFT,
+          // SEH 0xc0000005, measured 2026-11-28). Bounded
+          // (kIdlePumpBudgetMs); the next iteration's timed wait
+          // re-parks (non-busy). Skipped while stopping (teardown-safe:
+          // the join waits at most one budget out).
+          if (!s->stop_worker.load() && s->encoder) {
+            s->encoder->pumpOutputs(kIdlePumpBudgetMs);
+          }
           continue;
         }
         if (s->stop_worker.load()) break;
