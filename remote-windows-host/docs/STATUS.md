@@ -13,10 +13,164 @@ below remain the historical record. LIVE E2E for the current image is
 PENDING — see the pointer at the end of this section (no live
 behavior is claimed verified here).
 
+**MERGED (FF) to main @ `549496d277cbd7341cfd24607b19b0037a841870`**
+(HI-BOX-NO-VIDEO-FIX-V3 integration — INTEGRATION, 2026-12-07):
+main fast-forwarded from `659e81ff3df86886c13bc3516110d59a219a7f8e`
+(== origin/main pre-merge; merge-base == pre-merge main, zero
+conflicts) to `549496d277cbd7341cfd24607b19b0037a841870` and pushed
+to origin/main — exact: 4 commits (`9309e1432ee8f65656ea4c85ed86c9bf72ce6266`
+fix(core) visible-anchor preference + re-anchor,
+`40dac2b75db6421c687c22a78b67914edf94ba13` feat(app) capture-admission
+observability, `18a37f2181dda1e0e05e2e9dfbe82e57a90656f9` fix(video)
+even-geometry normalization,
+`549496d277cbd7341cfd24607b19b0037a841870` docs(host) STATUS entry),
+host-tree only, 12 files +966/−24: app/AppController.cpp,
+core/capture_session_manager.hpp, core/encoder_geometry.hpp (NEW),
+core/nv12_convert.hpp, core/window_registry.cpp/.hpp, docs/STATUS.md,
+tests/CMakeLists.txt, tests/capture_pipeline_test.cpp,
+tests/encoder_geometry_test.cpp (NEW), tests/window_registry_test.cpp,
+win32/video/h264_encoder_mf.cpp — no protocol/snapshot/client-tree/
+AGENTS.md/USER-ACTIONS.md edits; no secrets (the tests use synthetic
+values; every "token" hit in the scan is the structured
+`explicitShareGateRejection` why-token identifier, never a credential).
+The branch's own pre-merge entry (immediately below) is superseded
+ONLY in its "LOCAL / UNMERGED" + "PC verification PENDING" markers;
+its root-cause analysis stands. INTEGRATION re-verified, not trusted
+from the branch's claims:
+
+**Independent review.** Diff scope == exactly the 12 files above
+(`git diff --stat 659e81ff..549496d` = 12 files, +966/−24); secrets
+scan over the full diff (private-key / PAT / AWS / JWT / pairing-key /
+credential patterns) = 0 credential hits; protocol sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+UNCHANGED in both trees — host canonical
+remote-windows-host/protocol/remote_windows.proto + the client pinned
+snapshot; snapshot `shasum -a 256 -c SHA256SUMS` = 30/30 OK.
+SHA-citation sweep: the NEW STATUS.md text contains exactly 4
+37–40-hex tokens — the base `659e81ff…` + the 3 branch commit SHAs —
+and EVERY one resolves via `git rev-parse --verify <token>^{commit}`;
+the pre-existing truncated 37-hex RW-H-011 citation (known docs-audit
+defect) does NOT appear in any new text. No unresolvable NEW token →
+no STOP. Window-title-logging check (house rule): the added
+AppController.cpp lines mention "title" ONLY in comments asserting it
+is never logged; no title field is logged (fields: window id,
+surface_kind, visible, minimized, width, height — structured only).
+
+**Windows runner at the exact head** (DESKTOP-PC,
+`C:\rwh\pc-coherence` detached @
+`549496d277cbd7341cfd24607b19b0037a841870`, `git rev-parse` verified,
+`status --porcelain` empty; the integrator's OWN clean sequence;
+`package` NOT run — deploy is a separate later task;
+`C:\rwh\release` + the running rwh-host.exe (PID 10608) untouched;
+no reboot/restart):
+- prepare: the runner's `prepare -Sha` only fetches origin/main, so
+  at the unmerged branch head it returned `RWH
+  status=checkout_failed` (expected); the documented pre-merge
+  exception was used instead: `git fetch origin
+  agent/H-FOUND/HI-BOX-NO-VIDEO-FIX-V3` + `git checkout --detach
+  549496d…` in the PC tree, `git rev-parse HEAD` ==
+  `549496d277cbd7341cfd24607b19b0037a841870`, porcelain empty.
+- clean: `RWH status=cleaned`
+- build: `RWH sha=549496d277cbd7341cfd24607b19b0037a841870` +
+  `RWH status=build_ok` — clean build (217 targets); THE FIRST COMPILE
+  of the Win32-only edits, and it is GREEN: the changed TUs compiled
+  `[52/217] Building CXX object
+  CMakeFiles\rwh_win32_video.dir\win32\video\h264_encoder_mf.cpp.obj`
+  + `[99/217] Building CXX object CMakeFiles\rwh-host.dir\app\AppController.cpp.obj`
+  (this build IS the compile gate for those files — the only compiler
+  that accepts them).
+- unit-tests: ctest verbatim `100% tests passed out of 450` +
+  `RWH ctest_exit=0` + `RWH status=tests_ok` — 450 = the 438 baseline
+  at `521d9874` + the 12 new portable tests (4 `AppSessionV3` + 1
+  `ExplicitShareGateRejectionTokens` + 7 `EncoderGeometry`); all 6
+  H264EncoderMf tests PASSED inside ctest; the 4 known session-0
+  consent-gated skips remain honest skips (WgcCapture.HermeticConsentGatedPipeline,
+  WgcCaptureH264.LiveWgcEncodeToH264,
+  WgcCaptureH264.LiveWgcEncodeToMediaChannel,
+  MediaE2E.RealWindowToH264OverMediaChannel).
+- selftest: `RWH selftest_exit=0` + `RWH status=selftest_ok`
+  (`{"selftest":true,"passed":true,"stage":"","port":47987,
+  "reply_kind":"launch_result","envelopes":5,"pairing":"accepted",
+  ...,"media_handshake":"accepted","media_handshake_reject":"rejected",
+  "media_keyframe":"received","media_packets":3}`).
+
+**Standalone encoder-gate re-run (integrator's own, headless
+session 0, at 549496d):** `win32_h264_encoder_test.exe` from the
+clean build → `[==========] 6 tests from 1 test suite ran. (300286 ms
+total)` / `[  PASSED  ] 6 tests.` (log
+`C:\rwh\enc_gate_v3_integ.log`) with the adoption lines verbatim:
+`[h264-enc] selected=Microsoft AVC DX12 Encoder` → `[h264-enc] adopt
+failed candidate=Microsoft AVC DX12 Encoder
+detail=negotiate_failed=80004005` (first test) /
+`detail=d3d12_create_device_failed 0x887A0020` (later tests — the
+documented headless-session-0 DX12 artifacts) / `[h264-enc]
+selected=Intel? Quick Sync Video H.264 Encoder MFT` → `[h264-enc]
+smoke rejected candidate=Intel? Quick Sync Video H.264 Encoder MFT
+detail=smoke_queue_full` (QSV dead — correct rejection) /
+`[h264-enc] selected=H264 Encoder MFT` → `[h264-enc] smoke ok
+candidate=H264 Encoder MFT` — the software sync-MFT encoder is
+STILL adopted headless at the geometry-normalized head: the
+even-dimension fix regresses nothing in the gate.
+
+**macOS clean re-test at the merged main** (integrator's own, AFTER
+the FF merge): host build dir wiped + re-configured from scratch
+(`cmake -S remote-windows-host -B remote-windows-host/build -G Ninja`),
+full build `[156/156]`, ctest verbatim `100% tests passed out of
+398` (`Total Test time (real) =  13.22 sec`) — 398 == the baseline
+the branch entry below records (386 at main + 12 new; the 12 new test
+names all confirmed present and Passed in this run); client
+`swift build` → `Build complete! (0.20 sec)` (exit 0) + `swift run
+RemoteWindowsAppTests` → verbatim `TOTAL: 2515 checks across 26
+suites, 0 failure(s)` (exit 0; the branch touches no client file —
+the count carries). **Win32 encoder test: NOT RUN on macOS by design**
+(AGENTS.md — never PASS here).
+
+**Ownership adjudication** (file-level via `git log --follow`; house
+rule: file ownership wins over the coarse AGENTS.md table; AGENTS.md
+untouched): `core/window_registry.cpp` — created `d3db45f` (H-FOUND
+window-registry core) and its whole recent lineage (`0d54728`,
+`6ea4591`, `bc823cb` — session anchoring/geometry re-correlation) is
+the H-FOUND window-tracking line → in-ownership (AGENTS.md `core/` =
+H-FOUND, consistent). `app/AppController.cpp` — created `3bb494c`
+(app/ shell); recent touches `80c87d0`, `dd16804`, `a7c464d`,
+`018ae21` are the H-FOUND capture/session-admission line →
+in-ownership. `win32/video/h264_encoder_mf.cpp` — created `29180ab`
+(RW-H-012, H-MEDIA, historical); the substantive recent lineage is
+the H-FOUND encoder-FALLBACK line (`dd16804`, `80c87d0`, `b979d0c`,
+`0b43cb3`) and this branch's `18a37f2` continues that exact line
+(even-geometry normalization for the same MFT backend) → in-ownership
+(file-level H-FOUND wins; same verdict as the `521d9874` record).
+`core/nv12_convert.hpp` — created `f849cbe` (2026-12-06, the odd-size
+NV12 buffer crash fix) with `18a37f2` as its only other commit →
+in-ownership (same encoder-fix lineage). **Verdict: all four files
+continue the lineage that last touched them; no cross-owner edit, no
+protocol/wire surface touched.**
+
+**Final state:** main = `549496d277cbd7341cfd24607b19b0037a841870`
+pushed to origin/main (FF; origin/main was
+`659e81ff3df86886c13bc3516110d59a219a7f8e`); this merge record is a
+docs-only follow-up commit on main. The record + the entry updates
+change NO build input (docs/STATUS.md only — no
+.cpp/.hpp/CMakeLists/protocol change), so the runner verification at
+the last CODE commit `549496d277cbd7341cfd24607b19b0037a841870`
+(quoted above) covers it; no runner re-run for a docs-only delta
+(house rule). PC: `C:\rwh\pc-coherence` moved to the final pushed
+main head by the integrator (reported in the integration report);
+`C:\rwh\build` left as-is (the deploy task rebuilds/packages);
+evidence logs left (`C:\rwh\enc_gate_v3_integ.log`); the running
+production host (PID 10608, image
+`C:\rwh\release\659e81ff…\rwh-host.exe`) + release dirs + firewall
+rules COMPLETELY untouched. Pending: the deploy task (package +
+replace the running rwh-host.exe — separate later task) and the live
+E2E for the new image (expected host.log signatures: `capture.anchor`
+visible=true/fallback=false for the visible main, `capture.share_ok`,
+encoder adoption at 914x608 declared, video flowing; any admission
+failure now names itself via `capture.gate_rejected reason=<token>`).
+
 **2026-12-07 — HI-BOX-NO-VIDEO-FIX-V3 (H-FOUND; branch
-`agent/H-FOUND/HI-BOX-NO-VIDEO-FIX-V3`, LOCAL / UNMERGED —
-implementation + macOS tests only; the Windows runner gate, merge and
-deploy are the parent pipeline's).** The "box has no video" fix for
+`agent/H-FOUND/HI-BOX-NO-VIDEO-FIX-V3`, MERGED (FF) @
+`549496d277cbd7341cfd24607b19b0037a841870` — INTEGRATION 2026-12-07,
+see the integration record above; deploy is the NEXT task).** The "box has no video" fix for
 the live E2E at image `659e81ff`: pairing + window tracking + announce
 all PASS, but capture never starts and video never flows. DIAG-ranked
 root causes (trusted; probe + code + log evidence in the DIAG record):
@@ -156,16 +310,21 @@ compile gate on this host; the Windows runner is the compile gate at
 integration. No pre-existing flaky test hit during any run (no
 isolation reruns needed).
 
-**PC verification PENDING (integration child):** (1) the Windows
-runner clean build at the branch head — the compile gate for the
-Win32-only edits; (2) the live E2E retest on the PC — expected
+**PC verification DONE (INTEGRATION, 2026-12-07 — full evidence in
+the integration record above):** (1) the Windows runner clean build
+at the branch head — GREEN (`RWH status=build_ok`; the Win32-only
+edits compiled for the first time: h264_encoder_mf.cpp.obj +
+AppController.cpp.obj); unit-tests `100% tests passed out of 450` +
+`RWH ctest_exit=0`; selftest `passed:true`; the standalone
+encoder-gate re-run `[  PASSED  ] 6 tests.` with the software H264
+Encoder MFT adopted (`C:\rwh\enc_gate_v3_integ.log`). (2) The live
+E2E retest on the PC remains PENDING the deploy task — expected
 signatures in host.log: `capture.anchor` (visible=true, fallback=false
 for the visible main), `window.announced` carrying the main's
 geometry, `capture.share_ok`, encoder adoption at the normalized EVEN
 geometry (913x607 captured → 914x608 declared), video flowing; any
 remaining admission failure now names itself via
-`capture.gate_rejected reason=<token>` instead of silence. The branch
-is NOT merged — do not act on it from main.
+`capture.gate_rejected reason=<token>` instead of silence.
 
 **MERGED (FF) to main @ `521d9874f0ba635a6da22e339721db4e15c6cc01`**
 (HI-BOX-ENCODER-SYNC-FALLBACK integration — INTEGRATION, 2026-12-07):
