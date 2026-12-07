@@ -21,6 +21,16 @@
 //    the MFT is released. Measured: releasing a started NVIDIA MFT
 //    without that teardown kills the process (0xC0000409, driver
 //    fault); with it the same sequence survives (probe exit 0).
+//  * HI-BOX-ENCODER-SYNC-FALLBACK (2026-12-07): the in-box software
+//    "H264 Encoder MFT" (mfh264enc.dll) is a SYNC transform — QI for
+//    IMFMediaEventGenerator answers E_NOINTERFACE (0x80004002) even
+//    though negotiation fully succeeds. It is now adopted and driven
+//    via synchronous ProcessInput/ProcessOutput polling (probe-
+//    verified: 47 outputs / 30574 bytes / valid Annex-B IDR+SPS+PPS
+//    first AU, in session 0 AND interactive); its smoke burst is 24
+//    frames because it buffers ~18 inputs of lookahead before the
+//    first output. The async event-model path for the hardware MFTs
+//    is unchanged.
 //  * Output layout (pinned to the merged client decode pipeline,
 //    remote-windows-client/Sources/RemoteWindowsApp/Video/VideoPipeline.swift:
 //    10-16, 131-166, 226, 277-282): annex-B access unit per EncodedFrame;
@@ -81,6 +91,20 @@ constexpr HRESULT kMfNotAccepting = static_cast<HRESULT>(0xC00D36B5);
 // MFT HRESULT (MF_E_NOTFOUND was removed from mferror.h in SDK 26100;
 // MF_E_NOT_FOUND 0xC00D36D5 is a different, unrelated status).
 constexpr HRESULT kNoSample = static_cast<HRESULT>(0x00E00001);
+
+// MF_E_TRANSFORM_NEED_MORE_INPUT (0xC00D6D72): a SYNC software encoder
+// with input lookahead answers ProcessOutput with this while it buffers
+// inputs before its first output — keep polling, NOT an error
+// (probe-verified on the dev PC 2026-12-07, C:\rwh\mf_probe.cpp
+// drain_sync: 47 outputs / 30574 bytes / valid Annex-B IDR+SPS+PPS
+// first AU). Hardcoded like kMfNotAccepting (SDK constant churn; the
+// probe hardcodes it too).
+constexpr HRESULT kMfNeedMoreInput = static_cast<HRESULT>(0xC00D6D72);
+
+// Internal sentinel (same convention as kNoSample — NOT an MFT
+// HRESULT): the sync drain gave up after repeated hard ProcessOutput
+// results (the probe's drain_sync fails<5 cap).
+constexpr HRESULT kSyncDrainFailed = static_cast<HRESULT>(0x00E00002);
 
 DWORD now_ms() {
   return static_cast<DWORD>(
@@ -287,6 +311,57 @@ HRESULT pull_one_output(IMFTransform* t, IMFMediaEventGenerator* gen,
     ev->Release();
   }
   return kNoSample;  // bounded timeout, no sample
+}
+
+// HI-BOX-ENCODER-SYNC-FALLBACK: synchronous single-output poll for
+// SYNC MFTs (the in-box software "H264 Encoder MFT" — no event model;
+// QI(IMFMediaEventGenerator) = E_NOINTERFACE). Mirrors the probe's
+// VERIFIED drain_sync (C:\rwh\mf_probe.cpp, dev PC 2026-12-07):
+//   S_OK + sample   -> *out_sample set (caller releases)
+//   deadline hit    -> kMfNeedMoreInput (keep polling; the software
+//                      encoder buffers ~18 inputs of lookahead before
+//                      its first output)
+//   5 hard results  -> kSyncDrainFailed (S_OK with a NULL sample
+//                      counts as hard, exactly as the probe's
+//                      drain_sync did; NEED_MORE_INPUT never does).
+//                      Like kNoSample this is NOT a FAILED() HRESULT
+//                      — callers must check for it explicitly.
+// Note: the async path's "re-calling ProcessOutput in the NO_SAMPLE
+// state corrupts the MFT" warning does NOT apply here — the probe
+// polled the sync MFT with exactly this loop and produced 47 valid
+// outputs. All waits bounded by deadline_ms; the caller owns the
+// outer bound.
+HRESULT pull_one_output_sync(IMFTransform* t, DWORD deadline_ms,
+                             IMFSample** out_sample) {
+  *out_sample = nullptr;
+  int fails = 0;  // hard results since the last output (probe: <5 cap)
+  while (now_ms() < deadline_ms && fails < 5) {
+    IMFSample* os = nullptr;
+    if (FAILED(MFCreateSample(&os))) return E_OUTOFMEMORY;
+    IMFMediaBuffer* ob = nullptr;
+    if (FAILED(MFCreateMemoryBuffer(8 * 1024 * 1024, &ob))) {
+      os->Release();
+      return E_OUTOFMEMORY;
+    }
+    os->AddBuffer(ob);
+    ob->Release();
+    MFT_OUTPUT_DATA_BUFFER odb;
+    memset(&odb, 0, sizeof(odb));
+    odb.dwStreamID = 0;
+    odb.pSample = os;
+    DWORD ost = 0;
+    const HRESULT ho = t->ProcessOutput(0, 1, &odb, &ost);
+    if (SUCCEEDED(ho) && odb.pSample) {
+      IMFSample* rs = odb.pSample;
+      if (rs != os) os->Release();  // defensive (AddBuffer takes ownership)
+      *out_sample = rs;
+      return S_OK;
+    }
+    os->Release();  // S_OK + NO_SAMPLE: keep polling (bounded)
+    if (ho != kMfNeedMoreInput) ++fails;  // hard result (probe semantics)
+    Sleep(ho == kMfNeedMoreInput ? 10 : 5);  // probe's drain_sync cadence
+  }
+  return fails >= 5 ? kSyncDrainFailed : kMfNeedMoreInput;
 }
 
 // LEAK teardown for a SMOKED candidate (HI-BOX-NO-VIDEO-FIX Fix 6):
@@ -566,6 +641,7 @@ void MfH264Encoder::releaseOwned() {
   input_seqs_.clear();
   flush_pending_ = false;
   streaming_ = false;
+  sync_mft_ = false;  // HI-BOX-ENCODER-SYNC-FALLBACK: no adopted MFT
 }
 
 void MfH264Encoder::stop() {
@@ -867,13 +943,14 @@ bool MfH264Encoder::startInner(uint32_t width, uint32_t height,
     if (setupMft(order[c].act, order[c].name, width, height, fps_, &s,
                  &detail)) {
       mft_ = s.t;
-      gen_ = s.gen;
+      gen_ = s.gen;  // NULL when s.sync (sync transform, no event model)
       mft_attrs_ = s.attrs;
       // d3d12_/d3d_mgr_ are already set by setupMft (instance-shared
       // device, created once and reused across smoke + production).
       out_type_ = s.out;
       in_type_ = s.in;
-      event_sink_ = s.sink;
+      event_sink_ = s.sink;  // NULL when s.sync
+      sync_mft_ = s.sync;  // HI-BOX-ENCODER-SYNC-FALLBACK
       streaming_ = true;
       stream_fresh_ = true;  // first client frame -> first IDR
       attempts.push_back({label, true, ""});
@@ -1227,34 +1304,56 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
     return false;
   }
   // --- Event generator + start of stream -----------------------------
+  // HI-BOX-ENCODER-SYNC-FALLBACK: E_NOINTERFACE here means the MFT is
+  // a SYNC transform, NOT a broken candidate. The in-box software
+  // "H264 Encoder MFT" (mfh264enc.dll, CPU-only) fully negotiates both
+  // types but has no event model; the dev-PC probe (2026-12-07) drove
+  // it via synchronous ProcessInput/ProcessOutput polling and got 47
+  // outputs / 30574 bytes / a valid Annex-B IDR+SPS+PPS first AU in
+  // BOTH session 0 and interactive. The old code rejected it here
+  // ("negotiate_failed=80004002") — discarding a working encoder. Any
+  // OTHER QI failure still rejects (unchanged).
   IMFMediaEventGenerator* gen = nullptr;
   HRESULT hq = t->QueryInterface(IID_PPV_ARGS(&gen));
+  bool sync_mft = false;
   if (FAILED(hq) || !gen) {
-    fail(detail, "negotiate_failed", hq);
-    out->Release();
-    in->Release();
-    return false;
+    if (hq == E_NOINTERFACE) {
+      sync_mft = true;  // sync transform: gen stays NULL, no sink, no events
+    } else {
+      // HI-BOX-ENC-FIX (A): this is the token that fired on the dev PC for
+      // every candidate ("h264_other: negotiate_failed=80004002" =
+      // E_NOINTERFACE on the QI). Distinct from input_rejected so the
+      // start log shows WHERE negotiation died.
+      fail(detail, "negotiate_failed", hq);
+      out->Release();
+      in->Release();
+      return false;
+    }
   }
 
-  EventSink* sink = new EventSink();  // ref 1 (ours); the MFT takes its own
-  if (FAILED(gen->BeginGetEvent(sink, nullptr))) {
-    sink->Release();
-    // HI-BOX-ENC-FIX (A): distinct token (was "negotiate_failed" — the
-    // log could not say the event subscription itself failed).
-    fail(detail, "begin_get_event", E_FAIL);
-    gen->Release();
-    out->Release();
-    in->Release();
-    return false;
+  EventSink* sink = nullptr;  // NULL for a sync MFT (no event model)
+  if (!sync_mft) {
+    sink = new EventSink();  // ref 1 (ours); the MFT takes its own
+    if (FAILED(gen->BeginGetEvent(sink, nullptr))) {
+      sink->Release();
+      // HI-BOX-ENC-FIX (A): distinct token (was "negotiate_failed" — the
+      // log could not say the event subscription itself failed).
+      fail(detail, "begin_get_event", E_FAIL);
+      gen->Release();
+      out->Release();
+      in->Release();
+      return false;
+    }
   }
   HRESULT hsos = t->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
   if (FAILED(hsos)) {
-    sink->Release();
-    // HI-BOX-ENC-FIX (A): distinct token (was "negotiate_failed"). This
-    // is the QSV failure mode measured on the dev PC (START_OF_STREAM
-    // fails / dead NO_SAMPLE state) — the detail now names the call.
+    // HI-BOX-ENC-FIX (A): release sink/gen BEFORE fail() — fail()
+    // releases attrs + t, and a sync MFT may touch its input attrs
+    // during ProcessMessage; releasing t first was use-after-free.
+    // (Both are NULL on the sync path — guarded, same order.)
+    if (sink) sink->Release();
     fail(detail, "start_of_stream", hsos);
-    gen->Release();
+    if (gen) gen->Release();
     out->Release();
     in->Release();
     return false;
@@ -1265,12 +1364,13 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   // releaseOwned — s->mgr/s->dev12 stay null so releaseSetup does not
   // touch them.
   s->t = t;
-  s->gen = gen;
+  s->gen = gen;  // NULL when sync_mft
   s->attrs = attrs;
   s->out = out;
   s->in = in;
-  s->sink = sink;
+  s->sink = sink;  // NULL when sync_mft
   s->started = true;
+  s->sync = sync_mft;
   return true;
 }
 
@@ -1334,8 +1434,9 @@ bool MfH264Encoder::tryCandidate(IMFActivate* act, const std::string& name,
   MftSetup s = {};
   if (!setupMft(act, name, w, h, fps, &s, detail)) return false;
   auto* t = s.t;
-  auto* gen = s.gen;
-  auto* sink = s.sink;
+  auto* gen = s.gen;    // NULL for a SYNC MFT (no event model)
+  auto* sink = s.sink;  // NULL for a SYNC MFT
+  const bool sync = s.sync;  // HI-BOX-ENCODER-SYNC-FALLBACK
 
   // The first output pulled anywhere (feed back-pressure or the pull
   // loop below) must be the stream-start AU: SPS + PPS + IDR.
@@ -1354,11 +1455,19 @@ bool MfH264Encoder::tryCandidate(IMFActivate* act, const std::string& name,
     o->Release();
   };
 
-  // --- Feed 8 frames (the measured accept limit / healthy burst) -----
+  // --- Feed the measured healthy burst -------------------------------
+  // 8 frames for async candidates (the measured accept limit /
+  // probe7e burst); 24 for SYNC candidates — the software MFT buffers
+  // ~18 inputs of lookahead before its first output (probe-verified
+  // 2026-12-07), so the 8-frame async burst yields ZERO output from it
+  // and the candidate is wrongly rejected. NOTACCEPTING at depth ~18
+  // is normal for the sync MFT and is cleared by drain + retry, same
+  // as the async path below.
+  const DWORD feed_count = sync ? 24 : 8;
   const DWORD plane = w * h;
   const DWORD cb = plane + plane / 2;
   std::vector<uint8_t> nv12(cb);
-  for (DWORD f = 0; f < 8; f++) {
+  for (DWORD f = 0; f < feed_count; f++) {
     for (DWORD y = 0; y < h; y++) {
       for (DWORD x = 0; x < w; x++) {
         nv12[y * w + x] = static_cast<uint8_t>((x + y + f * 32) & 0xFF);
@@ -1377,12 +1486,18 @@ bool MfH264Encoder::tryCandidate(IMFActivate* act, const std::string& name,
     HRESULT hp = t->ProcessInput(0, sp, 0);
     if (hp == kMfNotAccepting) {
       // Queue full: pump until the MFT frees room (bounded — absorbs
-      // the cold start), then retry.
+      // the cold start), then retry. Sync MFTs drain via direct
+      // ProcessOutput polling (the probe's feed loop did exactly this
+      // on NOTACCEPTING: drain + retry).
       const DWORD d = now_ms() + 8000;
       bool fed = false;
       while (now_ms() < d && !fed) {
         IMFSample* o = nullptr;
-        (void)pull_one_output(t, gen, sink, now_ms() + 50, &o);
+        if (sync) {
+          (void)pull_one_output_sync(t, now_ms() + 50, &o);
+        } else {
+          (void)pull_one_output(t, gen, sink, now_ms() + 50, &o);
+        }
         if (o) consume(o);
         if (SUCCEEDED(t->ProcessInput(0, sp, 0))) fed = true;
       }
@@ -1409,13 +1524,22 @@ bool MfH264Encoder::tryCandidate(IMFActivate* act, const std::string& name,
   }
 
   // --- Pull up to 8 outputs (the measured 1:1 pattern) ---------------
+  // Sync candidates poll ProcessOutput directly (the probe's
+  // drain_sync); NEED_MORE_INPUT is the lookahead signal — keep
+  // polling until the deadline, never a rejection.
   int got = 0;
   const DWORD deadline = now_ms() + 20000;
   while (got < 8 && now_ms() < deadline) {
     IMFSample* o = nullptr;
-    HRESULT hr = pull_one_output(t, gen, sink, now_ms() + 100, &o);
-    if (hr == kNoSample) continue;  // no sample yet; bounded by deadline
-    if (FAILED(hr)) {
+    HRESULT hr = sync ? pull_one_output_sync(t, now_ms() + 200, &o)
+                      : pull_one_output(t, gen, sink, now_ms() + 100, &o);
+    if (hr == kNoSample || (sync && hr == kMfNeedMoreInput)) {
+      continue;  // no sample yet; bounded by deadline
+    }
+    // kSyncDrainFailed is NOT a FAILED() HRESULT (sentinel convention,
+    // like kNoSample) — it must be checked explicitly here or it would
+    // fall through to consume(nullptr).
+    if (FAILED(hr) || (sync && hr == kSyncDrainFailed)) {
       leakSetup(&s);
       *detail = saw_first ? "smoke_pull_error" : "no_output_in_smoke";
       return false;
@@ -1458,6 +1582,38 @@ void MfH264Encoder::markMftAbort() {
 }
 
 void MfH264Encoder::pumpUntil(uint32_t timeout_ms) {
+  // HI-BOX-ENCODER-SYNC-FALLBACK: sync branch — no event generator
+  // exists, so poll ProcessOutput directly on the calling thread (the
+  // probe-verified sync pattern, C:\rwh\mf_probe.cpp drain_sync).
+  // NEED_MORE_INPUT (lookahead) and hard results simply keep polling
+  // until the deadline; a persistently failing MFT goes silent (the
+  // documented in-box envelope) — the adoption-time smoke is the
+  // rejection point for dead candidates and the app layer owns stream
+  // re-establish, so this branch never marks dead_ on its own.
+  if (sync_mft_) {
+    if (!mft_ || dead_) return;
+    const DWORD sync_deadline = now_ms() + timeout_ms;
+    while (now_ms() < sync_deadline && !dead_) {
+      IMFSample* o = nullptr;
+      const HRESULT hr = pull_one_output_sync(mft_, now_ms() + 50, &o);
+      if (hr == S_OK && o) {
+        try {
+          deliverOutput(o);
+        } catch (...) {
+          // Same containment as the async pump below: a MFT C++
+          // exception unwinding across the COM boundary here would
+          // std::terminate the process.
+          o->Release();
+          markMftAbort();
+          return;
+        }
+        o->Release();
+        continue;
+      }
+      if (o) o->Release();  // defensive: helpers return a sample only on S_OK
+    }
+    return;
+  }
   // Caller-driven event pump: the ONLY way the MFT's outputs reach the
   // sink. The backend owns NO thread — the caller drives this from the
   // session worker thread. Pumps (dispatches) events until now_ms()
@@ -1667,6 +1823,23 @@ void MfH264Encoder::requestKeyframe() {
     // PC): an empty COMMAND_FLUSH right after START_OF_STREAM leaves
     // the Microsoft AVC DX12 encoder producing no output at all.
     if (stream_fresh_) return;
+    if (sync_mft_) {
+      // HI-BOX-ENCODER-SYNC-FALLBACK: a sync transform processes
+      // COMMAND_FLUSH inline — there is no DrainComplete EVENT to wait
+      // for, so the async wait below would stall the full 2 s and
+      // clear the flag anyway. Send the flush (best effort: an MFT
+      // that does not support it answers a failed HRESULT, ignored),
+      // then apply the same state transition the async DrainComplete
+      // handler applies (dispatchEvent): in-flight inputs were
+      // discarded, the next output is a fresh-stream IDR.
+      (void)mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+      EnterCriticalSection(&q_cs_);
+      input_seqs_.clear();
+      LeaveCriticalSection(&q_cs_);
+      stream_fresh_ = true;
+      last_output_ms_ = now_ms();  // restart the wedge timer
+      return;
+    }
     // Data in flight: MFT_MESSAGE_COMMAND_FLUSH (verified mftransform.h
     // SDK 26100) discards encoder state; the NEXT encoded output starts
     // a new stream -> IDR with fresh in-band SPS/PPS. The client's

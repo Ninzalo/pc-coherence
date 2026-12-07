@@ -37,14 +37,28 @@ struct IMFMediaEvent;
 // MEASURED against SDK 10.0.26100 on the dev PC (RTX 5080 + Intel iGPU,
 // Win11 26H2; session-context dependence recorded in docs/STATUS.md):
 //
-// * The in-box H.264 encoder MFTs are ASYNC: they require
+// * The in-box H.264 encoder MFTs come in BOTH event-model flavors
+//   (measured on the dev PC 2026-12-07, probe C:\rwh\mf_probe.cpp):
+//   the hardware MFTs (Microsoft AVC DX12, Intel QSV) are ASYNC —
 //   MF_TRANSFORM_ASYNC_UNLOCK on their attributes plus the
 //   IMFMediaEventGenerator event model (BeginGetEvent / METransform*).
-//   Direct sync ProcessOutput polling is not a supported path.
+//   The in-box software "H264 Encoder MFT" (mfh264enc.dll, CPU-only)
+//   is a SYNC transform: its QI for IMFMediaEventGenerator answers
+//   E_NOINTERFACE (0x80004002) even though type negotiation fully
+//   succeeds. setupMft treats that answer as "sync MFT" (never a
+//   rejection) and the encoder drives it via synchronous
+//   ProcessInput/ProcessOutput polling (pull_one_output_sync /
+//   pumpUntil's sync branch): the probe produced 47 outputs / 30574
+//   bytes / a valid Annex-B IDR+SPS+PPS first access unit that way,
+//   in session 0 AND interactive. Sync candidates need a >=24-frame
+//   smoke burst — the software MFT buffers ~18 inputs (lookahead)
+//   before its first output, so the 8-frame async burst yields zero
+//   output from it.
 // * Candidate selection is BY BEHAVIOR, not by registry order: start()
 //   probes each candidate on a FRESH, disposable MFT (activation,
-//   negotiation, an 8-frame throwaway smoke encode — the measured
-//   healthy burst, see tryCandidate) and selects the first one that
+//   negotiation, a throwaway smoke encode — 8 frames for async
+//   candidates, 24 for sync ones, the measured healthy bursts, see
+//   tryCandidate) and selects the first one that
 //   actually PRODUCES output in this process/session. The throwaway
 //   MFT is LEAKED, never released (HI-BOX-NO-VIDEO-FIX Fix 6: the
 //   measured second-instance fault requires a previously RELEASED
@@ -149,8 +163,17 @@ struct MftSetup {
   struct ID3D12Device* dev12 = nullptr;  // "Microsoft AVC" (DX12) only
   struct IMFMediaType* out = nullptr;
   struct IMFMediaType* in = nullptr;
-  EventSink* sink = nullptr;  // ref 1 (ours) + 1 (MFT's)
+  EventSink* sink = nullptr;  // ref 1 (ours) + 1 (MFT's); NULL for a
+                              // SYNC MFT (no event model)
   bool started = false;  // START_OF_STREAM sent (drives the EOS teardown)
+  // HI-BOX-ENCODER-SYNC-FALLBACK: this MFT is a SYNC transform — it
+  // does not support IMFMediaEventGenerator (QI answered
+  // E_NOINTERFACE/0x80004002 after a FULLY successful negotiation;
+  // measured on the dev PC 2026-12-07 for the in-box software
+  // "H264 Encoder MFT", mfh264enc.dll). gen/sink stay NULL; the MFT
+  // is driven by synchronous ProcessInput/ProcessOutput polling
+  // (pull_one_output_sync / pumpUntil's sync branch).
+  bool sync = false;
 };
 
 // Media Foundation H.264 encoder implementing core::IVideoEncoder.
@@ -170,13 +193,16 @@ class MfH264Encoder final : public core::IVideoEncoder {
   void requestKeyframe() override;
   void stop() override;  // idempotent; safe after a failed start
 
-  // Caller-driven event pump: the ONLY way the MFT's outputs reach the
+  // Caller-driven pump: the ONLY way the MFT's outputs reach the
   // sink. The backend owns NO thread (RW-H-013 lesson) — the session
   // worker thread calls this to dispatch MFT events (outputs, flush
-  // DrainComplete, MEError). `timeout_ms` is a RELATIVE bound: it pumps
-  // for at most that long. encodeFrame/requestKeyframe/stop pump
-  // internally; the test and the app-layer capture worker pump during
-  // their waits. Safe to call any time (no-op when not started/dead).
+  // DrainComplete, MEError) for async candidates, or to poll
+  // ProcessOutput directly for SYNC candidates (HI-BOX-ENCODER-
+  // SYNC-FALLBACK: no event model exists there). `timeout_ms` is a
+  // RELATIVE bound: it pumps for at most that long.
+  // encodeFrame/requestKeyframe/stop pump internally; the test and the
+  // app-layer capture worker pump during their waits. Safe to call any
+  // time (no-op when not started/dead).
   void pumpUntil(uint32_t timeout_ms);
 
   // Enumerate the in-box H.264 encoder MFTs and report what this
@@ -216,13 +242,15 @@ class MfH264Encoder final : public core::IVideoEncoder {
   void releaseSetup(MftSetup* s);
 
   // Throwaway candidate verification (HI-BOX-NO-VIDEO-FIX Fix 6 —
-  // re-wired into startInner for every non-MS-AVC candidate): 8-frame
-  // burst into a FRESH, disposable MFT, verify the first AU is the
-  // stream-start IDR + in-band SPS/PPS, then END_OF_STREAM + bounded
-  // drain + LEAK (never released — the measured second-instance fault
-  // requires a previously RELEASED predecessor; see leakSetup). A
-  // candidate that fails the smoke is rejected (start_detail_ token)
-  // and the next fallback is tried. The candidate MFT is never adopted
+  // re-wired into startInner for every non-MS-AVC candidate): burst
+  // into a FRESH, disposable MFT (8 frames for async candidates; 24
+  // for SYNC candidates — the software MFT buffers ~18 inputs of
+  // lookahead before its first output, measured 2026-12-07), verify
+  // the first AU is the stream-start IDR + in-band SPS/PPS, then
+  // END_OF_STREAM + bounded drain + LEAK (never released — the
+  // measured second-instance fault requires a previously RELEASED
+  // predecessor; see leakSetup). A candidate that fails the smoke is
+  // rejected (start_detail_ token) and the next fallback is tried. The candidate MFT is never adopted
   // (startInner adopts a separate fresh instance) — no
   // retained/dropped smoke frames. See the probe7e measurement in the
   // .cpp for the full measured envelope.
@@ -253,13 +281,21 @@ class MfH264Encoder final : public core::IVideoEncoder {
 
   // MFT plumbing (owned by this object; released by releaseOwned()).
   IMFTransform* mft_ = nullptr;
-  IMFMediaEventGenerator* gen_ = nullptr;  // QI'd from mft_
+  IMFMediaEventGenerator* gen_ = nullptr;  // QI'd from mft_; NULL when
+                                           // sync_mft_ (sync transform)
   IMFAttributes* mft_attrs_ = nullptr;
   IMFDXGIDeviceManager* d3d_mgr_ = nullptr;
   ID3D12Device* d3d12_ = nullptr;  // "Microsoft AVC" (DX12) candidate only
   IMFMediaType* out_type_ = nullptr;
   IMFMediaType* in_type_ = nullptr;
-  EventSink* event_sink_ = nullptr;  // ref 1 (ours) + 1 (MFT's)
+  EventSink* event_sink_ = nullptr;  // ref 1 (ours) + 1 (MFT's); NULL
+                                     // when sync_mft_ (sync transform)
+  // HI-BOX-ENCODER-SYNC-FALLBACK: the adopted MFT is a SYNC transform
+  // (the in-box software "H264 Encoder MFT"): gen_/event_sink_ are
+  // NULL and outputs are pulled by direct ProcessOutput polling
+  // (pumpUntil's sync branch) instead of the event model. Set at
+  // adoption (startInner); cleared by releaseOwned().
+  bool sync_mft_ = false;
   // CALLER-DRIVEN (RW-H-013 lesson + 2026-11-28 incident fix): the
   // backend owns NO thread. All MFT calls run on the calling thread
   // (the per-session capture worker); delivery does not depend on a

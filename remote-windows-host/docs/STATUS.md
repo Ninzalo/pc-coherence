@@ -13,6 +13,97 @@ below remain the historical record. LIVE E2E for the current image is
 PENDING — see the pointer at the end of this section (no live
 behavior is claimed verified here).
 
+**2026-12-07 — HI-BOX-ENCODER-SYNC-FALLBACK (H-FOUND; branch
+`agent/H-FOUND/HI-BOX-ENCODER-SYNC-FALLBACK`, LOCAL / UNMERGED —
+implementation + macOS gates only; the Win32 encoder gate is NOT RUN
+on macOS — win32_h264_encoder_test is WIN32-only in
+tests/CMakeLists.txt and never compiles here — and the real gate
+verification is the PC build, the parent pipeline's).** Root cause of
+the encoder gate's deterministic failure on the target PC (verbatim:
+`avc_dx12: negotiate_failed=80004005; qsv: smoke_queue_full; qsv:
+smoke_queue_full; h264_other: negotiate_failed=80004002`) PROVEN by
+an on-PC minimal Media Foundation probe (`C:\rwh\mf_probe.cpp`,
+sha256 `7f26bd0b…`) to be a CODE BUG in win32/video/h264_encoder_mf,
+not an OS defect: (1) the in-box software "H264 Encoder MFT"
+(mfh264enc.dll, CPU-only) is a SYNC transform —
+`QueryInterface(IID_PPV_ARGS(&gen))` for IMFMediaEventGenerator
+answers E_NOINTERFACE (0x80004002) even though type negotiation
+FULLY succeeds (probe: SetOutputType = SetInputType = S_OK) — and
+setupMft unconditionally rejected the candidate on that answer,
+discarding a working encoder; the probe then drove the SAME MFT via
+the sync path (ProcessInput + ProcessOutput polling, 0xC00D6D72
+MF_E_TRANSFORM_NEED_MORE_INPUT = keep polling, 0xC00D36B5
+MF_E_NOTACCEPTING = queue-full-cleared-by-drain+retry) and produced
+47 output samples / 30574 bytes / a valid Annex-B IDR+SPS+PPS first
+access unit — in BOTH session 0 and interactive, with and without
+MFStartup; (2) the behavior smoke fed exactly 8 frames but the
+software MFT buffers ~18 inputs of lookahead before its FIRST output
+(NOTACCEPTING at queue depth ~18 is normal, cleared by drain+retry),
+so even with a sync path an 8-frame burst yields zero output. NOT
+bugs, left as-is: Microsoft AVC DX12 refuses ALL output-type
+negotiation in headless session 0 (even its own raw advertised
+template → MF_E_ATTRIBUTENOTFOUND 0xC00D36E6) but works
+interactively with host-identical calls — a session-context artifact
+of the in-box DX12 MFTs with no working session-0 call pattern to
+fix; Intel QSV is genuinely dead at runtime/driver level in BOTH
+sessions (the existing smoke rejection is CORRECT).
+
+- **The fix (win32/video/h264_encoder_mf.cpp/.hpp).** (a) setupMft:
+  QI(IMFMediaEventGenerator) == E_NOINTERFACE now means "this is a
+  SYNC MFT" (new `MftSetup::sync` flag; gen/sink stay NULL) instead
+  of rejecting — any OTHER QI failure still rejects with the same
+  `negotiate_failed=<hex>` token; START_OF_STREAM is still sent on
+  both paths (the probe did). (b) New `pull_one_output_sync()`
+  mirrors the probe's VERIFIED drain_sync (S_OK+sample → output;
+  0xC00D6D72 → Sleep(10) keep polling; 5 hard results incl.
+  S_OK+NO_SAMPLE → give up, probe semantics; internal sentinel
+  `kSyncDrainFailed` 0x00E00002, NOT a FAILED() HRESULT — checked
+  explicitly, like kNoSample). (c) tryCandidate: sync candidates
+  feed 24 frames (async candidates keep the measured 8-frame probe7e
+  burst UNCHANGED) with sync drain+retry on NOTACCEPTING, then
+  sync-polled output pulls (20 s bound); first-AU IDR+SPS+PPS
+  validation and the leak-on-throwaway teardown (Fix 6) are shared.
+  (d) Production path: new `sync_mft_` member set at adoption
+  (startInner) and cleared by releaseOwned(); pumpUntil gains a sync
+  branch (direct ProcessOutput polling → deliverOutput, exception-
+  contained like the async pump; never marks dead_ on its own — the
+  adoption smoke is the rejection point and the app layer owns stream
+  re-establish); requestKeyframe sends COMMAND_FLUSH inline (a sync
+  transform processes it synchronously — no DrainComplete event
+  exists, so the async 2 s wait would stall for nothing) and applies
+  the same state transition the async DrainComplete handler applies
+  (input_seqs_.clear(), stream_fresh_=true, wedge-timer restart).
+  Candidate preference order is UNCHANGED (hardware DX12/QSV still
+  preferred when they work; the software encoder is the fallback).
+  COM discipline preserved: the smoke set is still LEAKED (Fix 6),
+  stop() still wedge-leaks, no new release sites, all waits
+  deadline-bounded. Protocol UNCHANGED (schema 0.2.0; no client-tree
+  changes; no new user-facing text).
+- **Gates.** macOS host: cmake build + ctest — see this commit's
+  report for the counts; macOS client: swift build/test GREEN.
+  **Win32 encoder gate: NOT RUN on macOS** (never reported as PASS
+  here). PC verification PENDING (parent pipeline): build the branch
+  on the dev PC and run win32_h264_encoder_test.exe — expected on
+  the headless-session-0 PC: MS-AVC DX12 still rejected
+  (negotiate_failed=80004005, session artifact), QSV still rejected
+  (smoke_queue_full / dead), and "H264 Encoder MFT" now passes the
+  24-frame sync smoke and is adopted as the fallback encoder.
+- **Known interaction to watch at the PC gate (test-side, out of
+  this task's scope).** The gate test's own feedBurst is 8 frames —
+  below the software MFT's ~18-input lookahead. With the sync
+  fallback adopted in headless session 0, tests 2/3/4
+  (EncodeSyntheticFrames / ReconfigureSizeMidStream /
+  OnDemandKeyframe) feed 8 frames, all are accepted, but ZERO outputs
+  arrive within their 30 s waits; isDeadEncoder returns false
+  (accepted==want, not dead, no errors), so the bounded-wait
+  ASSERTs decide → expect FAIL unless the test's burst is made
+  sync-aware (feed ≥24 / feed-until-first-output) in a follow-up.
+  Test 1 (CandidateSurveyReportsMeasurement), test 5
+  (CleanShutdownWithPendingFrames — its wait result is not asserted)
+  and PacedZeroGeometryStartCarriesDetail pass either way. The
+  encoder-side smoke is fixed here; the test-side burst is the
+  follow-up's call.
+
 **2026-12-06 — HI-BOX-NO-VIDEO-FIX-V2 (H-FOUND; branch
 `agent/H-FOUND/HI-BOX-NO-VIDEO-FIX-V2`, LOCAL / UNMERGED —
 implementation + macOS tests only; the Windows runner gate, merge and
