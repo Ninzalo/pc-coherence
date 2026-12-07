@@ -455,16 +455,29 @@ TEST(WgcCapture, HermeticConsentGatedPipeline) {
 // loop does) so the cadence's invalidations are painted by the window
 // owner — the production contract (the owner paints on ITS pump).
 //
-// Proves the cadence end to end:
-//   * frame_requests > 0  — the cadence thread ran (ticks fired)
-//   * frames_arrived > 1  — WGC delivered MORE than the initial
-//                           composite (cadence-driven frames flowed)
-//   * the pipeline carried them (manager metrics + encoder fake + sink)
+// Proves the cadence end to end in TWO PHASES (the PC RED run of
+// 2026-12-07 showed why a plain arrived>=N check is NOT enough: window
+// creation itself produces several WGC frames — the creation
+// InvalidateRect, ShowWindow and MoveWindow each trigger a WM_PAINT and
+// TestWndProc cycles its shade per paint — so the arrival count clears a
+// plain threshold even with a DEAD cadence: measured with the PRE-FIX
+// flags, arrived=5 over frame_req=2 ticks in 290 ms, ALL of it creation
+// churn):
+//   * Phase 1 (settle): pump until the first frame arrives, then keep
+//     pumping so the creation churn ends; the arrival count at the end
+//     of settle is the BASELINE.
+//   * Phase 2 (measure): pump until arrived grows >= 10 beyond the
+//     baseline (a working 30 Hz cadence reaches that in ~0.4 s; a dead
+//     one never grows) or the measurement window expires.
+//   * frame_requests delta > 0 over the window — the cadence ticked.
+//   * the pipeline carried the frames (manager metrics + encoder fake
+//     + sink agree).
 //
-// Pre-fix (flags without RDW_INVALIDATE) this test FAILS at the V4
-// assertions: frame_req grows but arrived stays at 1 (the DIAG
-// signature). Headless session (session 0): WGC delivers no frames —
-// the test GTEST_SKIPs exactly like the hermetic test above (run
+// Pre-fix (flags without RDW_INVALIDATE) this test FAILS in Phase 2:
+// frame_req grows but arrived stays frozen at the churn baseline (the
+// DIAG signature: 47,003 ticks -> 1 frame). Headless session (session
+// 0): WGC delivers no frames at all — the test GTEST_SKIPs exactly like
+// the hermetic test above (run
 // interactive via schtasks to verify). Consent gate: same typed skip.
 TEST(WgcCaptureCadence, ProductionCadenceDrivesFrames) {
   winrt::init_apartment(winrt::apartment_type::multi_threaded);
@@ -523,16 +536,20 @@ TEST(WgcCaptureCadence, ProductionCadenceDrivesFrames) {
   ASSERT_EQ(mgr.stateOf(kTestId4), core::CaptureSessionState::Running);
   ASSERT_EQ(source.surfaceCount(), 1u);
 
-  // Bounded wait WITH a message pump and NO test-driven repaint: the
-  // only redraw source is the adapter's cadence thread. The pump is the
-  // owner-paints-on-pump contract (the async invalidation posts
-  // WM_PAINT to THIS thread's queue; TestWndProc paints the cycling
-  // shade). >=3 arrived frames proves cadence-driven delivery (the
-  // initial composite alone is 1).
-  bool got_frames = false;
-  const auto frame_deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(kFrameTimeoutMs);
-  while (!got_frames) {
+  // ---- Phase 1: settle ------------------------------------------------
+  // Pump (the owner-paints-on-pump contract: the async invalidation
+  // posts WM_PAINT to THIS thread's queue; TestWndProc paints the
+  // cycling shade) until the first WGC frame arrives, then keep pumping
+  // for kSettleMs so window-creation churn (creation InvalidateRect,
+  // ShowWindow, MoveWindow) ends. The arrival count at the end of
+  // settle is the BASELINE: everything past it can only come from the
+  // cadence thread — the test NEVER repaints the window itself.
+  constexpr int64_t kFirstFrameMs = 5000;     // first composite: ~25 ms measured
+  constexpr int64_t kSettleMs = 1500;         // creation-churn tail
+  constexpr int64_t kMeasureMs = 6000;        // Phase 2 window
+  constexpr uint64_t kCadenceMinGrowth = 10;  // 30 Hz -> ~0.4 s to reach
+
+  const auto pump_once = [] {
     MSG msg;
     while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
       if (msg.message != WM_QUIT) {
@@ -540,66 +557,121 @@ TEST(WgcCaptureCadence, ProductionCadenceDrivesFrames) {
         ::DispatchMessageW(&msg);
       }
     }
-    win32::WgcCaptureSource::FrameStats fs{};
-    got_frames = source.frameStats(kTestId4, fs) && fs.frames_arrived >= 3;
-    if (got_frames) break;
-    if (std::chrono::steady_clock::now() >= frame_deadline) break;
+  };
+
+  win32::WgcCaptureSource::FrameStats fs{};
+  bool have_stats = false;
+  const auto first_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(kFirstFrameMs);
+  while (true) {
+    pump_once();
+    have_stats = source.frameStats(kTestId4, fs);
+    if (have_stats && fs.frames_arrived >= 1) break;
+    if (std::chrono::steady_clock::now() >= first_deadline) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const auto settle_end =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(kSettleMs);
+  while (std::chrono::steady_clock::now() < settle_end) {
+    pump_once();
+    source.frameStats(kTestId4, fs);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const uint64_t baseline_arrived = have_stats ? fs.frames_arrived : 0;
+  const uint64_t baseline_req = have_stats ? fs.frame_requests : 0;
+
+  // No-delivery discriminator (typed skip, the hermetic test's
+  // contract): session 0 (headless) delivers NO WGC frames at all —
+  // arrived stays 0. An interactive session with zero arrivals is
+  // "capture not delivering in this context" — also a skip. But an
+  // interactive session whose cadence NEVER TICKED (frame_req=0) is a
+  // wiring defect and MUST FAIL.
+  DWORD sid = 0;
+  ::ProcessIdToSessionId(::GetCurrentProcessId(), &sid);
+  const bool interactive = (sid != 0);
+  if (!have_stats || fs.frames_arrived == 0) {
+    if (g_diag) PrintDiagTable(source, mgr, factory, sink, kTestId4);
+    mgr.unshareWindow(kTestId4);
+    EXPECT_EQ(source.surfaceCount(), 0u);
+    ::DestroyWindow(hwnd);
+    if (interactive && have_stats && fs.frame_requests == 0) {
+      FAIL() << "cadence thread never started (frame_requests=0 after "
+             << kFirstFrameMs << " ms, interactive session " << sid
+             << ") — the fps resolver / surface-request wiring is broken.";
+    }
+    GTEST_SKIP() << "no WGC frames arrived at all (frame_req="
+                 << (have_stats ? fs.frame_requests : 0) << ", session "
+                 << sid << ") — headless session (no desktop; WGC delivers "
+                    "none) or the capture is not delivering; "
+                    "live-cadence assertions NOT RUN in this context. "
+                    "Run interactive (schtasks) to verify.";
+  }
+
+  // ---- Phase 2: measure -----------------------------------------------
+  // Pump until arrived grows >= kCadenceMinGrowth beyond the settle
+  // baseline or the measurement window expires. The ONLY redraw source
+  // is the cadence thread (the test never repaints), so growth is
+  // cadence-driven delivery — creation churn cannot fake it (it ended
+  // in Phase 1).
+  const auto measure_deadline = std::chrono::steady_clock::now() +
+                                std::chrono::milliseconds(kMeasureMs);
+  while (true) {
+    pump_once();
+    source.frameStats(kTestId4, fs);
+    if (fs.frames_arrived >= baseline_arrived + kCadenceMinGrowth) break;
+    if (std::chrono::steady_clock::now() >= measure_deadline) break;
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   // RW-H-011b: in diagnostic mode, print the full stage table while the
   // surface is still live (before any unshare), in both outcomes.
   if (g_diag) PrintDiagTable(source, mgr, factory, sink, kTestId4);
 
-  win32::WgcCaptureSource::FrameStats fs{};
-  const bool have_stats = source.frameStats(kTestId4, fs);
-  if (!got_frames || !have_stats) {
-    const uint64_t req = have_stats ? fs.frame_requests : 0;
-    const uint64_t arr = have_stats ? fs.frames_arrived : 0;
-    // Session discriminator: session 0 (headless) delivers NO WGC
-    // frames at all (arrived=0) — the typed SKIP below, matching the
-    // hermetic test's contract. On an INTERACTIVE desktop the initial
-    // composite always arrives (arrived>=1) and a WORKING cadence
-    // drives arrived far past 1 inside the deadline; if the cadence
-    // ticked but arrived stayed below 3, that is the V4 defect
-    // signature (47,003 ticks -> 1 frame) and the test MUST FAIL — a
-    // SKIP would hide exactly the regression this test exists to catch
-    // (the gap that let V4 ship: every other test repaints from the
-    // owner thread, so the cadence flags were never exercised).
-    DWORD sid = 0;
-    ::ProcessIdToSessionId(::GetCurrentProcessId(), &sid);
-    const bool interactive = (sid != 0);
+  const uint64_t growth = fs.frames_arrived - baseline_arrived;
+  const uint64_t req_delta = fs.frame_requests - baseline_req;
+  if (interactive && growth < kCadenceMinGrowth) {
+    // THE V4 SIGNATURE, measured: the cadence ticks (frame_req grows)
+    // but WGC delivers nothing beyond creation churn — the redraw flags
+    // never invalidate the captured window. MUST FAIL (a skip would
+    // hide exactly the regression this test exists to catch: every
+    // other test repaints from the owner thread, so the cadence flags
+    // were never exercised — the gap that let V4 ship).
     mgr.unshareWindow(kTestId4);
     EXPECT_EQ(source.surfaceCount(), 0u);
     ::DestroyWindow(hwnd);
-    if (interactive && have_stats && fs.frame_requests == 0) {
-      FAIL() << "cadence thread never started (frame_requests=0 after "
-             << kFrameTimeoutMs << " ms, interactive session " << sid
-             << ") — the fps resolver / surface-request wiring is broken.";
-    }
-    if (interactive && have_stats && fs.frames_arrived < 3) {
-      FAIL() << "PRODUCTION CADENCE DEFECT (HI-BOX-NO-VIDEO-FIX-V4): "
-             << "interactive session " << sid << ", cadence ticked "
-             << fs.frame_requests << " times but WGC delivered only "
-             << fs.frames_arrived
-             << " frame(s) (<3) — the redraw flags never invalidate the "
-                "captured window (pre-fix signature: arrived=1).";
-    }
-    GTEST_SKIP() << "fewer than 3 cadence-driven WGC frames within "
-                 << kFrameTimeoutMs << " ms (frame_req=" << req
-                 << " arrived=" << arr << ", session " << sid
-                 << ") — headless session (no desktop; WGC delivers "
-                    "none) or the capture is not delivering; "
-                    "live-capture assertions NOT RUN in this context. "
-                    "Run interactive (schtasks) to verify.";
+    FAIL() << "PRODUCTION CADENCE DEFECT (HI-BOX-NO-VIDEO-FIX-V4): "
+           << "interactive session " << sid << ", cadence ticked "
+           << fs.frame_requests << " times (delta " << req_delta
+           << " over the " << kMeasureMs << " ms measurement window) but "
+           << "WGC delivered only " << growth
+           << " frame(s) beyond the settle baseline of " << baseline_arrived
+           << " (need >=" << kCadenceMinGrowth
+           << ") — the redraw flags never invalidate the captured window "
+              "(pre-fix signature: arrived frozen after creation churn; "
+              "DIAG: 47,003 ticks -> 1 frame).";
+  }
+  if (!interactive && growth < kCadenceMinGrowth) {
+    mgr.unshareWindow(kTestId4);
+    EXPECT_EQ(source.surfaceCount(), 0u);
+    ::DestroyWindow(hwnd);
+    GTEST_SKIP() << "fewer than " << kCadenceMinGrowth
+                 << " frames beyond the settle baseline (baseline="
+                 << baseline_arrived << " growth=" << growth
+                 << " frame_req=" << fs.frame_requests << ", session " << sid
+                 << ") — headless session or the capture is not delivering; "
+                    "live-cadence assertions NOT RUN in this context. Run "
+                    "interactive (schtasks) to verify.";
   }
 
   // THE V4 ASSERTIONS: the cadence ran AND WGC delivered cadence-driven
-  // frames (more than the initial composite). Pre-fix (flags without
-  // RDW_INVALIDATE) this fails HERE: frame_req grows but arrived stays
-  // at 1 (the DIAG signature: 47,003 ticks -> 1 frame).
-  EXPECT_GT(fs.frame_requests, 0u);  // the cadence thread ticked
-  EXPECT_GT(fs.frames_arrived, 1u);  // > the initial composite
-  EXPECT_GT(fs.emitted, 1u);         // frames reached the manager
+  // frames (growth beyond the settle baseline — creation churn cannot
+  // fake it; it ended in Phase 1). Pre-fix (flags without
+  // RDW_INVALIDATE) the test never reaches here: Phase 2 FAILs with the
+  // V4 signature (DIAG: 47,003 ticks -> 1 frame).
+  EXPECT_GE(growth, kCadenceMinGrowth);  // cadence-driven delivery
+  EXPECT_GT(req_delta, 0u);              // the cadence ticked in the window
+  EXPECT_GT(fs.frame_requests, 0u);      // the cadence thread ran
+  EXPECT_GT(fs.frames_arrived, 1u);      // > the initial composite
+  EXPECT_GT(fs.emitted, 1u);             // frames reached the manager
   EXPECT_EQ(fs.handler_errors, 0u);
 
   // The pipeline carried them: manager metrics + the encoder fake +
