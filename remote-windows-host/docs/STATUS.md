@@ -1,5 +1,15 @@
 # Windows Host — STATUS
 
+> **NO-VIDEO INVESTIGATION HANDOFF (2026-12-07, image `f6b8179` / V4):**
+> end-to-end video is still NOT flowing, but the WGC-cadence root cause is FIXED
+> and PROVEN in production (`arrived=24228`, `frame_req=15821`, zero drop
+> stages). The failure has moved downstream to an environmental GPU/D3D12
+> encoder fault (`encode_failed 0x887A0005` → `0x887A0020`), a client
+> stream-state issue after video-window recreation, and a ~1.6 GB host memory
+> leak. Full root-cause chain, current state, remaining blockers, concrete next
+> steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
+> directory). Read it before touching the no-video path.
+
 ## CURRENT STATE (2026-12-05, latest version — LATEST-VERSION-FINAL docs pass)
 
 Branch `agent/DOCS/LATEST-VERSION-FINAL` — **MERGED (FF) @
