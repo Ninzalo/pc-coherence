@@ -13,6 +13,160 @@ below remain the historical record. LIVE E2E for the current image is
 PENDING — see the pointer at the end of this section (no live
 behavior is claimed verified here).
 
+**2026-12-07 — HI-BOX-NO-VIDEO-FIX-V4 (H-FOUND; branch
+`agent/H-FOUND/HI-BOX-NO-VIDEO-FIX-V4`, LOCAL / UNMERGED —
+implementation + tests + PC verification; the merge and deploy are the
+parent pipeline's).** The "box has no video" follow-up for the V3 image
+`aae58b3`: pairing, window tracking, announce, WGC capture and the
+client routing are all intact, but video never reached the client.
+DIAG-ranked root causes (probe + live-run evidence, this PC):
+RANK 1 — the PRODUCTION cadence never invalidated the captured window:
+`win32/capture/WgcCaptureSource.cpp` called
+`RedrawWindow(s.hwnd, nullptr, nullptr, RDW_UPDATENOW | RDW_ERASE)` —
+the flags OMIT `RDW_INVALIDATE`, and `RDW_UPDATENOW` only processes the
+window's EXISTING update region; a freshly painted window has an EMPTY
+update region, so no `WM_PAINT`, no content change, and WGC
+(content-change-driven) emitted nothing but the initial composite.
+Live signature: `arrived=1` over `frame_req=47003` ticks. The corrupt
+flags predate V3 (cadence block unchanged since HI-BOX-VIDEO-FIX) — NO
+production run ever produced arrived>1. The repo's own hermetic test
+repainted from the OWNING thread with `RDW_INVALIDATE|RDW_UPDATENOW|
+RDW_ALLCHILDREN` (the variant that works), which is why every test
+passed while production never flowed (all interactive tests show
+`frame_req=0` — the test windows, not the cadence, were repainted).
+Probe evidence (one WGC session, sequential phases, live charmap):
+P1 production flags -> 204 calls ALL returned TRUE, 0 frames, target
+CPU 0.0 ms/10 s; P2 `RDW_INVALIDATE|RDW_UPDATENOW|RDW_ALLCHILDREN` ->
+352 frames/10 s but the cross-thread cadence call blocked avg 5.8 ms /
+max 14.7 ms; P3 `InvalidateRect(TRUE)` -> 337 frames/10 s, avg 60 us,
+parent-only. Probe v4 (self-window, separate invalidation thread +
+owner pump = the exact production pattern): S0 baseline 0 frames/5 s;
+S1 parent-only async 204 frames/10 s (first 28 ms, ~44 us/call);
+S2 async+children 203 frames/10 s (first 26 ms, ~39 us/call,
+children repainted). RANK 2 — the encoder pump gap: outputs were
+pumped only on a subsequent feed / MF_E_NOTACCEPTING / keyframe /
+stop; the manager worker NEVER pumped when the gate was empty, so a
+sparse stream's IDR stayed inside the MFT (zero packets sent).
+RANK 3 (diagnosability) — the `encode_failed` error path did not carry
+the ProcessInput HRESULT.
+
+Fixes (branch commits, in order):
+- `0e97851` test(capture): real-cadence WGC test
+  (`WgcCaptureCadence.ProductionCadenceDrivesFrames` — wires the
+  production fps resolver/cadence and NEVER repaints the window from
+  the test) + deferred-output encoder seam test
+  (`CapturePipeline.SparseStreamDeliversViaWorkerIdlePump`) + the
+  `IVideoEncoder::pumpOutputs` default-no-op seam.
+- `3f290cd` fix(capture): cadence redraw repaired to
+  `RDW_INVALIDATE | RDW_ALLCHILDREN` — ASYNC (no `RDW_UPDATENOW`).
+  Variant chosen from the probe numbers: the async invalidation is
+  non-blocking (~39 us/call vs the sync P2's 5.8 ms avg / 14.7 ms max
+  cross-thread block, which is UNBOUNDED if the captured app does not
+  pump its message queue — a teardown hazard for the cadence join);
+  the captured app's own message loop services the posted WM_PAINT
+  (the production owner-paints-on-pump contract). `RDW_ALLCHILDREN`
+  keeps the explicit child-window guarantee at no measured cost
+  (real apps like Edge/UGREEN NAS have child controls; WGC needs the
+  composite to change). The flags policy lives in the new portable
+  `core/cadence_redraw.hpp` (house pattern, cf. `encoder_geometry.hpp`)
+  with 5 Mac-runnable policy tests; the Win32 call site static_asserts
+  the constants against the SDK macros. The factually wrong
+  "synchronous invalidate + redraw" comment is replaced.
+- `a0fac68` fix(capture): bounded idle pump — the manager worker's cv
+  wait becomes `wait_for(250 ms)` (predicate UNCHANGED:
+  stop_worker || keyframe_pending || gate.depth()>0) and the empty-gate
+  path calls `encoder->pumpOutputs(50 ms)` before continuing (skipped
+  while stopping, so teardown join waits at most one budget). The
+  worker remains the SOLE encoder thread (HI-BOX-ENCODE-CRASH-FIX
+  invariant); the pump is a pure pump-without-feed executed only after
+  `encodeFrame` returned — "pull while feeding" (SEH 0xc0000005,
+  measured 2026-11-28) is NOT reintroduced.
+  `PacedMfH264Encoder::pumpOutputs` forwards to the inner MFT's
+  `pumpUntil` (the same call the in-flight drain and the
+  MF_E_NOTACCEPTING retry use) with exception containment;
+  `MfH264Encoder::pumpOutputs` delegates to `pumpUntil`.
+- `84753c5` fix(video): the `encode_failed` path now carries the
+  ProcessInput HRESULT — token `"encode_failed 0x%08X"` (house format,
+  cf. `mft_enum_failed 0x%08X`; the prefix stays recognizable; the
+  only reason-comparing consumer filters on `start_failed`, so the
+  suffix is safe).
+- `e4e5d5e` test(capture): the cadence test strengthened after the PC
+  RED run exposed that window-CREATION churn alone (creation
+  InvalidateRect + ShowWindow + MoveWindow, each a WM_PAINT) clears a
+  plain `arrived>=3` threshold even with a DEAD cadence (measured:
+  arrived=5 over frame_req=2 in 290 ms, PASSED pre-fix). Two-phase
+  design: settle (creation churn ends; baseline recorded) then measure
+  growth >= 10 beyond the baseline — only cadence-driven delivery can
+  produce it.
+
+RED->GREEN (verbatim): cadence test RED on DESKTOP-PC at `0e97851`
+with the strengthened test overlaid —
+`PRODUCTION CADENCE DEFECT (HI-BOX-NO-VIDEO-FIX-V4): interactive
+session 1, cadence ticked 154 times (delta 122 over the 6000 ms
+measurement window) but WGC delivered only 0 frame(s) beyond the
+settle baseline of 6 (need >=10)` / `[ FAILED ]
+WgcCaptureCadence.ProductionCadenceDrivesFrames (7774 ms)` /
+`V4_CADENCE_EXIT=1`; GREEN at the branch head —
+`arrived=44 wait_ok=44 ... emitted=44 handler_err=0 frame_req=41` /
+`[ OK ] WgcCaptureCadence.ProductionCadenceDrivesFrames (2210 ms)` /
+`V4_CADENCE_EXIT=0`. Idle-pump test RED on macOS against the pre-fix
+worker — `Value of: waitFor([&] { return sink.countFor("idle-pump-1")
+>= 1; }, 5000) Actual: false ... [ FAILED ]
+CapturePipeline.SparseStreamDeliversViaWorkerIdlePump (5005 ms)`;
+GREEN 404/404 after the fix.
+
+Mac gates at the branch head: host ctest **404/404** (baseline 398 +
+6 new: CadenceRedraw x5 + SparseStreamDeliversViaWorkerIdlePump);
+client swift runner **2515 checks / 26 suites / 0 failures** (client
+tree UNTOUCHED by this branch — every diff is host-tree). The Win32
+tests are NOT RUN on macOS by design (if(WIN32)-guarded; the Windows
+runner is their compile gate).
+
+PC verification (DESKTOP-PC, interactive session 1 via one-shot
+schtasks LogonType-Interactive tasks; production host PID 10596 left
+running and paired throughout; every task unregistered + absence-
+verified; scripts pure ASCII, scp'd, SHA256-verified, deleted after):
+build `RWH status=build_ok` at both the RED commit `0e97851` (with the
+strengthened test overlaid) and the branch head `e4e5d5e`; real-cadence
+test RED->GREEN as above; full Windows unit suite
+`100% tests passed out of 457` / `RWH status=tests_ok` (headless
+session-0 skips by design — the interactive tests were verified
+separately via schtasks).
+
+encode seam status — characterized, NOT resolved by this branch: the
+interactive media test (`WgcCaptureH264.LiveWgcEncodeToMediaChannel
+--wgc-media`) still reports `encoded=0` with
+`encoder_error="encode_failed 0x887A0005"` (x9, manager_errors=9) and
+SKIPS. Fix 3 made the HRESULT visible: 0x887A0005 =
+DXGI_ERROR_DEVICE_REMOVED on ProcessInput (Microsoft AVC DX12
+Encoder). Control experiment (win32_h264_encoder_test, interactive,
+same PC, minutes later): EncodeSyntheticFrames fails with the IDENTICAL
+HRESULT (no WGC, no media channel — bare encoder), and in the same
+window D3D12CreateDevice itself failed `0x887A0020` =
+DXGI_ERROR_DRIVER_INTERNAL_ERROR while the software H264 Encoder MFT
+(no D3D12 dependency) worked (smoke OK; 3 encoder tests PASSED via
+the factory fallback). No TDR/display events in the System log. The
+identical signature (encode_failed x9, manager_errors=9, encoded=0)
+predates this branch (V3-era DIAG run) — it is an environmental
+GPU/D3D12 driver-state degradation, NOT a code defect in the files
+this branch touches, and NOT caused by the V4 fixes (the idle pump
+changed nothing: identical counts pre/post). UNBLOCK: the production
+host's planned clean restart at the V4 deploy (its stuck ~1.1 GB
+working set with a possibly-open WGC session is the prime suspect)
+and/or a GPU driver reset / reboot; then re-run the media test — the
+expected GREEN signature is encoded>0 with frames delivered
+end-to-end. Extending the encoder fallback to
+DEVICE_REMOVED-after-start was deliberately NOT done: it touches the
+measured-fragile wedge/leak/recycle logic and is outside this task's
+fix scope.
+
+Notes: charmap.exe and the UGREEN NAS processes had ALREADY exited
+before this branch's PC work began (verified; not killed by this
+branch) — the probe's self-window mode (a controlled synthetic target
+with a child window) replaced charmap as the probe target, which is
+stronger evidence than the live app. The branch is NOT merged — do not
+act on it from main.
+
 **MERGED (FF) to main @ `549496d277cbd7341cfd24607b19b0037a841870`**
 (HI-BOX-NO-VIDEO-FIX-V3 integration — INTEGRATION, 2026-12-07):
 main fast-forwarded from `659e81ff3df86886c13bc3516110d59a219a7f8e`
