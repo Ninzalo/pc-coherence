@@ -22,10 +22,17 @@
 // way the MFT's outputs reach the sink). MEASURED envelope (dev PC,
 // 2026-11-28, Microsoft AVC DX12): the one reliably healthy mode is an
 // 8-frame burst -> 8 outputs -> END_OF_STREAM -> release (probe7e).
-// Tests 2/3/5 follow that pattern (8-frame burst + pump-wait + clean
-// stop); test 4 (mid-stream flush) honest-skips on the measured
-// stall. The full encode path is verified interactively via schtasks.
-// All waits are bounded; the test can never hang.
+// HI-BOX-ENCODER-SYNC-FALLBACK (2026-12-07): the adopted sync-MFT
+// fallback (software "H264 Encoder MFT") buffers ~18 inputs of
+// lookahead before its first output, so a FIXED 8-frame burst yields
+// ZERO outputs from it — the tests feed in measured 8-frame chunks
+// until outputs actually arrive (feedBurstUntilOutputs, encoder-
+// agnostic: chunk 1 reproduces the async probe7e burst byte-for-byte;
+// the pump stays BETWEEN chunks because pull-while-feeding hard-faults
+// the async MFT). Tests 2/3/5 follow the burst+chunk pattern; test 4
+// (mid-stream flush) honest-skips on the measured stall. The full
+// encode path is verified interactively via schtasks. All waits are
+// bounded; the test can never hang.
 //
 // WINDOWS ONLY: Win32/Media Foundation — must NOT compile on macOS
 // (AGENTS.md: Win32 targets are NOT RUN there by design).
@@ -167,25 +174,95 @@ core::CapturedFrame makeFrame(uint32_t w, uint32_t h, uint64_t seq) {
   return f;
 }
 
-// Feed up to `count` frames back-to-back (the measured 8-frame burst —
-// the MFT's accept limit) and return how many were ACCEPTED
-// (ProcessInput S_OK). HI-BOX-ENC-FIX: no longer asserts internally —
-// a STARTED-BUT-DEAD encoder (negotiates, starts, never produces
-// output: measured on this PC for Intel QSV in a headless session 0
-// context, 2026-12-04 — the candidate fallback can adopt it when the
-// DX12 candidate's setup fails) REJECTS input after a few frames; the
-// caller decides whether a short-accept + zero-output burst is an
-// environment skip or a real failure. encodeFrame's internal
-// pre-pump + NOTACCEPTING back-pressure keeps the queue from
-// overflowing; the caller then pump-waits for the outputs.
-size_t feedBurst(win32::MfH264Encoder& enc, uint32_t w, uint32_t h,
-                 uint64_t from, uint64_t count) {
+// HI-BOX-ENCODER-SYNC-FALLBACK feed-envelope constants (all bounded —
+// the test can never hang):
+//   kFeedChunk        the measured 8-frame async probe7e burst (the
+//                     async Microsoft AVC DX12's ONE reliably healthy
+//                     feed mode — pulling outputs while feeding MORE
+//                     input hard-faults that MFT, SEH 0xc0000005,
+//                     measured 2026-11-28, so the pump happens
+//                     BETWEEN chunks, never inside one);
+//   kFeedMaxFrames    total feed cap — the sync MFT's ~18-input
+//                     lookahead + the 8-output goal + margin;
+//   kFirstChunkPumpMs the first chunk's pump budget = the OLD tests'
+//                     full 30 s wait (the async cold start: the first
+//                     frame takes seconds — SPS/PPS + D3D12 setup —
+//                     and the encoder sustains ~1-2 fps at 320x200
+//                     with multi-second slow windows);
+//   kLaterChunkPumpMs later chunks' pump budget (reached only when
+//                     the previous chunk produced no output — normal
+//                     for the sync MFT inside its lookahead);
+//   kFeedDeadlineMs   the whole feed's global cap.
+constexpr size_t kFeedChunk = 8;
+constexpr size_t kFeedMaxFrames = 64;
+constexpr uint64_t kFirstChunkPumpMs = 30000;
+constexpr uint64_t kLaterChunkPumpMs = 10000;
+constexpr uint64_t kFeedDeadlineMs = 150000;
+
+// Feed outcome: `accepted` = frames whose ProcessInput returned S_OK
+// (HI-BOX-ENC-FIX history: a STARTED-BUT-DEAD encoder — negotiated,
+// started, never produces output; measured on this PC 2026-12-04 for
+// Intel QSV in a headless session 0 — REJECTS input after a few
+// frames, so the caller decides whether a short-accept + zero-output
+// burst is an environment skip or a real failure); `truncated` =
+// encodeFrame REJECTED input before the output goal was reached.
+struct BurstFeedResult {
   size_t accepted = 0;
-  for (uint64_t i = 0; i < count; i++) {
-    if (!enc.encodeFrame(makeFrame(w, h, from + i))) break;
-    ++accepted;
+  bool truncated = false;
+};
+
+// HI-BOX-ENCODER-SYNC-FALLBACK: encoder-agnostic burst feed. Feeds
+// frames in measured 8-frame chunks, pump-waiting for outputs BETWEEN
+// chunks, until `want` NEW frames (a delta over the sink count at
+// entry — safe for the reconfigure test's shared sink) have been
+// delivered, the total feed cap is reached, or the deadline elapses.
+// Chunk 1 reproduces the async Microsoft AVC DX12's ONE measured-
+// healthy mode byte-for-byte (8-frame burst -> 8 outputs, probe7e:
+// feed first, pull only between chunks — "pull while feeding"
+// hard-faults that MFT). The adopted sync-MFT fallback (software
+// "H264 Encoder MFT", mfh264enc.dll) buffers ~18 inputs of lookahead
+// before its FIRST output (probe-verified 2026-12-07), so a fixed
+// 8-frame feed yields ZERO outputs from it; later chunks extend the
+// feed until outputs actually arrive. encodeFrame's NOTACCEPTING
+// drain+retry (pumpUntil) keeps the sync MFT's ~18-deep queue from
+// overflowing mid-chunk — the probe's feed loop did exactly this.
+BurstFeedResult feedBurstUntilOutputs(win32::MfH264Encoder& enc,
+                                      RecordingSink& sink, uint32_t w,
+                                      uint32_t h, uint64_t from,
+                                      size_t want, size_t max_feed,
+                                      uint64_t deadline_ms) {
+  BurstFeedResult res;
+  const size_t base = sink.count();  // delta semantics: `want` NEW outputs
+  const auto deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(static_cast<int64_t>(deadline_ms));
+  bool first_chunk = true;
+  while (sink.count() - base < want && res.accepted < max_feed &&
+         std::chrono::steady_clock::now() < deadline) {
+    // One measured chunk (the async probe7e burst size).
+    for (size_t i = 0; i < kFeedChunk && res.accepted < max_feed; i++) {
+      if (!enc.encodeFrame(makeFrame(w, h, from + res.accepted))) {
+        res.truncated = true;
+        break;
+      }
+      ++res.accepted;
+    }
+    if (res.truncated) break;
+    // Pump-wait for this chunk's outputs (bounded): the async encoder
+    // delivers here; the sync MFT is still inside its lookahead and
+    // delivers nothing yet — the next chunk extends the feed.
+    auto chunk_deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(
+                              first_chunk ? kFirstChunkPumpMs
+                                          : kLaterChunkPumpMs);
+    first_chunk = false;
+    if (deadline < chunk_deadline) chunk_deadline = deadline;
+    while (sink.count() - base < want &&
+           std::chrono::steady_clock::now() < chunk_deadline) {
+      enc.pumpUntil(50);
+    }
   }
-  return accepted;
+  return res;
 }
 
 // HI-BOX-ENC-FIX: a STARTED-BUT-DEAD encoder — start() succeeded, but
@@ -201,14 +278,22 @@ size_t feedBurst(win32::MfH264Encoder& enc, uint32_t w, uint32_t h,
 // construction). The strong assertions stay live in every environment
 // where the adopted encoder actually produces output (a partial
 // delivery — some frames, not the floor — is still a real anomaly and
-// fails). Pure predicate: GTEST_SKIP() expands to a `return`, so the
-// skip statement itself must live in the void test body.
+// fails). HI-BOX-ENCODER-SYNC-FALLBACK: the predicate keys on the
+// feed's `truncated` flag instead of the old `accepted == want` —
+// the SAME decision table: zero output + the feed was truncated by a
+// rejection (or the encoder died / errored) -> dead family -> skip;
+// zero output but the feed ran to its bound WITHOUT any rejection, no
+// error, not dead -> NOT dead, the caller's bounded-wait assertion
+// decides (the old accepted==want case). Pure predicate: GTEST_SKIP()
+// expands to a `return`, so the skip statement itself must live in the
+// void test body.
 bool isDeadEncoder(const win32::MfH264Encoder& enc,
-                   const RecordingSink& sink, size_t accepted, size_t want) {
+                   const RecordingSink& sink, const BurstFeedResult& feed) {
   if (sink.count() != 0) return false;  // partial output = real anomaly
-  if (accepted == want && !enc.dead() && sink.firstError().empty())
-    return false;  // all input accepted, no error, not dead: let the
-                   // caller's bounded-wait assertion decide
+  if (!feed.truncated && !enc.dead() && sink.firstError().empty())
+    return false;  // feed ran to its bound without rejection, no error,
+                   // not dead: let the caller's bounded-wait assertion
+                   // decide
   return true;
 }
 
@@ -254,7 +339,7 @@ TEST(H264EncoderMf, CandidateSurveyReportsMeasurement) {
   SUCCEED();
 }
 
-// (2) 8-frame burst -> byte-level NAL assertions (pinned layout:
+// (2) Chunked burst feed -> byte-level NAL assertions (pinned layout:
 // annex-B, SPS+PPS in-band in the first keyframe, 1:1 frames,
 // source_seq passthrough).
 TEST(H264EncoderMf, EncodeSyntheticFrames) {
@@ -275,32 +360,40 @@ TEST(H264EncoderMf, EncodeSyntheticFrames) {
   // measured 2026-11-28 to leave the Microsoft AVC DX12 encoder
   // producing no output at all.
   enc->requestKeyframe();
-  // MEASURED 2026-11-28 (dev PC, Microsoft AVC DX12): the MFT's ONE
-  // reliably healthy mode is an 8-frame burst -> 8 outputs -> EOS ->
-  // release (probe7e). The production MFT is FRESH (the throwaway
-  // smoke ran on a SEPARATE MFT that was released before adoption), so
-  // its 8 outputs are well below the measured ~24-output stall line.
-  // The client's first frame is the first input; its first output is
-  // the §9.5 first-packet IDR + in-band SPS/PPS. 1:1 in order
-  // (source_seq passthrough, checked per frame below).
-  constexpr uint64_t kFrames = 8;
-  const size_t accepted = feedBurst(*enc, 320, 200, 0, kFrames);
+  // HI-BOX-ENCODER-SYNC-FALLBACK: encoder-agnostic feed. Chunk 1 is
+  // the measured 8-frame probe7e async burst (MEASURED 2026-11-28,
+  // dev PC, Microsoft AVC DX12: the MFT's ONE reliably healthy mode is
+  // an 8-frame burst -> 8 outputs -> EOS -> release, probe7e; the
+  // production MFT is FRESH — the throwaway smoke ran on a SEPARATE
+  // MFT that was released before adoption — so its 8 outputs are well
+  // below the measured ~24-output stall line); later chunks extend the
+  // feed until the 8 outputs actually arrive, because the sync-MFT
+  // fallback (software "H264 Encoder MFT") buffers ~18 inputs of
+  // lookahead before its first output and a fixed 8-frame feed yields
+  // ZERO outputs from it. The client's first frame is the first input;
+  // its first output is the §9.5 first-packet IDR + in-band SPS/PPS.
+  // 1:1 in order (source_seq passthrough, checked per frame below).
+  const BurstFeedResult feed = feedBurstUntilOutputs(
+      *enc, sink, 320, 200, 0, 8, kFeedMaxFrames, kFeedDeadlineMs);
+  const size_t accepted = feed.accepted;
   const bool got_floor = waitForFrames(*enc, sink, 8, 30000);
-  if (isDeadEncoder(*enc, sink, accepted, kFrames)) {
+  if (isDeadEncoder(*enc, sink, feed)) {
     enc->stop();
     GTEST_SKIP() << "encoder started (" << enc_name
                  << ") but produced no output in this session context "
-                 << "(accepted " << accepted << "/" << kFrames
-                 << ", dead=" << (enc->dead() ? 1 : 0) << ", firstError: "
+                 << "(accepted " << accepted << ", truncated="
+                 << (feed.truncated ? 1 : 0) << ", dead="
+                 << (enc->dead() ? 1 : 0) << ", firstError: "
                  << sink.firstError() << ") — started-but-dead in-box "
                  << "encoder (HI-BOX-ENC-FIX fallback adoption; measured: "
                  << "Intel QSV dead NO_SAMPLE state, this PC) — encode "
                  << "assertions NOT RUN headless; run interactive via "
                  << "schtasks on a producing machine.";
   }
-  ASSERT_EQ(accepted, kFrames)
-      << "encodeFrame stopped accepting at frame " << accepted
-      << " (firstError: " << sink.firstError() << ")";
+  ASSERT_GE(accepted, 8u)
+      << "feed truncated at " << accepted
+      << " frames (encodeFrame stopped accepting; firstError: "
+      << sink.firstError() << ")";
   ASSERT_TRUE(got_floor)
       << "expected 8 encoded frames, got " << sink.count()
       << " within 30 s (encoder: " << enc_name << "; firstError: "
@@ -350,12 +443,18 @@ TEST(H264EncoderMf, ReconfigureSizeMidStream) {
                     "context; reconfigure assertions NOT RUN headless.";
   }
   enc->requestKeyframe();  // no-op (fresh stream)
-  const size_t acceptedA = feedBurst(*enc, 320, 200, 0, 8);
-  if (isDeadEncoder(*enc, sink, acceptedA, 8)) {
+  // HI-BOX-ENCODER-SYNC-FALLBACK: encoder-agnostic chunked feed (see
+  // feedBurstUntilOutputs) — the sync-MFT fallback needs ~18+1 frames
+  // before its first output; the async burst stays at the measured
+  // probe7e 8.
+  const BurstFeedResult feedA = feedBurstUntilOutputs(
+      *enc, sink, 320, 200, 0, 8, kFeedMaxFrames, kFeedDeadlineMs);
+  if (isDeadEncoder(*enc, sink, feedA)) {
     enc->stop();
     GTEST_SKIP() << "encoder started (" << enc_name
                  << ") but produced no output in this session context "
-                 << "(accepted " << acceptedA << "/8, dead="
+                 << "(accepted " << feedA.accepted << ", truncated="
+                 << (feedA.truncated ? 1 : 0) << ", dead="
                  << (enc->dead() ? 1 : 0) << ", firstError: "
                  << sink.firstError() << ") — started-but-dead in-box "
                  << "encoder (HI-BOX-ENC-FIX fallback adoption; measured: "
@@ -363,14 +462,18 @@ TEST(H264EncoderMf, ReconfigureSizeMidStream) {
                  << "assertions NOT RUN headless; run interactive via "
                  << "schtasks on a producing machine.";
   }
-  ASSERT_EQ(acceptedA, 8u)
-      << "encodeFrame stopped accepting at frame " << acceptedA
+  ASSERT_GE(feedA.accepted, 8u)
+      << "encodeFrame stopped accepting at frame " << feedA.accepted
       << " (firstError: " << sink.firstError() << ")";
   ASSERT_TRUE(waitForFrames(*enc, sink, 8, 30000))
       << "no 8-frame burst at size A (firstError: " << sink.firstError()
       << ")";
   // Clean teardown of the size-A session (the manager's recreation
-  // path), then a fresh session at the new size.
+  // path), then a fresh session at the new size. HI-BOX-ENCODER-
+  // SYNC-FALLBACK: stop() sends EOS + a bounded drain — for the sync
+  // MFT that also delivers the lookahead remainder into the SAME sink
+  // before `before` is captured below, so the phase-B delta
+  // bookkeeping stays exact either way.
   enc->stop();
   EXPECT_FALSE(enc->dead()) << "clean stop must not kill the backend ("
                             << sink.firstError() << ")";
@@ -379,8 +482,9 @@ TEST(H264EncoderMf, ReconfigureSizeMidStream) {
   ASSERT_TRUE(enc->start(480, 270, 30))
       << "restart at new size failed (encoder: " << enc_name << ")";
   enc->requestKeyframe();  // no-op (fresh stream)
-  feedBurst(*enc, 480, 270, 100, 8);
-  const size_t before = sink.count();
+  const size_t before = sink.count();  // phase-A total (delta base)
+  feedBurstUntilOutputs(*enc, sink, 480, 270, 100, 8, kFeedMaxFrames,
+                        kFeedDeadlineMs);
   ASSERT_TRUE(waitForFrames(*enc, sink, before + 8, 30000))
       << "no encoded frames after reconfiguration (firstError: "
       << sink.firstError() << ")";
@@ -406,18 +510,22 @@ TEST(H264EncoderMf, OnDemandKeyframe) {
                     "context; keyframe assertions NOT RUN headless.";
   }
   enc->requestKeyframe();  // no-op (fresh stream)
-  // Measured 2026-12-01 (this PC, Microsoft AVC DX12): the MFT has a
-  // lookahead buffer of ~6-8 frames — a sub-lookahead burst (e.g. 5
-  // frames) is accepted (ProcessInput S_OK) but produces NO output
-  // (silent, no MEError). Feed 8 (the measured probe7e burst) so the
-  // initial outputs are actually produced before the mid-stream IDR
-  // request.
-  const size_t accepted0 = feedBurst(*enc, 320, 200, 0, 8);
-  if (isDeadEncoder(*enc, sink, accepted0, 8)) {
+  // HI-BOX-ENCODER-SYNC-FALLBACK: encoder-agnostic chunked feed (see
+  // feedBurstUntilOutputs). Measured 2026-12-01 (this PC, Microsoft
+  // AVC DX12): the async MFT has a lookahead buffer of ~6-8 frames —
+  // a sub-lookahead burst (e.g. 5 frames) is accepted (ProcessInput
+  // S_OK) but produces NO output (silent, no MEError); chunk 1 = the
+  // measured probe7e 8-frame burst. The sync-MFT fallback buffers
+  // ~18 inputs — later chunks extend the feed so the initial outputs
+  // are actually produced before the mid-stream IDR request.
+  const BurstFeedResult feed = feedBurstUntilOutputs(
+      *enc, sink, 320, 200, 0, 8, kFeedMaxFrames, kFeedDeadlineMs);
+  if (isDeadEncoder(*enc, sink, feed)) {
     enc->stop();
     GTEST_SKIP() << "encoder started (" << enc_name
                  << ") but produced no output in this session context "
-                 << "(accepted " << accepted0 << "/8, dead="
+                 << "(accepted " << feed.accepted << ", truncated="
+                 << (feed.truncated ? 1 : 0) << ", dead="
                  << (enc->dead() ? 1 : 0) << ", firstError: "
                  << sink.firstError() << ") — started-but-dead in-box "
                  << "encoder (HI-BOX-ENC-FIX fallback adoption; measured: "
@@ -425,41 +533,68 @@ TEST(H264EncoderMf, OnDemandKeyframe) {
                  << "assertions NOT RUN headless; run interactive via "
                  << "schtasks on a producing machine.";
   }
+  ASSERT_GE(feed.accepted, 8u)
+      << "feed truncated at " << feed.accepted
+      << " frames (firstError: " << sink.firstError() << ")";
   ASSERT_TRUE(waitForFrames(*enc, sink, 8, 30000))
       << "no 8-frame burst (firstError: " << sink.firstError() << ")";
   // Mid-stream IDR request (data in flight: the 8th frame may still be
-  // encoded when the request lands).
+  // encoded when the request lands). HI-BOX-ENCODER-SYNC-FALLBACK:
+  // capture the post-request output index AFTER the request — the sync
+  // path flushes inline (no pump in between, nothing can be
+  // delivered); the async path's bounded flush wait could deliver
+  // in-flight outputs, and those must NOT count as the post-request
+  // frame.
   enc->requestKeyframe();
-  if (!enc->encodeFrame(makeFrame(320, 200, 8))) {
-    enc->stop();
-    // Measured 2026-11-28 + 2026-12-01 (this PC, Microsoft AVC DX12): a
-    // mid-stream COMMAND_FLUSH leaves the encoder wedged — it stops
-    // accepting input (ProcessInput MF_E_NOTACCEPTING, bounded 8 s pump
-    // in encodeFrame) and produces no output (no MEError, no
-    // DrainComplete). The keyframe-after-flush contract is NOT
-    // verifiable with this in-box encoder on this machine; the strong
-    // assertions below stay live for environments where the MFT honors
-    // flush.
-    GTEST_SKIP() << "measured MS-AVC mid-stream COMMAND_FLUSH stall "
-                    "(2026-11-28 / 2026-12-01, this PC): encodeFrame "
-                    "rejected after the flush — keyframe-after-flush "
-                    "assertions NOT RUN in this environment.";
+  const size_t idx = sink.count();
+  // HI-BOX-ENCODER-SYNC-FALLBACK: feed-until-next-output (bounded) —
+  // the sync MFT re-primes its ~18-input lookahead after the flush,
+  // so ONE frame is not enough to produce the post-flush output; the
+  // async encoder (flush honored) answers the first frame. Rejection
+  // of the FIRST post-request feed = the measured MS-AVC flush wedge
+  // -> honest skip (the old semantics).
+  size_t fed_after = 0;
+  bool first_feed_rejected = false;
+  const auto kf_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (sink.count() <= idx && fed_after < 24 &&
+         std::chrono::steady_clock::now() < kf_deadline) {
+    if (!enc->encodeFrame(makeFrame(320, 200, feed.accepted + fed_after))) {
+      first_feed_rejected = (fed_after == 0);
+      break;
+    }
+    ++fed_after;
+    enc->pumpUntil(50);
   }
-  const bool got_keyframe_frame = waitForFrames(*enc, sink, 9, 20000);
-  if (!got_keyframe_frame) {
+  if (sink.count() <= idx) {
     enc->stop();
+    if (first_feed_rejected) {
+      // Measured 2026-11-28 + 2026-12-01 (this PC, Microsoft AVC
+      // DX12): a mid-stream COMMAND_FLUSH leaves the encoder wedged —
+      // it stops accepting input (ProcessInput MF_E_NOTACCEPTING,
+      // bounded 8 s pump in encodeFrame) and produces no output (no
+      // MEError, no DrainComplete). The keyframe-after-flush contract
+      // is NOT verifiable with this in-box encoder on this machine;
+      // the strong assertions below stay live for environments where
+      // the MFT honors flush.
+      GTEST_SKIP() << "measured MS-AVC mid-stream COMMAND_FLUSH stall "
+                      "(2026-11-28 / 2026-12-01, this PC): encodeFrame "
+                      "rejected after the flush — keyframe-after-flush "
+                      "assertions NOT RUN in this environment.";
+    }
     // Measured 2026-11-28 (dev PC, Microsoft AVC DX12): a mid-stream
     // COMMAND_FLUSH leaves the encoder SILENT — no MEError, no
-    // DrainComplete, no output within 20 s (the wedge-leak contains
-    // stop()). The keyframe-after-flush contract is NOT verifiable with
-    // this in-box encoder on this machine; the strong assertions below
-    // stay live for environments where the MFT honors flush.
-    GTEST_SKIP() << "measured MS-AVC mid-stream COMMAND_FLUSH stall "
-                    "(2026-11-28, this PC): no frame after the flush "
-                    "within 20 s — keyframe-after-flush assertions "
-                    "NOT RUN in this environment.";
+    // DrainComplete, no output (the wedge-leak contains stop()). The
+    // keyframe-after-flush contract is NOT verifiable with this
+    // in-box encoder on this machine; the strong assertions below stay
+    // live for environments where the MFT honors flush.
+    GTEST_SKIP() << "no frame after the flush within the 30 s bound "
+                    "(fed " << fed_after << " extra frame(s), firstError: "
+                 << sink.firstError()
+                 << ") — keyframe-after-flush assertions NOT RUN in "
+                    "this environment.";
   }
-  const auto fk = sink.at(8);
+  const auto fk = sink.at(idx);
   EXPECT_TRUE(fk.keyframe) << "the frame after requestKeyframe() must be "
                               "an IDR (flush -> new stream start)";
   EXPECT_TRUE(fk.has_idr) << "requested keyframe payload lacks an IDR slice";
@@ -469,10 +604,9 @@ TEST(H264EncoderMf, OnDemandKeyframe) {
   EXPECT_FALSE(enc->dead());
 }
 
-// (5) Clean mid-stream shutdown: 8-frame burst + pump-wait to the
-// measured probe7e release state, then destroy the backend (the
-// destructor must do a bounded EOF+drain and release everything) -> no
-// crash, no CRT leak assert.
+// (5) Clean mid-stream shutdown: chunked burst feed + pump-wait, then
+// destroy the backend (the destructor must do a bounded EOF+drain and
+// release everything) -> no crash, no CRT leak assert.
 TEST(H264EncoderMf, CleanShutdownWithPendingFrames) {
   RecordingSink sink;
   std::string enc_name;
@@ -483,12 +617,17 @@ TEST(H264EncoderMf, CleanShutdownWithPendingFrames) {
                     "context; shutdown assertions NOT RUN headless.";
   }
   enc->requestKeyframe();  // no-op (fresh stream)
-  // 8-frame burst + pump-wait to the measured probe7e release state
-  // (all 8 outputs consumed, no pending inputs), so the destructor's
-  // EOS + bounded drain + release runs on a drained MFT — clean, no
-  // wedge-leak.
-  feedBurst(*enc, 320, 200, 0, 8);
-  waitForFrames(*enc, sink, 8, 30000);
+  // HI-BOX-ENCODER-SYNC-FALLBACK: encoder-agnostic chunked feed (the
+  // result is NOT asserted here — this test's contract is the
+  // DESTRUCTOR path, not the output count; the old feedBurst's result
+  // was not asserted either). For the async encoder this is the
+  // measured probe7e release state (all 8 outputs consumed, no pending
+  // inputs); for the sync-MFT fallback the ~18-frame lookahead
+  // remainder is still inside the MFT at destruction — exactly the
+  // pending-input case the destructor's bounded EOF+drain (stop()'s
+  // EOS + pumpUntil) exists for, on the wedge-leak model.
+  feedBurstUntilOutputs(*enc, sink, 320, 200, 0, 8, kFeedMaxFrames,
+                        kFeedDeadlineMs);
   // Destructor: bounded EOF + drain + COM release, no detached worker
   // (RW-H-013 lesson) — must not crash or trip the CRT leak check.
   enc.reset();

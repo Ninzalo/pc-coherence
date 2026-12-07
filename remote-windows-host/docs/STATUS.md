@@ -88,21 +88,39 @@ sessions (the existing smoke rejection is CORRECT).
   (negotiate_failed=80004005, session artifact), QSV still rejected
   (smoke_queue_full / dead), and "H264 Encoder MFT" now passes the
   24-frame sync smoke and is adopted as the fallback encoder.
-- **Known interaction to watch at the PC gate (test-side, out of
-  this task's scope).** The gate test's own feedBurst is 8 frames —
-  below the software MFT's ~18-input lookahead. With the sync
-  fallback adopted in headless session 0, tests 2/3/4
+- **Test-side sync-aware burst — LANDED on this same branch (the
+  follow-up the previous entry predicted).** The gate test's own
+  feedBurst was 8 frames — below the software MFT's ~18-input
+  lookahead; with the sync fallback adopted headless, tests 2/3/4
   (EncodeSyntheticFrames / ReconfigureSizeMidStream /
-  OnDemandKeyframe) feed 8 frames, all are accepted, but ZERO outputs
-  arrive within their 30 s waits; isDeadEncoder returns false
-  (accepted==want, not dead, no errors), so the bounded-wait
-  ASSERTs decide → expect FAIL unless the test's burst is made
-  sync-aware (feed ≥24 / feed-until-first-output) in a follow-up.
-  Test 1 (CandidateSurveyReportsMeasurement), test 5
-  (CleanShutdownWithPendingFrames — its wait result is not asserted)
-  and PacedZeroGeometryStartCarriesDetail pass either way. The
-  encoder-side smoke is fixed here; the test-side burst is the
-  follow-up's call.
+  OnDemandKeyframe) would have fed 8 accepted frames, seen ZERO
+  outputs inside their 30 s waits, and FAILED their bounded-wait
+  ASSERTs (isDeadEncoder returns false: accepted==want, not dead, no
+  errors). `tests/win32_h264_encoder_test.cpp` now feeds
+  encoder-agnostically: `feedBurstUntilOutputs()` feeds the measured
+  8-frame probe7e chunks and pump-waits BETWEEN chunks (never inside
+  one — pull-while-feeding hard-faults the async MFT) until the
+  8-output goal (a DELTA over the sink count, so the reconfigure
+  test's shared sink stays exact), a 64-frame cap, or a 150 s bound —
+  chunk 1 reproduces the async DX12 healthy mode byte-for-byte; the
+  sync MFT's later chunks extend the feed past its ~18-input
+  lookahead (encodeFrame's NOTACCEPTING drain+retry keeps its queue
+  from overflowing). `isDeadEncoder` keys on the feed's `truncated`
+  flag — the SAME decision table as the old accepted==want check.
+  Test 4 captures the post-request output index AFTER
+  requestKeyframe() and feeds-until-next-output (bounded 24 frames /
+  30 s — the sync MFT re-primes its lookahead after the flush; the
+  measured MS-AVC flush-wedge skips are preserved verbatim); test 3's
+  phase-B bookkeeping is delta-based so phase A's stop() EOS-drain of
+  the sync lookahead remainder cannot skew it; test 5's unasserted
+  feed uses the same helper (the destructor's bounded EOF+drain now
+  also runs on a sync MFT with a pending lookahead remainder — the
+  wedge-leak model's intended case). Test 1, test 5 (wait result not
+  asserted) and PacedZeroGeometryStartCarriesDetail pass either way.
+  All waits bounded; the tests still assert real encoded output (the
+  8-output floor + byte-level NAL assertions + 1:1 source_seq), never
+  mere absence of death. NOT RUN on macOS (WIN32-only target) — the
+  PC gate verification is the parent pipeline's.
 
 **2026-12-06 — HI-BOX-NO-VIDEO-FIX-V2 (H-FOUND; branch
 `agent/H-FOUND/HI-BOX-NO-VIDEO-FIX-V2`, LOCAL / UNMERGED —
