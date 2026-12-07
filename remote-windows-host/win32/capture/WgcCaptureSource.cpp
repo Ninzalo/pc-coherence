@@ -75,15 +75,26 @@
 //     Windows.Graphics.Capture.Interop.h) AND absent from the live OS
 //     (build 26300) WinRT class reflection. The verified mechanism to
 //     make WGC emit a fresh composite for a STATIC window is a
-//     periodic forced redraw of the captured window —
-//     RedrawWindow(hwnd, NULL, NULL, RDW_UPDATENOW|RDW_ERASE) — run
-//     from a DEDICATED cadence thread at the window's target frame
-//     rate (session-0 quirk: SetTimer(NULL,...) on a WinRT hook thread
+//     periodic forced redraw of the captured window — run from a
+//     DEDICATED cadence thread at the window's target frame rate
+//     (session-0 quirk: SetTimer(NULL,...) on a WinRT hook thread
 //     never ticks; a dedicated thread is required). Content-change
 //     delivery is unaffected (FrameArrived still fires on change; the
 //     cadence only adds frames when the window is static).
+//     HI-BOX-NO-VIDEO-FIX-V4 (2026-12-07): the cadence flags were
+//     RDW_UPDATENOW|RDW_ERASE — MISSING RDW_INVALIDATE, so the update
+//     region stayed EMPTY and no WM_PAINT ever followed (47,003 ticks
+//     -> 1 frame; probe-verified, see core/cadence_redraw.hpp). The
+//     flags are now core::kCadenceRedrawFlags (RDW_INVALIDATE|
+//     RDW_ALLCHILDREN, async — the owner paints on its message pump;
+//     the cadence thread never blocks on the captured app).
 
 #include "win32/capture/WgcCaptureSource.hpp"
+
+// HI-BOX-NO-VIDEO-FIX-V4 (Fix 1): the cadence redraw-flag policy
+// (portable + unit-testable; the call site static_asserts the
+// constants against the SDK macros).
+#include "core/cadence_redraw.hpp"
 
 #include <chrono>
 #include <cinttypes>
@@ -192,6 +203,18 @@ HWND ParseHwndToken(const std::string& token) {
 }  // namespace
 
 namespace remotewindows::win32 {
+
+// HI-BOX-NO-VIDEO-FIX-V4 (Fix 1): pin the portable cadence-redraw
+// policy constants against the Win32 SDK macros (the decision lives in
+// core/cadence_redraw.hpp so it is unit-testable on macOS; the Win32
+// call site MUST use the same bits).
+static_assert(RDW_INVALIDATE == core::kRdwInvalidate,
+              "RDW_INVALIDATE value drift");
+static_assert(RDW_ALLCHILDREN == core::kRdwAllChildren,
+              "RDW_ALLCHILDREN value drift");
+static_assert(RDW_ERASE == core::kRdwErase, "RDW_ERASE value drift");
+static_assert(RDW_UPDATENOW == core::kRdwUpdateNow,
+              "RDW_UPDATENOW value drift");
 
 // ------------------------------------------------------------ Surface
 
@@ -637,8 +660,13 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
     // cadence. WGC delivers frames only on CONTENT CHANGE — a static
     // window would otherwise yield zero frames. The dedicated thread
     // (session-0: SetTimer(NULL,...) on a WinRT thread never ticks)
-    // forces a synchronous client-area redraw of the captured window
-    // at the target rate; WGC then emits a fresh composite per redraw
+    // invalidates the captured window's client area at the target
+    // rate — ASYNC (core::kCadenceRedrawFlags: RDW_INVALIDATE|
+    // RDW_ALLCHILDREN, no RDW_UPDATENOW): the invalidate marks the
+    // update region and posts WM_PAINT to the OWNING thread's queue;
+    // the owner paints on its message pump (what every real
+    // application does), so this thread never blocks on the captured
+    // app. WGC then emits a fresh composite per content change
     // (FrameArrived — the normal path). fps_live is re-queried every
     // tick, so a client frame_rate_request re-paces the RUNNING
     // surface without a restart (0 = paused: the thread stays alive,
@@ -663,12 +691,33 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
           const auto step = std::chrono::microseconds(1000000u / fps);
           const auto t0 = std::chrono::steady_clock::now();
           s.frame_requests.fetch_add(1);
-          // RDW_UPDATENOW|RDW_ERASE: synchronous invalidate + redraw
-          // without waiting for the message queue; a no-op (FALSE) on
-          // a hidden/vanished window — harmless, the surface dies via
-          // the null-frame threshold / registry destroy news.
+          // HI-BOX-NO-VIDEO-FIX-V4 (Fix 1): RDW_INVALIDATE IS REQUIRED.
+          // Pre-fix the flags were RDW_UPDATENOW|RDW_ERASE with NO
+          // invalidate: RDW_UPDATENOW only processes the window's
+          // EXISTING update region, and a freshly painted window has
+          // an EMPTY region — so no WM_PAINT followed, no content
+          // changed, and WGC (content-change-driven) emitted nothing
+          // but the initial composite. Live DIAG 2026-12-07: 47,003
+          // cadence ticks -> exactly 1 frame; the probe's
+          // production-flags phase: 204 calls ALL returned TRUE with 0
+          // frames (a RedrawWindow/InvalidateRect return value is NOT
+          // paint evidence). The fixed flags are
+          // core::kCadenceRedrawFlags (core/cadence_redraw.hpp):
+          // RDW_INVALIDATE|RDW_ALLCHILDREN, ASYNC (no RDW_UPDATENOW)
+          // — the owner paints on its message pump, so this cadence
+          // thread never blocks on the captured app (the sync variant
+          // blocked avg 5.8 ms/max 14.7 ms per cross-thread call and
+          // can block indefinitely on a non-pumping owner — a
+          // teardown hazard for the cadence join). ALLCHILDREN covers
+          // child controls (real apps own them; WGC needs the
+          // COMPOSITE to change). Probe 2026-12-07 (wgc_probe.cpp
+          // self mode — a separate thread invalidating cross-thread
+          // while the owner pumps: the exact production pattern):
+          // async+children 203 frames/10 s, first frame 26 ms, 39 us
+          // avg/355 us max per call; baseline (no invalidation) 0
+          // frames/5 s.
           RedrawWindow(s.hwnd, nullptr, nullptr,
-                       RDW_UPDATENOW | RDW_ERASE);
+                       static_cast<UINT>(core::kCadenceRedrawFlags));
           const auto elapsed = std::chrono::steady_clock::now() - t0;
           if (elapsed >= step) continue;  // the redraw ate the budget
           std::this_thread::sleep_for(step - elapsed);

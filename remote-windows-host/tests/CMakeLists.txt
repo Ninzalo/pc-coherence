@@ -90,7 +90,18 @@ set(RWH_TESTS
   # SetOutputType/SetInputType (C00D3702 MF_E_OUT_OF_RANGE / C00D36B4
   # MF_E_INVALIDMEDIATYPE). Pure arithmetic — runs on any host; the
   # win32 encoder .cpp is NOT RUN on macOS by design.
-  encoder_geometry_test)
+  encoder_geometry_test
+  # HI-BOX-NO-VIDEO-FIX-V4 (Fix 1): portable unit tests for the WGC
+  # cadence redraw-flag policy (core/cadence_redraw.hpp — async
+  # RDW_INVALIDATE|RDW_ALLCHILDREN). The live DIAG (2026-12-07) had the
+  # production cadence calling RedrawWindow(RDW_UPDATENOW|RDW_ERASE)
+  # WITHOUT RDW_INVALIDATE: an empty update region -> no WM_PAINT ->
+  # WGC delivered nothing but the initial composite (47,003 cadence
+  # ticks -> 1 frame). Pure policy arithmetic — runs on any host; the
+  # win32 cadence path is NOT RUN on macOS by design (the Windows
+  # runner is its compile gate; the real-cadence WGC test in
+  # win32_wgc_capture_test.cpp verifies the live path interactively).
+  cadence_redraw_test)
 
 # session_auth_test additionally compiles the portable app-layer session
 # state machine + logger (RW-H-004) so the full handler is testable on
