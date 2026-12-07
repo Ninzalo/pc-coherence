@@ -52,6 +52,7 @@
 
 #include "core/encoder_candidates.hpp"
 #include "core/encoder_fallback.hpp"
+#include "core/encoder_geometry.hpp"
 #include "core/nv12_convert.hpp"
 
 #include <mferror.h>
@@ -734,6 +735,22 @@ bool MfH264Encoder::startInner(uint32_t width, uint32_t height,
     start_detail_ = "invalid_geometry";
     return false;
   }
+  // HI-BOX-NO-VIDEO-FIX-V3 (Fix 3): normalize the DECLARED geometry to
+  // EVEN before any media-type construction. Live DIAG 2026-12-07: the
+  // UGREEN main's visible rect was 913x607 (odd x odd); the raw
+  // geometry flowed into MF_MT_FRAME_SIZE / MF_MT_DEFAULT_STRIDE and
+  // the in-box 4:2:0 H.264 MFTs rejected it (Microsoft AVC DX12:
+  // negotiate_failed=C00D3702 MF_E_OUT_OF_RANGE; H264 Encoder MFT:
+  // negotiate_failed=C00D36B4 MF_E_INVALIDMEDIATYPE) while the same
+  // binaries pass in isolation at even sizes. PAD, never crop (see
+  // core/encoder_geometry.hpp): the declared geometry is even_up of
+  // the input, and encodeFrame pads the fed NV12 to match — the
+  // declared media type == the ACTUAL fed buffers. Rebinding the
+  // parameters here keeps EVERY downstream consumer (the candidate
+  // loop's smoke + the production setupMft call) on the normalized
+  // geometry.
+  width = core::even_up(width);
+  height = core::even_up(height);
   width_ = width;
   height_ = height;
   fps_ = clamp_fps(fps_hint);
@@ -1465,7 +1482,13 @@ bool MfH264Encoder::tryCandidate(IMFActivate* act, const std::string& name,
   // as the async path below.
   const DWORD feed_count = sync ? 24 : 8;
   const DWORD plane = w * h;
-  const DWORD cb = plane + plane / 2;
+  // HI-BOX-NO-VIDEO-FIX-V3 (Fix 3): size to the ACTUAL NV12 footprint
+  // (Y plane + ceil(w/2)*ceil(h/2) UV pairs) — the classic
+  // plane+plane/2 under-allocates for ODD geometry (the 0xC0000374
+  // heap-corruption class, HI-BOX-ENCODE-CRASH-FIX-V2). startInner now
+  // normalizes to even so the two formulas agree for every current
+  // caller; the correct sizing keeps the smoke safe for any future one.
+  const DWORD cb = static_cast<DWORD>(core::nv12_buffer_size(w, h));
   std::vector<uint8_t> nv12(cb);
   for (DWORD f = 0; f < feed_count; f++) {
     for (DWORD y = 0; y < h; y++) {
@@ -1764,9 +1787,22 @@ bool MfH264Encoder::encodeFrame(const CapturedFrame& frame) {
     // (pumpUntil during its waits). This matches the throwaway smoke
     // (tryCandidate), the one measured-healthy control flow.
     // BGRA -> NV12 (measured seam format: tight B8G8R8A8).
-    std::vector<uint8_t> nv12 = core::bgra_to_nv12(frame);
+    // HI-BOX-NO-VIDEO-FIX-V3 (Fix 3): the fed NV12 must match the
+    // DECLARED (normalized, even) geometry EXACTLY — startInner
+    // normalized width_/height_, so a frame at odd capture geometry is
+    // padded to the declared size (at most a 1 px neutral edge; see
+    // core/nv12_convert.hpp bgra_to_nv12_padded) and the sample
+    // carries the DECLARED dims. A frame LARGER than the declared type
+    // is a seam violation (stale geometry across a resize) — drop it
+    // rather than feed a buffer the MFT would read against the wrong
+    // stride.
+    if (frame.width > width_ || frame.height > height_) return false;
+    std::vector<uint8_t> nv12 =
+        (frame.width == width_ && frame.height == height_)
+            ? core::bgra_to_nv12(frame)
+            : core::bgra_to_nv12_padded(frame, width_, height_);
     IMFSample* sample = nullptr;
-    if (FAILED(make_nv12_sample(frame.width, frame.height, fps_, frame.seq,
+    if (FAILED(make_nv12_sample(width_, height_, fps_, frame.seq,
                                 nv12, &sample))) {
       return false;
     }

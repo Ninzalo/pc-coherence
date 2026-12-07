@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "core/capture_source.hpp"
+#include "core/encoder_geometry.hpp"
 
 namespace remotewindows::core {
 
@@ -37,13 +38,10 @@ inline std::vector<uint8_t> bgra_to_nv12(const CapturedFrame& f) {
   const uint32_t w = f.width, h = f.height;
   // NV12 (YUV 4:2:0 semi-planar): a w*h Y plane followed by an
   // interleaved UV plane. The chroma loop writes ceil(w/2)*ceil(h/2)
-  // UV pairs (2 bytes each); size the buffer to that ACTUAL footprint
-  // (== w*h*3/2 for even geometry; see the file header for the crash
-  // this fixes). static_cast<size_t> before the multiply so large
-  // odd geometries cannot overflow a 32-bit intermediate.
-  const size_t cw = (static_cast<size_t>(w) + 1) / 2;  // ceil(w/2)
-  const size_t ch = (static_cast<size_t>(h) + 1) / 2;  // ceil(h/2)
-  std::vector<uint8_t> nv12(static_cast<size_t>(w) * h + cw * ch * 2);
+  // UV pairs (2 bytes each); the buffer is sized to that ACTUAL
+  // footprint via the shared decision (== w*h*3/2 for even geometry;
+  // see the file header for the crash this prevents).
+  std::vector<uint8_t> nv12(nv12_buffer_size(w, h));
   const uint8_t* p = f.pixels.data();
   uint8_t* y = nv12.data();
   uint8_t* c = y + static_cast<size_t>(w) * h;
@@ -80,6 +78,49 @@ inline std::vector<uint8_t> bgra_to_nv12(const CapturedFrame& f) {
     y += w;
   }
   return nv12;
+}
+
+// HI-BOX-NO-VIDEO-FIX-V3 (Fix 3): BGRA -> NV12 padded to the DECLARED
+// encode geometry (dst_w x dst_h — the even, normalized dims the MFT
+// media type declares). CONTRACT: dst dims must be EVEN and >= the
+// frame's dims (the encoder guarantees this via core/
+// normalizeEncodeGeometry). The source region lands in the top-left;
+// the padded edge (at most 1 px right/bottom) is limited-range NEUTRAL
+// (Y=16, UV=128) — studio black, deterministic and testable. The chroma
+// plane is unaffected by even-up padding (ceil(w/2) absorbs the +1), so
+// it is copied as-is.
+inline std::vector<uint8_t> bgra_to_nv12_padded(const CapturedFrame& f,
+                                                uint32_t dst_w,
+                                                uint32_t dst_h) {
+  const uint32_t fw = f.width, fh = f.height;
+  const std::vector<uint8_t> src = bgra_to_nv12(f);  // tight fw x fh
+  std::vector<uint8_t> dst(nv12_buffer_size(dst_w, dst_h));
+  // Limited-range neutral fill (Y=16, UV=128): the padded edge is at
+  // most 1 px — neutral reads as a studio-black border, never as
+  // corruption; deterministic and testable.
+  uint8_t* dy = dst.data();
+  uint8_t* duv = dy + static_cast<size_t>(dst_w) * dst_h;
+  std::fill(dy, duv, 16);
+  std::fill(duv,
+            duv + ((static_cast<size_t>(dst_w) + 1) / 2) *
+                      ((static_cast<size_t>(dst_h) + 1) / 2) * 2,
+            128);
+  // Luma: the source region into the top-left, dst row stride.
+  const uint8_t* sy = src.data();
+  for (uint32_t y = 0; y < fh; y++) {
+    std::copy_n(sy + static_cast<size_t>(y) * fw, fw,
+                dy + static_cast<size_t>(y) * dst_w);
+  }
+  // Chroma: interleaved UV rows (2*ceil(fw/2) bytes per chroma row in
+  // the source; dst_w bytes per chroma row in the destination — dst_w
+  // is even by contract, so 2*ceil(dst_w/2) == dst_w).
+  const size_t cw = (static_cast<size_t>(fw) + 1) / 2;
+  const size_t ch = (static_cast<size_t>(fh) + 1) / 2;
+  const uint8_t* suv = src.data() + static_cast<size_t>(fw) * fh;
+  for (size_t cy = 0; cy < ch; cy++) {
+    std::copy_n(suv + cy * 2 * cw, 2 * cw, duv + cy * dst_w);
+  }
+  return dst;
 }
 
 }  // namespace remotewindows::core

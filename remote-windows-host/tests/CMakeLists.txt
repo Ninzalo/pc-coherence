@@ -81,7 +81,16 @@ set(RWH_TESTS
   # width/height. The conversion is pure arithmetic, so this runs on any
   # host (the win32 encoder .cpp is NOT RUN on macOS by design; the
   # Windows runner is its compile gate).
-  nv12_convert_test)
+  nv12_convert_test
+  # HI-BOX-NO-VIDEO-FIX-V3 (Fix 3): portable unit tests for the encoder
+  # geometry normalization decision (core/encoder_geometry.hpp — even-up
+  # pad mapping + NV12 buffer sizing) and the padded NV12 conversion.
+  # The live DIAG (2026-12-07) had the UGREEN main at 913x607 (odd x
+  # odd): the in-box 4:2:0 H.264 MFTs rejected the raw odd geometry at
+  # SetOutputType/SetInputType (C00D3702 MF_E_OUT_OF_RANGE / C00D36B4
+  # MF_E_INVALIDMEDIATYPE). Pure arithmetic — runs on any host; the
+  # win32 encoder .cpp is NOT RUN on macOS by design.
+  encoder_geometry_test)
 
 # session_auth_test additionally compiles the portable app-layer session
 # state machine + logger (RW-H-004) so the full handler is testable on
