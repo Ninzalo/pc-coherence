@@ -13,13 +13,146 @@ below remain the historical record. LIVE E2E for the current image is
 PENDING — see the pointer at the end of this section (no live
 behavior is claimed verified here).
 
+**MERGED (FF) to main @ `521d9874f0ba635a6da22e339721db4e15c6cc01`**
+(HI-BOX-ENCODER-SYNC-FALLBACK integration — INTEGRATION, 2026-12-07):
+main fast-forwarded from `670f1245c938df12fa4f5cd28462caff1e7702c3`
+(== origin/main pre-merge; `git merge-base 670f1245 521d9874` ==
+670f1245, zero conflicts) to
+`521d9874f0ba635a6da22e339721db4e15c6cc01` and pushed to origin/main
+— exact: 2 commits (`0b43cb318025f3fb3cde90ac80fbaf521c49d51f`
+fix(video) sync-MFT encode path +
+`521d9874f0ba635a6da22e339721db4e15c6cc01` test(video) sync-MFT-aware
+gate), host-tree only, 4 files +605/−148:
+win32/video/h264_encoder_mf.cpp, win32/video/h264_encoder_mf.hpp,
+tests/win32_h264_encoder_test.cpp, docs/STATUS.md — no protocol/
+snapshot/client-tree/AGENTS.md/USER-ACTIONS.md edits; no secrets (the
+tests use synthetic values). The branch's own pre-merge entry
+(immediately below) is superseded ONLY in its "LOCAL / UNMERGED" +
+"PC verification PENDING" markers; its root-cause analysis stands.
+INTEGRATION re-verified, not trusted from the branch's claims:
+
+**Independent review.** Diff scope == exactly the 4 files above
+(`git diff --name-status 670f1245..521d9874`); secrets scan over the
+full diff (private-key / token / PAT / AWS / pairing-key patterns) =
+0 hits; protocol sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+UNCHANGED in both trees — host canonical
+remote-windows-host/protocol/remote_windows.proto + the client pinned
+snapshot; snapshot `shasum -a 256 -c SHA256SUMS` = 30/30 OK.
+SHA-citation sweep: every 37–40-hex token in the CHANGED STATUS.md
+text resolves via `git rev-parse --verify <token>^{commit}` — the
+added lines contain ZERO 37–40-hex tokens (only 8-hex HRESULT
+constants 80004002/80004005 + the 8-hex probe-hash prefix 7f26bd0b,
+a file hash not a commit). The one unresolvable hex token in the
+file — a truncated 37-hex RW-H-011 citation, already flagged as a
+known defect in the 2026-12-05 docs-audit entry — is PRE-EXISTING
+(identically present at 670f1245 and 521d9874); its literal is
+deliberately NOT reproduced here so this commit's own sweep stays
+clean. No unresolvable NEW token → no STOP.
+
+**Windows runner at the exact head** (DESKTOP-PC,
+`C:\rwh\pc-coherence` detached @
+`521d9874f0ba635a6da22e339721db4e15c6cc01`, `git rev-parse` verified,
+clean tree; the integrator's OWN clean sequence —
+`prepare -Sha` → `clean` → `build` → `unit-tests` → `selftest`;
+`package` NOT run — deploy is a separate later task; `C:\rwh\release`
++ the running rwh-host.exe untouched; no reboot/restart):
+- prepare: `RWH status=prepared` +
+  `RWH sha=521d9874f0ba635a6da22e339721db4e15c6cc01`
+- clean: `RWH status=cleaned`
+- build: `RWH sha=521d9874f0ba635a6da22e339721db4e15c6cc01` +
+  `RWH status=build_ok` — clean build (215 targets); the changed TUs
+  compiled: `[55/215] Building CXX object
+  CMakeFiles\rwh_win32_video.dir\win32\video\h264_encoder_mf.cpp.obj`
+  + `[162/215] Building CXX object
+  tests\CMakeFiles\win32_h264_encoder_test.dir\win32_h264_encoder_test.cpp.obj`
+  (the compile gate for the Win32-only change is THIS build — the
+  only compiler that accepts it).
+- unit-tests: ctest verbatim `100% tests passed out of 438` +
+  `RWH ctest_exit=0` + `RWH status=tests_ok`. All 6 H264EncoderMf
+  tests PASSED (not skipped); the by-design session-0 consent-gated
+  skips (WgcCaptureH264 / WgcCapture / MediaE2E) remain honest skips.
+- selftest: `RWH selftest_exit=0` + `RWH status=selftest_ok`
+  (`{"selftest":true,"passed":true,"stage":"","port":47987,
+  "reply_kind":"launch_result","envelopes":5,"pairing":"accepted",
+  ...,"media_handshake":"accepted","media_handshake_reject":"rejected",
+  "media_keyframe":"received","media_packets":3}`).
+
+**Standalone encoder-gate re-run (integrator's own, headless
+session 0, at 521d9874):** `win32_h264_encoder_test.exe` →
+`[==========] 6 tests from 1 test suite ran. (300097 ms total)` /
+`[  PASSED  ] 6 tests.` (log `C:\rwh\enc_gate_integ.log`) with the
+adoption lines verbatim: `[h264-enc] selected=Microsoft AVC DX12
+Encoder` → `[h264-enc] adopt failed candidate=Microsoft AVC DX12
+Encoder detail=d3d12_create_device_failed 0x887A0020` (the documented
+headless-session-0 DX12 device-creation artifact) / `[h264-enc]
+selected=Intel? Quick Sync Video H.264 Encoder MFT` → `[h264-enc]
+smoke rejected candidate=Intel? Quick Sync Video H.264 Encoder MFT
+detail=smoke_queue_full` (QSV dead — correct rejection) /
+`[h264-enc] selected=H264 Encoder MFT` → `[h264-enc] smoke ok
+candidate=H264 Encoder MFT` — THE FIX WORKS: the sync-MFT software
+encoder is ADOPTED headless as the fallback (pre-fix this candidate
+was rejected with `negotiate_failed=80004002`).
+
+**macOS clean re-test at the merged main** (integrator's own, AFTER
+the FF merge): host build dir wiped + re-configured from scratch
+(`cmake -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo`), full build
+`[154/154]`, ctest verbatim `100% tests passed out of 386`
+(`Total Test time (real) = 9.65 sec`) — 386 = the baseline the
+HI-BOX-NO-VIDEO-FIX entry records for the current main lineage (372
+at c02cec25 + 14 portable tests added there; NO-VIDEO-FIX-V2 + this
+branch add NO portable tests — the encoder test is WIN32-only);
+client `swift build` → `Build complete! (3.19 sec)` (exit 0) +
+`swift run RemoteWindowsAppTests` → verbatim `TOTAL: 2515 checks
+across 26 suites, 0 failure(s)` (exit 0; the branch touches no client
+file — the count carries from the 2026-12-05 baseline). **Win32
+encoder test: NOT RUN on macOS by design** (AGENTS.md — never PASS
+here).
+
+**Ownership adjudication** (file-level via `git log --follow`; house
+rule: file ownership wins over the coarse AGENTS.md table; AGENTS.md
+untouched): `win32/video/h264_encoder_mf.cpp` — the AGENTS.md table
+assigns `remote-windows-host/win32/` to "H-* module owners" (coarse).
+File history: created by `29180ab89701d17fc3be4053e5b10ad4e4b130fe`
+(RW-H-012, H-MEDIA, 2026-11-28 — the Media Foundation H.264 encoder
+backend behind the IVideoEncoder seam); the substantive recent
+lineage is the encoder-FALLBACK line — `dd16804` (H-FOUND, honest
+fallback encoder), `80c87d0` (H-FOUND, HI-BOX-NO-VIDEO-FIX Parts 1-2),
+`b979d0c` (H-FOUND, HI-BOX-NO-VIDEO-FIX-V2 guard) — and this branch
+(`0b43cb3`, H-FOUND) continues that exact line (the sync-MFT fallback
+path IS the fallback adoption 80c87d0/b979d0c built).
+`tests/win32_h264_encoder_test.cpp` shows the same pattern (created
+`29180ab` H-MEDIA; recent touches `dd16804` H-FOUND + `aa54041`
+H-MEDIA). **Verdict: in-ownership — the change continues the H-FOUND
+encoder-fallback lineage that last touched both files; the H-MEDIA
+(RW-H-012) origin is historical. No cross-owner edit, no protocol/wire
+surface touched.**
+
+**Final state:** main = `521d9874f0ba635a6da22e339721db4e15c6cc01`
+pushed to origin/main (FF; origin/main was
+`670f1245c938df12fa4f5cd28462caff1e7702c3`); this merge record is a
+docs-only follow-up commit on main. The record + the entry updates
+below change NO build input (docs/STATUS.md only — no
+.cpp/.hpp/CMakeLists/protocol change), so the runner verification at
+the last CODE commit `521d9874f0ba635a6da22e339721db4e15c6cc01`
+(quoted above) covers it; no runner re-run for a docs-only delta
+(house rule). PC: `C:\rwh\pc-coherence` moved to the final pushed
+main head by the integrator (reported in the integration report);
+`C:\rwh\build` left as-is (the deploy task rebuilds/packages);
+evidence logs left (`C:\rwh\enc_gate_headless.log`,
+`enc_gate_interactive.log`, `enc_gate_integ.log`, `mf_probe.cpp`).
+Pending: the deploy task (package + replace the running rwh-host.exe
+— separate later task) and the live E2E for the current image.
+
 **2026-12-07 — HI-BOX-ENCODER-SYNC-FALLBACK (H-FOUND; branch
-`agent/H-FOUND/HI-BOX-ENCODER-SYNC-FALLBACK`, LOCAL / UNMERGED —
-implementation + macOS gates only; the Win32 encoder gate is NOT RUN
+`agent/H-FOUND/HI-BOX-ENCODER-SYNC-FALLBACK`, MERGED (FF) @
+`521d9874f0ba635a6da22e339721db4e15c6cc01` — INTEGRATION 2026-12-07,
+see the integration record above; the Win32 encoder gate is NOT RUN
 on macOS — win32_h264_encoder_test is WIN32-only in
-tests/CMakeLists.txt and never compiles here — and the real gate
-verification is the PC build, the parent pipeline's).** Root cause of
-the encoder gate's deterministic failure on the target PC (verbatim:
+tests/CMakeLists.txt and never compiles here — and the PC gate
+verification was done by the integrator at the exact branch
+head).** Root cause of the encoder gate's deterministic failure on
+the target PC (verbatim:
 `avc_dx12: negotiate_failed=80004005; qsv: smoke_queue_full; qsv:
 smoke_queue_full; h264_other: negotiate_failed=80004002`) PROVEN by
 an on-PC minimal Media Foundation probe (`C:\rwh\mf_probe.cpp`,
@@ -79,15 +212,26 @@ sessions (the existing smoke rejection is CORRECT).
   stop() still wedge-leaks, no new release sites, all waits
   deadline-bounded. Protocol UNCHANGED (schema 0.2.0; no client-tree
   changes; no new user-facing text).
-- **Gates.** macOS host: cmake build + ctest — see this commit's
-  report for the counts; macOS client: swift build/test GREEN.
+- **Gates (verified at merge — integrator's own runs at the merged
+  main, not the implementer's claims; full verbatim quotes in the
+  integration record above).** macOS host: clean wipe + reconfigure +
+  build `[154/154]`, ctest verbatim `100% tests passed out of 386`
+  (386 = the baseline the HI-BOX-NO-VIDEO-FIX entry records for the
+  current main lineage — 372 at c02cec25 + 14 portable tests added
+  there; this branch adds NO portable tests). macOS client: `swift
+  build` Build complete + `swift run RemoteWindowsAppTests` verbatim
+  `TOTAL: 2515 checks across 26 suites, 0 failure(s)` (exit 0).
   **Win32 encoder gate: NOT RUN on macOS** (never reported as PASS
-  here). PC verification PENDING (parent pipeline): build the branch
-  on the dev PC and run win32_h264_encoder_test.exe — expected on
-  the headless-session-0 PC: MS-AVC DX12 still rejected
-  (negotiate_failed=80004005, session artifact), QSV still rejected
-  (smoke_queue_full / dead), and "H264 Encoder MFT" now passes the
-  24-frame sync smoke and is adopted as the fallback encoder.
+  here). PC verification (integrator, exact head `521d9874...`, own
+  clean runner sequence prepare -Sha → clean → build → unit-tests →
+  selftest): `RWH status=build_ok`, ctest verbatim `100% tests passed
+  out of 438` + `RWH ctest_exit=0` + `RWH status=tests_ok`, `RWH
+  selftest_exit=0` + `RWH status=selftest_ok` (`"passed":true`);
+  standalone gate re-run headless: 6/6 PASSED with `selected=H264
+  Encoder MFT` + `smoke ok` ADOPTED (the expected outcome: MS-AVC
+  DX12 rejected headless, QSV rejected `smoke_queue_full` dead,
+  software H264 Encoder MFT passes the 24-frame sync smoke and is
+  adopted as the fallback).
 - **Test-side sync-aware burst — LANDED on this same branch (the
   follow-up the previous entry predicted).** The gate test's own
   feedBurst was 8 frames — below the software MFT's ~18-input
@@ -120,7 +264,8 @@ sessions (the existing smoke rejection is CORRECT).
   All waits bounded; the tests still assert real encoded output (the
   8-output floor + byte-level NAL assertions + 1:1 source_seq), never
   mere absence of death. NOT RUN on macOS (WIN32-only target) — the
-  PC gate verification is the parent pipeline's.
+  PC gate verification was done by the integrator at the exact branch
+  head (integration record above).
 
 **2026-12-06 — HI-BOX-NO-VIDEO-FIX-V2 (H-FOUND; branch
 `agent/H-FOUND/HI-BOX-NO-VIDEO-FIX-V2`, LOCAL / UNMERGED —
