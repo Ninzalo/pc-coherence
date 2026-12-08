@@ -10,6 +10,117 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory). Read it before touching the no-video path.
 
+## V6 NO-VIDEO FIX (host-side delivery starvation) — LOCAL / UNMERGED (2026-12-08)
+
+**Branch `agent/H-NET/HI-BOX-NO-VIDEO-FIX-V6`** (from main `ce0a7fb` — NOT
+merged, NOT deployed; PC checkout restored clean @ `ce0a7fb`, production
+host PID 3952 + charmap PID 7892 untouched). Residual no-video blocker
+AFTER V5: the host pacer emits ~46 AU/s into LatestFrameStore, but the
+wire carried only ~0.5 keyframes/s (~33 KB IDR bursts every ~2 s; the
+client decoded 0.5 fps — a blank window) — essentially every P-frame was
+dropped HOST-SIDE. The client receive→framing→feed→VT-decode path is
+clean (it faithfully decodes everything it receives): NOT a client bug,
+NOT environmental.
+
+**Mechanism (CONFIRMED — code reading + in-process RED jitter test).** Two
+compounding host-side delivery defects:
+1. POLLING MISS (primary): the push loop slept a FIXED 20 ms
+   (`kPushTickMs`) BEFORE any work each tick, then polled `latest()` once
+   and sent at most one frame per stream with a BLOCKING `sendAll`. No
+   `timeBeginPeriod` exists anywhere in the repo, so under Windows'
+   default timer resolution that sleep stretches; frames overwritten in
+   the drop-obsolete latest-slot between blind polls create `frame_seq`
+   gaps.
+2. GAP-DROP CASCADE: on any `frame_seq` gap the gap branch dropped every
+   non-keyframe (`obsolete_drops_++`) until the next SCHEDULED GOP
+   keyframe (~2 s) — one missed poll starved the stream for ~2 s
+   (keyframe-only delivery). Matches the pre-existing production
+   signature `packets_sent=1 / obsolete_drops=1621 / client 0 fps`. V5's
+   monotonic `frame_seq` + continuous feed removed the seq-RESET
+   starvation but not these two; the V5 in-process sustained test stayed
+   GREEN because its `sendAll` is fast (no real-network jitter) — the new
+   jitter test reproduces the wire condition in-process.
+
+**RED→GREEN (jitter test
+`MediaServerTest.FastProducerFeedDeliversEveryFrameNoStarvation` — real
+LatestFrameStore, 120 frames fed while the client does not read; the
+producer outruns the push loop, simulating the jitter condition):**
+- PRE-FIX (`519603f` tests-only RED): `packets_sent=2` of 120 fed,
+  `obsolete_drops=33` — the production signature family, in-process.
+- POST-FIX (`b459866`): `packets_sent=120`, `obsolete_drops=0`, wire
+  `frame_seq` strictly increasing, first packet a keyframe.
+
+**The fix (3 parts):**
+1. EVENT-DRIVEN PUSH LOOP (`b459866`; network/media_server.{hpp,cpp} +
+   app/LatestFrameStore.{hpp,cpp}): `IMediaFrameProvider` gained two
+   DEFAULTED virtuals (`frameGeneration()`, `waitForFrame(since,
+   timeout)`; the default IS the pre-V6 sleep — all 7 implementors keep
+   compiling with unchanged behavior). LatestFrameStore bumps a generation
+   + notifies a condition_variable on every store (notify OUTSIDE `mu_`;
+   no lost wakeup); the push loop captures the generation BEFORE reading
+   `latest()` and waits on it instead of sleeping blind — a frame stored
+   during a blocking `sendAll` wakes the loop immediately. The wait stays
+   BOUNDED by `kPushTickMs` and `stop()` does not notify the cv: join
+   latency and the zero-stream re-sync path are unchanged.
+2. IMMEDIATE KEYFRAME ON GAP (`ca0bcad`; network/media_server.{hpp,cpp} +
+   core/capture_session_manager.{hpp,cpp} + app/AppController.cpp
+   WIN32-ONLY wiring): the gap branch fires a `KeyframeRequestHook`
+   (edge-triggered per gap episode via `ConnStream::keyframe_requested`,
+   cleared when a keyframe is sent — a persistent gap cannot flood the
+   encoder) wired to the NEW public thread-safe
+   `CaptureSessionManager::requestKeyframe(window_id)`, which reuses the
+   EXISTING keyframe_requests mechanism: `Session::keyframe_pending` +
+   `notifyWorker` under `impl_->mu` (fixed lock order impl_->mu →
+   worker_mu) — the encoder call stays deferred to the session worker
+   (HI-BOX-ENCODE-CRASH-FIX H3) and is counted in
+   `metrics.keyframe_requests`. False for unknown/non-Running windows.
+   The starvation window collapses from ~2 s to ~1 frame.
+3. DELIVERY OBSERVABILITY (`5003454`; network/media_server.{hpp,cpp}):
+   periodic `media_stats` through the existing EventSink (production logs
+   `media.media_stats`): `frames_stored`, `packets_sent(+delta)`,
+   `obsolete_drops(+delta)`, `keyframes_sent`, `delivered_fps`,
+   `streams` — counters/rates ONLY, never frame content/pixels/secrets.
+   Cadence 2 s (the host Logger is append-only, no rotation). The
+   starvation tell is now readable live: keyframes_sent tracking the ~2 s
+   GOP while packets_sent stalls.
+
+**Tests (TDD; RED commits carry measured pre-fix evidence):** `519603f`
+(RED jitter + media_stats pins), `ca0bcad` adds
+`GapDropRequestsKeyframeAndResyncsImmediately` (RED: compile failure — no
+hook; GREEN: request on gap + correct window_id + edge-trigger no-spam
+over ~15 ticks + wire resync ≤2 s) and
+`CapturePipeline.RequestKeyframeIsDeferredToWorkerAndCounted` (RED: no
+member; GREEN incl. H3 thread-affinity — the deferred request lands on
+the encode thread, metrics counted, false for unknown + Paused).
+Operational note for future test authors: test-local hook state is
+heap-allocated because a test-body STACK std::mutex could not be locked
+from the push-loop worker on this toolchain (EINVAL) while heap/static
+storage works — production locks only long-lived heap mutexes and is
+unaffected.
+
+**Gates:** Mac ctest 410/410 (406 V5 + 4 new), client 2515 checks / 0
+failures (26 suites). PC @ exact branch head
+`ca0bcad06a7c3cee56382836dfafacdbeaa0a2d2`: runner `build_ok`
+(AppController.cpp recompiled for rwh-host — the Win32-only wiring's
+compile gate), full suite 464/464 (`tests_ok`, 409.85 s), all 4 new tests
+green, encoder regression H264EncoderMf 6/6, sustained delivery
+(env-gated run) PASS with `encoded=2684 packets=2684 drops=0
+consumer_fps=30.0 sessions=1 encoder=H264 Encoder MFT seq_monotonic=1
+verdict=PASS` — PERFECT delivery (V5 baseline under the polling loop:
+2644 packets / 40 drops / 29.5 fps). WGC consent-gated tests skip in
+session 0 (expected). `media_stats` live-log confirmation deferred to
+post-deploy E2E (requires a live client connection; the unit test proves
+the event + counters on Mac AND PC).
+
+**Protocol: untouched** — host-internal delivery fix; `media_stats` is a
+log event, the keyframe request reuses the internal mechanism (canonical
+protocol sha256 unchanged). **Ownership notes:** app/LatestFrameStore.*
+(H-* module-owner territory) carries the minimal notify-on-store
+addition; core/capture_session_manager.* gains the public
+requestKeyframe entry (file-level history: H-MEDIA media-pipeline file);
+app/AppController.cpp wiring is Win32-only (not Mac-compiled; the PC
+build is its compile gate).
+
 ## V5 NO-VIDEO FIX — MERGED (FF) @ 19db93de4cb412ea77f03c1da96c46cdd84d10b5 (2026-12-08)
 
 **MERGED (FF) to main @ `19db93de4cb412ea77f03c1da96c46cdd84d10b5`**
