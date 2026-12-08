@@ -8,17 +8,17 @@ import Metal
 /// headless test suite — which links `RemoteWindowsCore` only — can
 /// exercise the EXACT production wrap path with real CVPixelBuffers.
 ///
-/// V7 NOTE (this extraction PRESERVES the pre-fix behavior ON
-/// PURPOSE — the RED test pins it first): the wrap passes
-/// (width, height, planeIndex) = (0,0,0), per an SDK 27.2 comment that
-/// claimed this means "use source dimensions". On the macOS 27.2 CLT
-/// SDK that call FAILS with `kCVReturnPixelBufferNotMetalCompatible`
-/// (-6684) for IOSurface-backed decoder buffers (BOTH 420v and BGRA —
-/// reproduced on this machine), so the texture is nil and
-/// `VideoSurfaceView.render` silently drops EVERY frame — the BLANK
-/// video window. The dims fix (real `CVPixelBufferGetWidth/Height`)
-/// lands with the V7 fix commit. `Result` carries the status + the
-/// passed dims so the suite and the presentation log can see them.
+/// V7 FIX (primary — the BLANK root cause): the wrap passes the
+/// buffer's REAL source dimensions (`CVPixelBufferGetWidth/Height` +
+/// the plane index) to `CVMetalTextureCacheCreateTextureFromImage`.
+/// The pre-fix (0,0,0) — per an SDK 27.2 comment claiming "use source
+/// dimensions" — FAILS with `kCVReturnPixelBufferNotMetalCompatible`
+/// (-6684) on the macOS 27.2 CLT SDK for IOSurface-backed decoder
+/// buffers (BOTH 420v and BGRA — reproduced on this machine + pinned
+/// by `VideoPresentationSuite`), so the texture was nil and
+/// `VideoSurfaceView.render` silently dropped EVERY frame — the BLANK
+/// video window. `Result` carries the status + the passed dims so the
+/// suite and the presentation log can see them.
 public enum VideoTextureWrap {
     /// One wrap attempt's outcome.
     public struct Result {
@@ -30,29 +30,32 @@ public enum VideoTextureWrap {
         /// silent again).
         public let status: CVReturn
         /// The (width, height, planeIndex) ACTUALLY passed to the wrap
-        /// (pre-fix: (0,0,0) — the V7 bug; post-fix: the buffer's real
-        /// dimensions).
+        /// — the buffer's real dimensions (the suite asserts these
+        /// equal the buffer's dims; the pre-fix (0,0,0) pin failed).
         public let width: Int
         public let height: Int
         public let planeIndex: Int
     }
 
     /// Wrap plane `planeIndex` of `pixelBuffer` into an MTLTexture of
-    /// `pixelFormat` through `cache`.
+    /// `pixelFormat` through `cache`, passing the buffer's REAL source
+    /// dimensions.
     public static func wrap(_ pixelBuffer: CVPixelBuffer,
                             cache: CVMetalTextureCache,
                             pixelFormat: MTLPixelFormat = .bgra8Unorm,
                             planeIndex: Int = 0) -> Result {
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
         var texture: CVMetalTexture?
         let status = CVMetalTextureCacheCreateTextureFromImage(
             nil, cache, pixelBuffer, nil,
-            pixelFormat, 0, 0, planeIndex, &texture)
+            pixelFormat, width, height, planeIndex, &texture)
         guard status == kCVReturnSuccess, let texture else {
             return Result(texture: nil, status: status,
-                          width: 0, height: 0, planeIndex: planeIndex)
+                          width: width, height: height, planeIndex: planeIndex)
         }
         return Result(texture: CVMetalTextureGetTexture(texture),
                       status: status,
-                      width: 0, height: 0, planeIndex: planeIndex)
+                      width: width, height: height, planeIndex: planeIndex)
     }
 }

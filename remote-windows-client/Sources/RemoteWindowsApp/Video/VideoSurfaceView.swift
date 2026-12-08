@@ -318,11 +318,12 @@ final class VideoSurfaceView: VideoFrameSink {
 
     /// Decode a pixel buffer into a Metal texture through the
     /// `CVMetalTextureCache` (the §9 decoder-output surface).
-    /// V7 (HI-BOX-NO-VIDEO-FIX-V7): the wrap itself now lives in
-    /// `VideoTextureWrap` (RemoteWindowsCore) so the headless suite can
-    /// exercise the EXACT production path with real CVPixelBuffers —
-    /// this extraction preserves the pre-fix behavior (the (0,0,0)
-    /// dims are pinned RED by `VideoPresentationSuite` first).
+    /// V7 (HI-BOX-NO-VIDEO-FIX-V7): the wrap itself lives in
+    /// `VideoTextureWrap` (RemoteWindowsCore) so the headless suite
+    /// can exercise the EXACT production path with real
+    /// CVPixelBuffers — it passes the buffer's REAL source dimensions
+    /// (the pre-fix (0,0,0) failed -6684 on this SDK — the BLANK
+    /// root cause, pinned RED→GREEN by `VideoPresentationSuite`).
     private func makeTexture(from pixelBuffer: CVPixelBuffer) -> MTLTexture? {
         guard let textureCache else { return nil }
         return VideoTextureWrap.wrap(pixelBuffer, cache: textureCache).texture
