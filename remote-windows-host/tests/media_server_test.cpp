@@ -813,6 +813,190 @@ TEST(MediaServerTest, SeqResetBurstStarvesStreamMechanism) {
   server.stop();
 }
 
+// HI-BOX-NO-VIDEO-FIX-V6 (Fix 1): the DELIVERY STARVATION under a
+// producer that outruns the push loop — the residual no-video blocker
+// the V5 in-process sustained test MISSED (its sendAll never jittered,
+// so the 20ms poll kept up: 2684 encoded -> 2645 packets, 29.6 fps
+// GREEN while the real wire starved at ~0.5 keyframes/s).
+//
+// Mechanism (confirmed by code reading + this test): the push loop
+// slept a FIXED kPushTickMs (20ms, media_server.hpp) FIRST and polled
+// latest() once per tick; with no timeBeginPeriod in the repo,
+// Windows' default timer resolution stretches that sleep to ~31ms
+// while the pacer emits every ~21.7ms (~46 AU/s) — frames were
+// overwritten in the drop-obsolete slot between ticks, every skipped
+// P-frame hit the gap-drop (wait for the next SCHEDULED keyframe,
+// ~2s GOP), and the stream collapsed to keyframe-only delivery
+// (measured 2026-12-08: ~0.5 keyframes/s on the wire, client 0.5 fps,
+// blank window; the pre-V5 signature was packets_sent=1 /
+// obsolete_drops=1621).
+//
+// This test reproduces the condition in-process: a producer feeds the
+// REAL LatestFrameStore at 200 AU/s (5ms spacing — 4x the push loop's
+// 50 ticks/s polling rate: the same producer-outruns-the-poll
+// relationship as production, scaled so the mechanism is deterministic
+// on both platforms), keyframe every 12 frames (the MFT GOP
+// stand-in), monotonic frame_seq (the V5 continuous-feed contract —
+// this test isolates the DELIVERY layer). The fix's contract:
+//   * packets_sent >= 90% of frames fed (delivery keeps up under load)
+//   * obsolete_drops <= 5% of frames fed (the overwrite->gap->drop
+//     cascade is gone)
+//   * the first packet is still a keyframe (§9.5 preserved)
+//   * wire frame_seq strictly increasing (in-order delivery; +1
+//     contiguity is pinned by ContinuousFeedMonotonicSeqDeliversEvery
+//     Frame at the human-rate cadence)
+// PRE-FIX this test is RED: the 20ms poll samples the drop-obsolete
+// slot ~4 frames late, almost every sample is a seq gap on a
+// non-keyframe -> dropped; only the rare tick that samples a keyframe
+// resyncs (expected single-digit packets of 120, drops in the dozens+).
+TEST(MediaServerTest, FastProducerFeedDeliversEveryFrameNoStarvation) {
+  media::StreamRegistry streams;
+  FixedShared shared;
+  app::LatestFrameStore store;  // the REAL drop-obsolete store
+  TestKeys keys;
+  FakeAead aead;
+  net::MediaServer server(aead, streams, store, keys, shared, testNonce());
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err));
+  const uint16_t port = server.port(err);
+
+  MediaClient c;
+  ASSERT_TRUE(c.connect(port, err));
+  ASSERT_EQ(c.handshake(), 0x01);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));  // register
+
+  // The producer: 120 frames at 200 AU/s (5ms apart), keyframe every
+  // 12 frames. The client does NOT read during the feed (the socket
+  // buffers the loopback traffic) — the feed rate vs the push-loop
+  // drain rate is the only variable under test.
+  constexpr uint32_t kFrames = 120;
+  constexpr uint32_t kKeyframeEvery = 12;
+  std::thread producer([&] {
+    for (uint32_t seq = 0; seq < kFrames; seq++) {
+      store.onEncodedFrame(frame(seq, seq % kKeyframeEvery == 0, 'a'));
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  });
+  producer.join();
+
+  // Drain what reached the wire (bounded): the §9.5 first-packet gate
+  // and the in-order delivery are checked on the CLIENT side (wire
+  // truth, not just server counters). The final readPacket times out
+  // (~1s SO_RCVTIMEO) once the channel drained — bounded.
+  std::vector<uint32_t> wire_seqs;
+  bool first_kf = false;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  while (std::chrono::steady_clock::now() < deadline) {
+    media::MediaHeader h;
+    std::vector<uint8_t> pt;
+    if (!c.readPacket(h, pt)) break;  // channel drained (or starved)
+    if (wire_seqs.empty())
+      first_kf = (h.flags & media::kFlagKeyframe) != 0;
+    wire_seqs.push_back(h.frame_seq);
+  }
+  // Let any straggler sends land, then read the server counters.
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  const uint64_t sent = server.packetsSent();
+  const uint64_t drops = server.obsoleteDrops();
+
+  EXPECT_TRUE(first_kf)
+      << "PROTOCOL §9.5: the first packet on a stream MUST be a keyframe";
+  for (size_t i = 1; i < wire_seqs.size(); i++) {
+    EXPECT_GT(wire_seqs[i], wire_seqs[i - 1])
+        << "wire frame_seq not strictly increasing/in-order";
+  }
+  EXPECT_GE(sent, kFrames * 9 / 10)
+      << "delivery starved under producer load: packets_sent=" << sent
+      << " of " << kFrames << " fed, obsolete_drops=" << drops
+      << " — the push loop is still polling, not event-driven "
+         "(HI-BOX-NO-VIDEO-FIX-V6 Fix 1 regressed: the 20ms poll "
+         "misses frames the drop-obsolete slot then overwrites)";
+  EXPECT_LE(drops, kFrames / 20)
+      << "obsolete_drops=" << drops << " of " << kFrames
+      << " fed — the overwrite->gap->drop cascade is active "
+         "(HI-BOX-NO-VIDEO-FIX-V6 Fix 1 regressed)";
+  server.stop();
+}
+
+// HI-BOX-NO-VIDEO-FIX-V6 (Fix 3): delivery observability. The
+// packetsSent()/obsoleteDrops() counters existed since RW-H-014 but
+// were NEVER logged — the 2026-12-08 delivery starvation could not be
+// read live (the diagnosis needed NIC wire sampling). The push loop
+// now emits a structured "media_stats" event periodically while a
+// media connection is pushing: counters/rates ONLY (never frame
+// content, keys, nonces, or window titles — house log rules). This
+// test pins the event's existence, its counter fields, and its
+// secret-freeness. PRE-FIX this test is RED: no media_stats event is
+// ever emitted (the bounded wait below expires).
+TEST(MediaServerTest, MediaStatsEventReportsDeliveryCounters) {
+  media::StreamRegistry streams;
+  FixedShared shared;
+  app::LatestFrameStore store;
+  TestKeys keys;
+  FakeAead aead;
+  std::mutex ev_mu;
+  std::vector<std::pair<std::string, std::string>> events;
+  net::MediaServer server(aead, streams, store, keys, shared, testNonce(),
+                          [&](const std::string& event,
+                              const std::string& detail) {
+                            std::lock_guard<std::mutex> lk(ev_mu);
+                            events.push_back({event, detail});
+                          });
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err));
+  const uint16_t port = server.port(err);
+
+  MediaClient c;
+  ASSERT_TRUE(c.connect(port, err));
+  ASSERT_EQ(c.handshake(), 0x01);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));  // register
+
+  // Feed a few frames so packets flow (the stats ride the push loop).
+  for (uint32_t seq = 0; seq < 5; seq++) {
+    store.onEncodedFrame(frame(seq, seq == 0, 'a'));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  // Bounded wait for the media_stats event (periodic ~2s).
+  bool found = false;
+  std::string detail;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(8);
+  while (!found && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::lock_guard<std::mutex> lk(ev_mu);
+    for (const auto& ev : events) {
+      if (ev.first == "media_stats") {
+        found = true;
+        detail = ev.second;
+        break;
+      }
+    }
+  }
+  ASSERT_TRUE(found)
+      << "no media_stats event within 8s — the delivery counters "
+         "(packetsSent/obsoleteDrops) are still invisible live "
+         "(HI-BOX-NO-VIDEO-FIX-V6 Fix 3 regressed)";
+  // Counter fields present (counters/rates only).
+  EXPECT_NE(detail.find("frames_stored="), std::string::npos);
+  EXPECT_NE(detail.find("packets_sent="), std::string::npos);
+  EXPECT_NE(detail.find("obsolete_drops="), std::string::npos);
+  EXPECT_NE(detail.find("keyframes_sent="), std::string::npos);
+  EXPECT_NE(detail.find("delivered_fps="), std::string::npos);
+  // Secret-free: the session key must NEVER appear (house log rules).
+  EXPECT_EQ(detail.find(TestKeys::kKey), std::string::npos);
+  // The existing handshake_accept event still fires (EventSink intact).
+  bool saw_accept = false;
+  {
+    std::lock_guard<std::mutex> lk(ev_mu);
+    for (const auto& ev : events)
+      if (ev.first == "handshake_accept") saw_accept = true;
+  }
+  EXPECT_TRUE(saw_accept) << "the existing handshake_accept event regressed";
+  server.stop();
+}
+
 TEST(PairedKeyStoreTest, RefcountsAndTransitions) {
   app::PairedKeyStore store;
   std::vector<std::string> new_keys;
