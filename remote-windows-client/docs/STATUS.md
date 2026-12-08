@@ -1,5 +1,111 @@
 # macOS Client — STATUS
 
+## V7 NO-VIDEO FIX (client video presentation) — LOCAL/UNMERGED (2026-12-08)
+
+Branch `agent/C-WINDOWS/HI-BOX-NO-VIDEO-FIX-V7` (code head
+`8d920217a6f0e4b2824e4448a54257402be30e61`; base = main
+`1814204d75a5b744fa3f316632fa4e0e4996f982`) — **LOCAL/UNMERGED**; the
+INTEGRATION child adjudicates ownership and merges. This is the
+CLIENT-side half of the no-video chain: the host side is fully fixed
+(V5 encoder + V6 delivery — the stream flows at ~46 fps and the client
+DECODES ~45.5 fps), but the video window was BLANK: the Metal
+presentation never presented a drawable.
+
+**Root causes (E2E-reproduced + code-verified + re-verified on THIS
+machine, macOS 27.2 CLT, Apple M5 Pro):**
+1. **BLANK (primary).** `VideoSurfaceView.makeTexture` passed
+   (width, height, planeIndex) = (0,0,0) to
+   `CVMetalTextureCacheCreateTextureFromImage` — an SDK 27.2 comment
+   claimed that means "use source dimensions", but on this SDK the
+   call FAILS with `kCVReturnPixelBufferNotMetalCompatible` (-6684)
+   for IOSurface-backed decoder buffers (BOTH 420v and BGRA —
+   reproduced on this machine, pinned by `VideoPresentationSuite`).
+   The texture came back nil → `render()`'s
+   `guard let texture = makeTexture(...) else { return }` silently
+   early-returned EVERY frame → the CAMetalLayer never presented even
+   a cleared drawable → the window showed its uniform dark-gray
+   background (E2E-measured meanLum 39.00, 1 distinct color) while the
+   client decoded real ~3.4 KB/frame content. (render() clears to
+   BLACK before drawing, so a presented-but-empty drawable would be
+   BLACK (0); the observed lum-39 — not black — proves render()
+   returned BEFORE the first present, every frame.)
+2. **COLOR (secondary).** `VideoPipeline` created the VT session with
+   `imageBufferAttributes: nil` → the HW H.264 decoder emits its
+   native YUV 420v (two planes), but presentation samples a SINGLE
+   `bgra8Unorm` texture → the Y luma plane is misread as BGRA → a
+   garbled/gray image even after the dims fix.
+3. **INVISIBILITY (why it took so long).** EVERY early return in
+   `render()` was a silent `else { return }` — no log, no metric.
+
+**The fix (V7) — 5 commits on the branch:**
+1. **DIMS (primary).** The wrap — extracted verbatim into
+   `Sources/RemoteWindowsCore/Video/VideoTextureWrap.swift` (a
+   testable seam the headless suite can exercise; `VideoSurfaceView`
+   delegates to it) — now passes the buffer's REAL
+   `CVPixelBufferGetWidth/Height` + plane index. Verified on this
+   machine: real IOSurface-backed BGRA + 420v buffers wrap to valid
+   MTLTextures (pre-fix: -6684 → nil).
+2. **COLOR — approach (A): request BGRA from VideoToolbox**
+   (`VideoPipeline.startIfPossible`, `imageBufferAttributes` =
+   `{kCVPixelFormatType_32BGRA}`). Chosen over (B) (YUV→RGB
+   two-texture path) because (A) is verified working on this machine:
+   the probe decoded the repo fixture two ways — nil attrs → 420v
+   (0x34323076); BGRA attrs → **BGRA (0x42475241)** 160x120, session
+   create noErr both ways. The existing bgra8Unorm shader samples the
+   VT-converted BGRA — no shader change. (B) was also verified
+   mechanically feasible (per-plane wraps Y `r8Unorm` + UV `rg8Unorm`
+   succeed on this SDK) as a documented fallback.
+3. **OBSERVABILITY.** `render()` now `os_log`s (Logger, subsystem
+   `com.pc-coherence.remotewindows` — the shipped app's real bundle
+   identifier — category `VideoPresentation`) at EVERY early return:
+   the guard reason + state (which object is nil, buffer dims/pixel
+   format, the wrap CVReturn, the dims actually passed). STATE ONLY —
+   never pixel content or frame data. The next presentation defect is
+   diagnosable instead of invisible.
+
+**TDD — RED→GREEN on THIS machine (the defect is SDK-specific):**
+- RED (head `fd18275`, pre-fix code): `VideoPresentationSuite` — real
+  IOSurface-backed CVPixelBuffers through the PRODUCTION wrap path:
+  (0,0,0) → -6684 → nil → the BGRA + 420v wrap cases FAIL
+  (reproducing the BLANK); the VT decode-output case FAILS (420v ≠
+  32BGRA). The focused mechanism pin ((0,0,0) fails / explicit dims
+  succeed) PASSES — it pins the SDK behavior, not the production
+  path. `TOTAL: 2527 checks across 26 suites, 9 failure(s)`.
+- GREEN (head `83a7f2b` + observability `8d92021`): all four pins
+  pass (valid textures, correct dims/format; VT output 32BGRA through
+  the production `VideoPipeline` with the repo fixture).
+
+**Gates (this branch, all run on this machine 2026-12-08):**
+- Client suite: `swift run RemoteWindowsAppTests` → **2532 checks /
+  0 failures** (baseline 2515/0 re-verified pre-change at `1814204…`
+  + 17 new checks; the runner's hardcoded "26 suites" label is stale
+  — pre-existing — and was left as-is per repo note).
+- `swift build` + `swift build -c release` (all targets): exit 0.
+- Host sanity (client-only fix — zero host files touched):
+  `ctest --test-dir remote-windows-host/build` → **410/410 PASS**
+  (unchanged).
+- Win32 host targets: **NOT RUN** on macOS by design.
+- NOT verified here (separate post-merge step, per the task): the
+  definitive visual proof (the video window showing live,
+  correctly-colored content) — that is the post-merge E2E with the
+  REBUILT client. No merge / deploy / E2E / reboot was performed; the
+  production V6 host (PID 12844) was untouched; the protocol (host
+  canonical + client pinned snapshot) was untouched (this is a
+  client-internal decode/presentation fix — no schema change).
+
+**Cross-owner flag:** the fix spans `Sources/RemoteWindowsApp/Video/
+VideoSurfaceView.swift` (AGENTS.md: RemoteWindowsApp = C-FOUND +
+module owners) and `Sources/RemoteWindowsCore/Video/VideoPipeline.swift`
++ the new `Sources/RemoteWindowsCore/Video/VideoTextureWrap.swift`
+(RemoteWindowsCore = C-WINDOWS / C-PERF / C-POWER). The branch is
+named for the DOMINANT owner of the primary defect site:
+`VideoSurfaceView.swift`'s lineage is C-WINDOWS (commits 4276cfd
+RW-C-007, f0ce37b RW-C-008, aaafaef RW-C-011) and C-WINDOWS is the
+most-cited role in this doc (16 task IDs). The `VideoPipeline.swift`
+edit (C-MEDIA/C-CONNECTION lineage: 99d8f89 RW-C-015, 8d7c1a3
+RW-C-012) is a single-attribute change, flagged here for the
+INTEGRATION child's ownership adjudication. AGENTS.md was NOT edited.
+
 ## CURRENT STATE (2026-12-05, latest version — LATEST-VERSION-FINAL docs pass)
 
 Branch `agent/DOCS/LATEST-VERSION-FINAL` — **MERGED (FF) @
