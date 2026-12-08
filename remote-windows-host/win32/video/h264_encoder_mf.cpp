@@ -365,6 +365,42 @@ HRESULT pull_one_output_sync(IMFTransform* t, DWORD deadline_ms,
   return fails >= 5 ? kSyncDrainFailed : kMfNeedMoreInput;
 }
 
+// HI-BOX-NO-VIDEO-FIX-V5: ONE ProcessOutput attempt, no polling, no
+// sleep — the cost model for the continuous-feed pump. The software
+// MFT's steady state is ~1 ready output per fed frame; this returns
+// it immediately, and when nothing is ready it returns in ~0.1-1 ms
+// (the probe-verified single-attempt poll; pull_one_output_sync's
+// Sleep(10)/deadline cadence is for bounded DRAINS, not for a pump
+// that must fit inside a 33 ms feed budget). Returns the sample on
+// S_OK+sample (caller releases); the underlying HRESULT otherwise
+// (kMfNeedMoreInput / kSyncDrainFailed-style hard results included).
+HRESULT pull_ready_output_once(IMFTransform* t, IMFSample** out_sample) {
+  *out_sample = nullptr;
+  IMFSample* os = nullptr;
+  if (FAILED(MFCreateSample(&os))) return E_OUTOFMEMORY;
+  IMFMediaBuffer* ob = nullptr;
+  if (FAILED(MFCreateMemoryBuffer(8 * 1024 * 1024), &ob))) {
+    os->Release();
+    return E_OUTOFMEMORY;
+  }
+  os->AddBuffer(ob);
+  ob->Release();
+  MFT_OUTPUT_DATA_BUFFER odb;
+  memset(&odb, 0, sizeof(odb));
+  odb.dwStreamID = 0;
+  odb.pSample = os;
+  DWORD ost = 0;
+  const HRESULT ho = t->ProcessOutput(0, 1, &odb, &ost);
+  if (SUCCEEDED(ho) && odb.pSample) {
+    IMFSample* rs = odb.pSample;
+    if (rs != os) os->Release();  // defensive (AddBuffer takes ownership)
+    *out_sample = rs;
+    return S_OK;
+  }
+  os->Release();
+  return ho;
+}
+
 // LEAK teardown for a SMOKED candidate (HI-BOX-NO-VIDEO-FIX Fix 6):
 // EOS + bounded drain (quiesce the MFT's worker thread), then LEAK the
 // whole COM set — deliberately NOT released. Measured fault model: the
@@ -503,8 +539,14 @@ IMFAsyncResult* EventSink::take_pending() {
 // ------------------------------------------------------------- MfH264Encoder
 
 MfH264Encoder::MfH264Encoder(std::string window_id,
-                             core::IEncodedFrameConsumer& sink)
-    : window_id_(std::move(window_id)), sink_(sink) {
+                             core::IEncodedFrameConsumer& sink,
+                             uint32_t initial_frame_seq)
+    : window_id_(std::move(window_id)), sink_(sink),
+      // HI-BOX-NO-VIDEO-FIX-V5: seed the output frame_seq counter so
+      // a re-established MFT continues the stream's sequence instead
+      // of restarting at 0 (the reset starved the MediaServer
+      // gap-drop: see the header comment).
+      out_frame_seq_(initial_frame_seq) {
   InitializeCriticalSection(&q_cs_);
   q_cs_inited_ = true;
 }
@@ -882,6 +924,19 @@ bool MfH264Encoder::startInner(uint32_t width, uint32_t height,
   //    tried; if none produces output, start() fails honestly (the
   //    session never looks "running" at ~0 fps). The smoke result is
   //    cached per candidate per process (candidateSmokeCache).
+  // HI-BOX-NO-VIDEO-FIX-V5 (2026-12-08) UPDATES the preference order:
+  //    the in-box SOFTWARE "H264 Encoder MFT" is now FIRST
+  //    (core::encoderCandidatePreference), then Microsoft AVC, then
+  //    Quick Sync, then the rest. Measured on this platform the
+  //    hardware candidates are broken (MS-AVC: cannot be adopted on a
+  //    clean boot — negotiate_failed=80004005 — and dies mid-stream
+  //    with 0x887A0005 -> D3D12 0x887A0020; QSV: smoke_queue_full),
+  //    while the software MFT sustained 30.16 fps @466x538 for 120 s
+  //    with zero backpressure and flat memory (C:\rwh\diag\
+  //    enc_probe.cpp sus mode). The hardware candidates remain as
+  //    smoke-gated fallbacks; the software MFT's smoke uses the
+  //    sync-candidate 24-frame burst (tryCandidate: ~18 inputs of
+  //    lookahead would wrongly reject an 8-frame burst).
   std::vector<std::string> names;
   names.reserve(order.size());
   for (const auto& c : order) names.push_back(c.name);
@@ -1659,6 +1714,48 @@ void MfH264Encoder::pumpUntil(uint32_t timeout_ms) {
       markMftAbort();
       return;
     }
+  }
+}
+
+void MfH264Encoder::pumpReadyOutputs() {
+  // HI-BOX-NO-VIDEO-FIX-V5: continuous-feed pump — deliver the
+  // outputs that are READY NOW and return (no deadline spin). This is
+  // the production counterpart of the probe-verified interleave
+  // (C:\rwh\diag\enc_probe.cpp sustain_diag: feed one frame -> pump
+  // the ready outputs -> pace; 30.16 fps sustained @466x538, 120 s,
+  // zero backpressure, flat memory). The bounded pumpUntil cadence
+  // (~50 ms per call) would eat the 33 ms frame budget of a 30 fps
+  // feed loop; this call costs ~0.1-1 ms when nothing is ready.
+  if (!started_ || dead_ || !mft_) return;
+  try {
+    if (sync_mft_) {
+      // Bounded: at most 8 ready outputs per call (steady state is
+      // ~1 per fed frame; the bound contains a pathological burst
+      // without unbounding the feed loop).
+      for (int i = 0; i < 8; ++i) {
+        IMFSample* o = nullptr;
+        const HRESULT hr = pull_ready_output_once(mft_, &o);
+        if (hr != S_OK || !o) break;  // nothing more ready (or hard)
+        deliverOutput(o);
+        o->Release();
+        if (dead_) break;  // deliverOutput -> markMftAbort containment
+      }
+      return;
+    }
+    // Async MFT: dispatch whatever events are pending RIGHT NOW
+    // (no wait — the envelope path keeps using pumpUntil). Bounded
+    // like every event loop here.
+    int dispatched = 0;
+    while (event_sink_ && gen_ && !dead_ && dispatched < 16) {
+      IMFAsyncResult* ar = event_sink_->take_pending();
+      if (!ar) break;
+      dispatchEvent(ar);
+      ++dispatched;
+    }
+  } catch (...) {
+    // Same containment as pumpUntil: a MFT C++ exception unwinding
+    // across the COM boundary here would std::terminate the process.
+    markMftAbort();
   }
 }
 

@@ -182,7 +182,17 @@ struct MftSetup {
 class MfH264Encoder final : public core::IVideoEncoder {
  public:
   // `sink` must outlive the encoder (seam contract).
-  MfH264Encoder(std::string window_id, core::IEncodedFrameConsumer& sink);
+  // HI-BOX-NO-VIDEO-FIX-V5: `initial_frame_seq` seeds the output
+  // frame_seq counter. The wrapper passes (last delivered seq + 1) on
+  // every re-establish so frame_seq stays MONOTONIC for the whole
+  // capture stream across MFT re-creations — the pre-fix per-instance
+  // reset to 0 made the MediaServer gap-drop treat every post-batch
+  // frame as obsolete (and the seq-0 keyframe as a duplicate of the
+  // already-sent seq 0), starving the stream (measured 2026-12-07:
+  // 56 encoded -> 1 packet, 1621 obsolete_drops). Default 0 keeps
+  // every existing caller's behavior.
+  MfH264Encoder(std::string window_id, core::IEncodedFrameConsumer& sink,
+                uint32_t initial_frame_seq = 0);
   ~MfH264Encoder() override;  // calls stop() if still running
 
   MfH264Encoder(const MfH264Encoder&) = delete;
@@ -231,6 +241,26 @@ class MfH264Encoder final : public core::IVideoEncoder {
   // True after an MFT-level MEError (the instance is unusable; encodeFrame
   // returns false until stop()).
   bool dead() const { return dead_; }
+
+  // HI-BOX-NO-VIDEO-FIX-V5: the adopted backend is the SYNC MFT (the
+  // in-box software "H264 Encoder MFT" — no event model, system-memory
+  // NV12, no D3D12 device). The app-layer wrapper uses this to select
+  // the CONTINUOUS-FEED path (probe-verified stable for 120 s @30 fps:
+  // one MFT instance for the stream's lifetime, feed -> pump-ready
+  // interleave) over the 8-frame batch envelope, which is tuned for
+  // the ASYNC hardware MFTs (measured 2026-11-28: those wedge or kill
+  // the host on sustained interleaved input past the envelope).
+  bool syncBackend() const { return sync_mft_; }
+
+  // HI-BOX-NO-VIDEO-FIX-V5: continuous-feed pump — deliver the
+  // outputs that are READY NOW and return. Sync MFT: bounded
+  // single-attempt ProcessOutput polls (the probe-verified interleave
+  // cadence); async MFT: dispatch whatever events are pending right
+  // now (no wait). Cheap enough to sit inside a 30 fps feed loop —
+  // the pumpUntil cadence (~50 ms per call, deadline-bounded) is not.
+  // Contained like every other MFT entry point (an MFT C++ exception
+  // must never cross the COM boundary). No-op when not started/dead.
+  void pumpReadyOutputs();
 
  private:
   // Full setup of one candidate MFT: activate + async unlock + (D3D12

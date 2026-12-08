@@ -56,6 +56,37 @@
 // output); with data in flight it RE-ESTABLISHES (drain + EOS + fresh
 // MFT -> IDR) instead of the measured-wedge mid-stream flush.
 //
+// HI-BOX-NO-VIDEO-FIX-V5 (2026-12-08) — CONTINUOUS FEED for the
+// SYNC (software) backend + MONOTONIC frame_seq across re-establish:
+//
+//  * The 8-frame batch envelope above is tuned for the ASYNC hardware
+//    MFTs ("8-frame burst -> 8 outputs"; the measured wedge model).
+//    The in-box SOFTWARE "H264 Encoder MFT" (sync, no event model)
+//    was measured STABLE under continuous interleaved feeding —
+//    30.16 fps @466x538 for 120 s AND 30.11 fps @1920x1080 for 90 s,
+//    zero backpressure, flat memory (C:\rwh\diag\enc_probe.cpp sus
+//    mode) — and its ~18-23-frame lookahead STARVES under the
+//    8-frame envelope (a batch never reaches the first output; only
+//    the EOS-flush emits, in ~8-frame bursts). When the adopted
+//    backend is sync (inner->syncBackend()), this wrapper now runs
+//    ONE MFT instance for the stream's lifetime: feed -> pump the
+//    READY outputs (pumpReadyOutputs, ~0.1-1 ms) -> next feed. The
+//    async/hardware path keeps the measured-safe envelope UNCHANGED.
+//
+//  * frame_seq is now MONOTONIC for the whole capture stream: the
+//    wrapper tracks the last delivered seq and seeds every
+//    re-established MFT with (last + 1) (MfH264Encoder ctor). The
+//    pre-fix per-instance reset to 0 made the MediaServer gap-drop
+//    treat every post-batch frame as obsolete — and the re-establish
+//    keyframe (seq 0) as a DUPLICATE of the already-sent seq 0 — so
+//    the stream could never resync (measured 2026-12-07: 56 encoded
+//    -> packets_sent=1, obsolete_drops=1621, client 0 fps).
+//
+//  * Leak rate: continuous mode leaks ONE MFT COM set per capture
+//    session (stop()), not one per 8-frame batch. The software MFT
+//    creates NO D3D12 device (setupMft gates that on "Microsoft
+//    AVC"), so the per-batch device-pair leak does not apply to it.
+//
 // WIN32 ONLY (includes the Win32 MF backend); NOT RUN on macOS by
 // design (AGENTS.md). Follows the repo convention for Win32-only
 // headers (guarded by `#ifdef _WIN32`).
@@ -140,6 +171,15 @@ class PacedMfH264Encoder final : public core::IVideoEncoder {
     PacedMfH264Encoder& owner;
     void onEncodedFrame(const core::EncodedFrame& frame) override {
       owner.delivered_this_session_++;
+      // HI-BOX-NO-VIDEO-FIX-V5: track the stream's seq high-water so
+      // every re-established inner MFT continues the sequence instead
+      // of restarting at 0 (the reset starved the MediaServer
+      // gap-drop: 56 encoded -> 1 packet, 1621 obsolete_drops,
+      // measured 2026-12-07). Written on the worker thread (the only
+      // pump thread); read by ensureInner (worker thread via
+      // recycle/requestKeyframe; caller thread via the defensive
+      // start() re-establish, which runs before any feed).
+      owner.next_frame_seq_.store(frame.frame_seq + 1);
       owner.real_sink_.onEncodedFrame(frame);
     }
     void onEncoderError(const std::string& window_id,
@@ -193,6 +233,21 @@ class PacedMfH264Encoder final : public core::IVideoEncoder {
   uint32_t batch_count_ = 0;  // inputs fed to the current inner (worker
                               // thread only)
   std::atomic<uint32_t> delivered_this_session_{0};
+  // HI-BOX-NO-VIDEO-FIX-V5: the frame_seq the NEXT (re-established)
+  // inner MFT must start from — (last delivered seq + 1), tracked in
+  // InnerSink::onEncodedFrame. Keeps frame_seq MONOTONIC for the
+  // stream's lifetime across MFT re-creations (the per-instance reset
+  // made the MediaServer gap-drop starve the stream — see the file
+  // header). Atomic: written on the worker thread, read by
+  // ensureInner (both threads documented above).
+  std::atomic<uint32_t> next_frame_seq_{0};
+  // HI-BOX-NO-VIDEO-FIX-V5: the adopted inner backend is the SYNC
+  // (software) MFT -> CONTINUOUS FEED (one instance for the stream's
+  // lifetime: feed -> pump the READY outputs -> next feed; no 8-frame
+  // envelope, no per-batch re-create). Set in ensureInner() from
+  // inner->syncBackend(); false = the async/hardware envelope path
+  // (the measured-safe 2026-11-28 behavior, UNCHANGED).
+  bool continuous_ = false;
   // HI-BOX-NO-VIDEO-FIX (Fix 7): the adoption report fired once per
   // capture session (InnerSink::onEncoderAdopted gate).
   std::atomic<bool> adoption_reported_{false};
@@ -225,7 +280,10 @@ PacedMfH264Encoder::PacedMfH264Encoder(std::string window_id,
 PacedMfH264Encoder::~PacedMfH264Encoder() { stop(); }
 
 bool PacedMfH264Encoder::ensureInner() {
-  auto enc = std::make_unique<win32::MfH264Encoder>(window_id_, inner_sink_);
+  // HI-BOX-NO-VIDEO-FIX-V5: seed the inner with the stream's seq
+  // high-water so frame_seq stays monotonic across re-establishes.
+  auto enc = std::make_unique<win32::MfH264Encoder>(window_id_, inner_sink_,
+                                                    next_frame_seq_.load());
   if (!enc->start(width_, height_, fps_)) {
     // HI-BOX-ENC-FIX: capture the per-candidate detail BEFORE `enc`
     // goes out of scope and is destroyed (the failure path releases
@@ -244,6 +302,10 @@ bool PacedMfH264Encoder::ensureInner() {
     return false;
   }
   selected_ = enc->selectedEncoder();
+  // HI-BOX-NO-VIDEO-FIX-V5: the adopted backend decides the feed
+  // strategy — sync (software) MFT -> continuous feed; async
+  // (hardware) MFT -> the measured-safe 8-frame envelope.
+  continuous_ = enc->syncBackend();
   start_detail_.clear();
   inner_ = std::move(enc);
   ++sessions_;
@@ -330,6 +392,30 @@ bool PacedMfH264Encoder::encodeFrame(const core::CapturedFrame& frame) {
       recycle(kRecycleDrainMs);
       if (!inner_) return false;
     }
+    if (continuous_) {
+      // HI-BOX-NO-VIDEO-FIX-V5: CONTINUOUS FEED (sync/software MFT).
+      // ONE instance for the stream's lifetime — NO 8-frame envelope,
+      // NO per-batch re-create (the envelope is tuned for the async
+      // hardware MFTs; the software MFT's ~18-23-frame lookahead
+      // starves under it, and the per-batch re-create leaked a COM
+      // set per batch AND reset frame_seq, which starved the
+      // MediaServer gap-drop — measured 2026-12-07: 56 encoded ->
+      // 1 packet, 1621 obsolete_drops). Feed one frame, then deliver
+      // the outputs that are READY NOW (pumpReadyOutputs: ~0.1-1 ms
+      // when nothing is ready — the pumpUntil ~50 ms cadence would
+      // eat the 33 ms budget of a 30 fps feed loop). This is the
+      // probe-verified interleave (enc_probe.cpp sustain_diag:
+      // 30.16 fps @466x538 sustained 120 s, zero backpressure, flat
+      // memory). frame_seq stays monotonic (the inner is seeded with
+      // the stream's high-water on every re-establish above).
+      const bool ok = inner_ && inner_->encodeFrame(frame);
+      if (ok) {
+        ++batch_count_;
+        inner_->pumpReadyOutputs();
+      }
+      return ok;
+    }
+    // ---- async/hardware envelope path (measured-safe, UNCHANGED) ----
     if (batch_count_ >= kBatchEnvelope) {
       // The measured <=8-frame batch envelope: this MFT session is
       // spent. Re-establish BEFORE feeding the next input (EOS ->

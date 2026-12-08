@@ -386,13 +386,15 @@ void MediaServer::pushLoop(std::shared_ptr<Conn> conn) {
         if (!st.has_sent) {
           // §9.5: the first packet on this stream MUST be a keyframe.
           // The encoder emits keyframes only at batch boundaries
-          // (PacedMfH264Encoder re-establish), so between boundaries
-          // the drop-obsolete latest() slot holds a NON-keyframe and
-          // a fresh connection would starve on the gate (measured
-          // T2-DEBUG-2: the gate skipped every tick while the live
-          // latest was a non-keyframe). The provider's retained most-
-          // recent keyframe is the §9.5 anchor: when the live latest
-          // is absent or not a keyframe, start on it instead.
+          // (PacedMfH264Encoder re-establish) — or, under the V5
+          // continuous software feed, at the MFT's GOP cadence — so
+          // between boundaries the drop-obsolete latest() slot holds
+          // a NON-keyframe and a fresh connection would starve on the
+          // gate (measured T2-DEBUG-2: the gate skipped every tick
+          // while the live latest was a non-keyframe). The provider's
+          // retained most-recent keyframe is the §9.5 anchor: when
+          // the live latest is absent or not a keyframe, start on it
+          // instead.
           if (!frame || !frame->keyframe) {
             frame = frames_.latestKeyframe(id);
           }
@@ -422,6 +424,16 @@ void MediaServer::pushLoop(std::shared_ptr<Conn> conn) {
           // Gap + non-keyframe: obsolete for this connection. Drop
           // (never queue stale video, FR-06) and wait for the next
           // keyframe (resync point).
+          //
+          // HI-BOX-NO-VIDEO-FIX-V5: with the continuous software feed
+          // frame_seq is MONOTONIC for the stream's lifetime (the
+          // wrapper seeds every re-established MFT with the stream's
+          // high-water), so this branch does not fire for a healthy
+          // stream — the pre-fix per-batch frame_seq reset made every
+          // post-boundary non-keyframe land here (measured 2026-12-07:
+          // 1621 obsolete_drops, 1 packet, and the re-establish
+          // keyframe skipped as a "duplicate" of the sent seq 0 —
+          // the stream could never resync).
           obsolete_drops_++;
           continue;
         }
