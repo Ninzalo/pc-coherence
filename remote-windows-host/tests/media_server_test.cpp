@@ -677,6 +677,142 @@ TEST(MediaServerTest, RealStoreEncoderLikeFeedFirstPacketKeyframe) {
   server.stop();
 }
 
+// HI-BOX-NO-VIDEO-FIX-V5 (2026-12-08): the DELIVERY fix, pinned at
+// the MediaServer level. The continuous software feed keeps frame_seq
+// MONOTONIC for the stream's lifetime (one MFT instance; every
+// re-establish is seeded with the stream's high-water by
+// app::PacedMfH264Encoder). Delivery consequence, pinned here with
+// the REAL store + REAL push loop: every frame reaches the wire IN
+// ORDER and ZERO obsolete_drops fire. The pre-fix per-batch frame_seq
+// reset made every post-boundary non-keyframe a "gap" drop (measured
+// 2026-12-07: 56 encoded -> packets_sent=1, obsolete_drops=1621,
+// client 0 fps — the no-video signature).
+TEST(MediaServerTest, ContinuousFeedMonotonicSeqDeliversEveryFrame) {
+  media::StreamRegistry streams;
+  FixedShared shared;
+  app::LatestFrameStore store;  // the REAL drop-obsolete store
+  TestKeys keys;
+  FakeAead aead;
+  net::MediaServer server(aead, streams, store, keys, shared, testNonce());
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err));
+  const uint16_t port = server.port(err);
+
+  // Connect FIRST (fresh stream state), then feed one frame at a
+  // time, waiting for each packet — the continuous-feed cadence (the
+  // drop-obsolete slot is never overwritten before its frame is
+  // delivered, exactly as in the V5 production path).
+  MediaClient c;
+  ASSERT_TRUE(c.connect(port, err));
+  ASSERT_EQ(c.handshake(), 0x01);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));  // register
+
+  std::vector<uint32_t> wire_seqs;
+  bool first_was_keyframe = false;
+  for (uint32_t seq = 0; seq < 10; seq++) {
+    store.onEncodedFrame(frame(seq, seq == 0, static_cast<char>('a' + seq)));
+    media::MediaHeader h;
+    std::vector<uint8_t> pt;
+    ASSERT_TRUE(c.readPacket(h, pt))
+        << "frame seq=" << seq << " never reached the wire — the "
+           "monotonic feed starved (the V5 delivery fix regressed)";
+    if (wire_seqs.empty()) {
+      first_was_keyframe = (h.flags & media::kFlagKeyframe) != 0;
+      EXPECT_TRUE(first_was_keyframe)
+          << "PROTOCOL §9.5: the first packet MUST be a keyframe";
+    }
+    EXPECT_EQ(h.frame_seq, seq) << "wire frame_seq mismatch";
+    wire_seqs.push_back(h.frame_seq);
+  }
+  // Strictly increasing for the whole run (the monotonicity gate).
+  for (size_t i = 1; i < wire_seqs.size(); i++) {
+    EXPECT_EQ(wire_seqs[i], wire_seqs[i - 1] + 1)
+        << "frame_seq not monotonic/in-order on the wire";
+  }
+  EXPECT_EQ(server.packetsSent(), 10u);
+  EXPECT_EQ(server.obsoleteDrops(), 0u)
+      << "the monotonic continuous feed must NOT trigger the gap-drop";
+  server.stop();
+}
+
+// HI-BOX-NO-VIDEO-FIX-V5: the PRE-FIX starvation MECHANISM, pinned so
+// it can never silently regress (and so the fix stays on the encoder
+// side — monotonic frame_seq — instead of in the MediaServer gap
+// logic). Models the measured 2026-12-07 no-video signature: batch
+// bursts land in the drop-obsolete store faster than the 20 ms push
+// tick can deliver them, and the per-batch frame_seq reset (the
+// pre-fix per-MFT-instance out_frame_seq_ = 0) makes every
+// post-boundary non-keyframe a "gap" drop — while the reset keyframe
+// (seq 0) is skipped as a DUPLICATE of the already-sent seq 0, so the
+// stream can NEVER resync: 1 packet, unbounded obsolete_drops, client
+// 0 fps. Bounded waits throughout.
+TEST(MediaServerTest, SeqResetBurstStarvesStreamMechanism) {
+  media::StreamRegistry streams;
+  FixedShared shared;
+  app::LatestFrameStore store;
+  TestKeys keys;
+  FakeAead aead;
+  net::MediaServer server(aead, streams, store, keys, shared, testNonce());
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err));
+  const uint16_t port = server.port(err);
+
+  // Batch 1 (pre-client, as in production): an 8-frame burst landing
+  // faster than the push tick — the drop-obsolete slot ends on a
+  // NON-keyframe; only the §9.5 anchor (the retained keyframe) can
+  // start the stream.
+  for (uint32_t seq = 0; seq < 8; seq++) {
+    store.onEncodedFrame(frame(seq, seq == 0, 'a'));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
+
+  MediaClient c;
+  ASSERT_TRUE(c.connect(port, err));
+  ASSERT_EQ(c.handshake(), 0x01);
+
+  // The first packet MUST be the retained anchor keyframe (§9.5).
+  media::MediaHeader h;
+  std::vector<uint8_t> pt;
+  ASSERT_TRUE(c.readPacket(h, pt))
+      << "the §9.5 anchor never reached the wire";
+  EXPECT_TRUE((h.flags & media::kFlagKeyframe) != 0);
+  EXPECT_EQ(pt, (std::vector<uint8_t>{'a', 'b', 'c'}));
+
+  // Batch 2 (the pre-fix re-establish): frame_seq RESTARTS at 0 and
+  // the burst again outruns the tick. The reset keyframe (seq 0) never
+  // reaches the wire — it is either duplicate-skipped (0 == last_sent,
+  // the branch that fires when a tick polls it) or overwritten in the
+  // drop-obsolete slot before any tick sees it (this trajectory) — so
+  // the stream has no resync point, and every other frame is a
+  // gap+non-keyframe drop. The stream starves.
+  for (uint32_t seq = 0; seq < 8; seq++) {
+    store.onEncodedFrame(frame(seq, seq == 0, 'b'));
+  }
+  // The push loop grinds the static drop state at its own effective
+  // rate (measured ~20 drops/s on the 2026-12-08 host — the same rate
+  // that produced the production 1621-drop signature over ~80s), so
+  // wait BOUNDED for the mechanism to fire instead of assuming a tick
+  // count. The mechanism — not the rate — is what this test pins.
+  uint64_t drops = 0;
+  for (int i = 0; i < 60 && drops < 3; i++) {  // up to 3s
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    drops = server.obsoleteDrops();
+  }
+
+  // Mechanism pinned: the gap-drop is active (drops accumulate), but
+  // the reset did NOT recover the stream (at most one unlucky
+  // mid-burst tick delivered an in-order frame; the reset keyframe
+  // never reaches the wire — duplicate-skip or overwritten before a
+  // tick polls it). This is the 1-packet starvation.
+  EXPECT_GE(drops, 3u)
+      << "the gap-drop mechanism did not fire — the starvation model "
+         "changed; re-derive the delivery fix";
+  EXPECT_LE(server.packetsSent(), 2u)
+      << "the seq-reset burst recovered the stream — the delivery "
+         "mechanism changed; re-derive the V5 fix";
+  server.stop();
+}
+
 TEST(PairedKeyStoreTest, RefcountsAndTransitions) {
   app::PairedKeyStore store;
   std::vector<std::string> new_keys;
