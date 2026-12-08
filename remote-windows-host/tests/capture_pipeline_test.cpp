@@ -1546,18 +1546,34 @@ TEST(EncoderCandidates, KeepsEveryNonNvidiaH264Encoder) {
 TEST(EncoderCandidates, LabelsFollowFallbackConvention) {
   // decideEncoderFallback's "label: detail" convention — short
   // structured labels, never OS error text or payload.
+  // HI-BOX-NO-VIDEO-FIX-V5: the in-box software encoder gets its own
+  // label ("h264_software") — it is the PREFERRED candidate, and the
+  // fallback detail that reaches host.log must name it distinctly
+  // from an unknown "h264_other" encoder.
   EXPECT_EQ(core::encoderCandidateLabel("Microsoft AVC DX12 Encoder"),
             "avc_dx12");
   EXPECT_EQ(core::encoderCandidateLabel(
                 "Intel(R) Quick Sync Video H.264 Encoder MFT"),
             "qsv");
-  EXPECT_EQ(core::encoderCandidateLabel("H264 Encoder MFT"), "h264_other");
+  EXPECT_EQ(core::encoderCandidateLabel("H264 Encoder MFT"), "h264_software");
 }
 
-TEST(EncoderCandidates, PreferenceOrderAvcQsvThenRest) {
-  // Enumeration order: qsv, avc, h264_em, other. Preference: avc
-  // first, qsv second, then every other kept candidate in enumeration
-  // order (Fix 5 — the existing preference order is unchanged).
+TEST(EncoderCandidates, PreferenceOrderSoftwareFirstThenAvcQsvThenRest) {
+  // HI-BOX-NO-VIDEO-FIX-V5 (2026-12-08): SOFTWARE-FIRST. Measured on
+  // DESKTOP-PC (Win11 Pro 26H2 build 26300.10075 Insider + NVIDIA RTX
+  // 5080 driver 32.0.16.2147): the hardware candidates are broken on
+  // this platform — "Microsoft AVC DX12 Encoder" cannot be adopted on
+  // a clean boot (negotiate_failed=80004005) and dies mid-stream when
+  // it can (encode_failed 0x887A0005 -> D3D12 0x887A0020 permanent);
+  // Intel QSV fails the behavior smoke (smoke_queue_full); the NVIDIA
+  // MFT is skipped by name (fatal). The in-box SOFTWARE "H264 Encoder
+  // MFT" sustained 30.16 fps @466x538 for 120 s AND 30.11 fps
+  // @1920x1080 for 90 s with zero backpressure and flat memory
+  // (C:\rwh\diag\enc_probe.cpp sus mode). Preference: software first,
+  // then Microsoft AVC, then Quick Sync, then every other kept
+  // candidate in enumeration order (the hardware candidates remain as
+  // behavior-smoke-gated fallbacks for platforms where they work).
+  // Enumeration order: qsv, avc, h264_em, other.
   std::vector<std::string> names = {
       "Intel(R) Quick Sync Video H.264 Encoder MFT",  // 0
       "Microsoft AVC DX12 Encoder",                   // 1
@@ -1566,19 +1582,22 @@ TEST(EncoderCandidates, PreferenceOrderAvcQsvThenRest) {
   };
   std::vector<int> pref = core::encoderCandidatePreference(names);
   ASSERT_EQ(pref.size(), 4u);
-  EXPECT_EQ(pref[0], 1);  // Microsoft AVC DX12 first
-  EXPECT_EQ(pref[1], 0);  // Quick Sync second
-  EXPECT_EQ(pref[2], 2);  // then enumeration order (the new fallbacks)
-  EXPECT_EQ(pref[3], 3);
+  EXPECT_EQ(pref[0], 2);  // software "H264 Encoder MFT" first (V5)
+  EXPECT_EQ(pref[1], 1);  // Microsoft AVC DX12 second (fallback)
+  EXPECT_EQ(pref[2], 0);  // Quick Sync third (fallback)
+  EXPECT_EQ(pref[3], 3);  // then enumeration order (additional fallbacks)
 }
 
 TEST(EncoderCandidates, PreferenceOrderEmptyAndUnknownNames) {
   EXPECT_TRUE(core::encoderCandidatePreference(std::vector<std::string>{}).empty());
+  // HI-BOX-NO-VIDEO-FIX-V5: "H264 Encoder MFT" is now a KNOWN name
+  // (the software-preferred tier); an unknown kept candidate stays in
+  // the post-fallback enumeration tier.
   std::vector<std::string> names = {"H264 Encoder MFT", "Other H.264 MFT"};
   std::vector<int> pref = core::encoderCandidatePreference(names);
   ASSERT_EQ(pref.size(), 2u);
-  EXPECT_EQ(pref[0], 0);  // no known names: enumeration order
-  EXPECT_EQ(pref[1], 1);
+  EXPECT_EQ(pref[0], 0);  // software tier first (V5)
+  EXPECT_EQ(pref[1], 1);  // then enumeration order (unknown candidates)
 }
 
 TEST(EncoderCandidates, BehaviorSmokeExemptsOnlyMicrosoftAvc) {
