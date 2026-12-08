@@ -10,11 +10,137 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory). Read it before touching the no-video path.
 
-## V6 NO-VIDEO FIX (host-side delivery starvation) — LOCAL / UNMERGED (2026-12-08)
+## V6 NO-VIDEO FIX (host-side delivery starvation) — MERGED (FF) @ b82d7fcedfb64cb70669031dd655f28f0b272e27 (2026-12-08)
 
-**Branch `agent/H-NET/HI-BOX-NO-VIDEO-FIX-V6`** (from main `ce0a7fb` — NOT
-merged, NOT deployed; PC checkout restored clean @ `ce0a7fb`, production
-host PID 3952 + charmap PID 7892 untouched). Residual no-video blocker
+**MERGED (FF) to main @ `b82d7fcedfb64cb70669031dd655f28f0b272e27`**
+(HI-BOX-NO-VIDEO-FIX-V6 integration — INTEGRATION, 2026-12-08):
+main fast-forwarded from `ce0a7fbc570954b1440cf42d6e26701ddf26a384`
+(== origin/main pre-merge; merge-base == pre-merge main, zero
+conflicts) to `b82d7fcedfb64cb70669031dd655f28f0b272e27` (== branch
+head == origin/agent/H-NET/HI-BOX-NO-VIDEO-FIX-V6) — exact: 5
+commits (`519603f` test(media) V6 starvation pins (RED), `b459866`
+fix(media) event-driven push loop (Fix 1), `5003454` feat(media)
+media_stats observability (Fix 3), `ca0bcad` fix(media) immediate
+keyframe on gap-drop (Fix 2), `b82d7fc` docs(host) the STATUS entry
+below), host-tree only, 10 files +760/−15: app/AppController.cpp
+(WIN32-ONLY wiring), app/LatestFrameStore.{hpp,cpp},
+core/capture_session_manager.{hpp,cpp}, docs/STATUS.md,
+network/media_server.{hpp,cpp}, tests/capture_pipeline_test.cpp,
+tests/media_server_test.cpp — zero client-tree/protocol/AGENTS.md/
+USER-ACTIONS.md edits. The entry below is CONVERGED by this record:
+its former "LOCAL / UNMERGED" markers are SUPERSEDED; its
+root-cause analysis stands. INTEGRATION re-verified, not trusted
+from the branch's claims:
+
+**Independent review (all against the exact head `b82d7fc`).** Diff
+scope == exactly the 10 files above (diff --stat verified); full
+line-by-line read of the code diff. Fix 1 (event-driven push loop):
+`IMediaFrameProvider` gains `frameGeneration()` + `waitForFrame()`
+as DEFAULTED virtuals whose default IS the pre-V6 bounded sleep —
+grep-verified only `LatestFrameStore` overrides them, so all other
+implementors keep pre-V6 behavior. `LatestFrameStore::onEncodedFrame`
+bumps `frame_generation_` under `mu_` (the waiter's predicate runs
+under `mu_` — no lost wakeup) and notifies `frame_cv_` OUTSIDE the
+lock; `pushLoop` captures the generation BEFORE reading `latest()`
+(a frame stored during a blocking `sendAll` changes it → immediate
+wake) and ends each iteration in `waitForFrame(gen, kPushTickMs)`;
+`stop()` does NOT notify the cv, so worker-join latency stays
+<= kPushTickMs (bounded wait is the safety net). Fix 2
+(keyframe-on-gap): the gap branch fires `keyframe_hook_` only when
+`!st.keyframe_requested` and `sendPacket` clears the flag on every
+sent keyframe — same `ConnStream` reference on both paths (verified)
+→ edge-triggered per gap episode, a persistent gap cannot flood the
+encoder. `CaptureSessionManager::requestKeyframe` holds `impl_->mu`
+for the WHOLE call including `notifyWorker` (lock order
+impl_->mu → worker_mu — matches the documented FLAKE-CAP order; the
+worker releases `worker_mu` before taking `impl_->mu`, no inversion),
+sets `keyframe_pending` (in the worker's cv predicate — no lost
+wakeup) and returns false for unknown/non-Running sessions; the
+encoder call stays deferred to the session worker (H3 thread
+affinity — pinned by RequestKeyframeIsDeferredToWorkerAndCounted).
+AppController wiring is Win32-only: `capture_mgr` (line 875) is
+declared BEFORE `media_server` (line 1079) and ~MediaServer joins the
+push threads before destruction → the captured reference cannot
+dangle. Fix 3 (media_stats): counters/rates ONLY (`frames_stored`,
+`packets_sent`+delta, `obsolete_drops`+delta, `keyframes_sent`,
+`delivered_fps`, `streams`) through the existing EventSink,
+time-gated at kStatsIntervalMs=2000, non-blocking (fixed 384-byte
+snprintf); the test pins secret-freeness (session key never appears).
+V5 pins NOT regressed: the test diff is purely additive and
+SeqResetBurstStarvesStreamMechanism +
+ContinuousFeedMonotonicSeqDeliversEveryFrame pass. Secrets scan over
+the full diff: 0 credential hits (the only matches are prose ABOUT
+secret-freeness). Protocol: canonical sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+UNCHANGED (byte-verified at head AND pre-merge main); client pinned
+snapshot `shasum -a 256 -c SHA256SUMS` = 30/30 OK. SHA-citation
+sweep: every hex token in the V6 entry (7 tokens) resolves via
+`git rev-parse --verify <sha>^{commit}`. `ca0bcad..b82d7fc` is
+docs/STATUS.md ONLY (+111, diff-verified) — the PC code gates at
+`ca0bcad` carry to the head; still re-verified at the exact head
+below. **Ownership adjudication:** network/* = H-NET (AGENTS.md
+table — the branch's owner, OK). core/capture_session_manager.*
+gains the NEW public `requestKeyframe`: the AGENTS.md directory
+table assigns core/ to H-FOUND/H-NET, but the file-level history
+(`git log --follow`: 078ea4c capture-session pipeline, 2d27b1b
+FLAKE-CAP, a0fac68 bounded idle pump, aa54041/a7c464d encoder
+crash/diagnostics) is the media-pipeline/encoder lineage the fixer
+flagged as H-MEDIA — per house convention file-level ownership wins
+over the coarse table; the API is a minimal, necessary delivery-layer
+seam reusing the EXISTING keyframe_requests mechanism, fully
+test-pinned → ACCEPTED (history nuance recorded here).
+app/LatestFrameStore.* + app/AppController.cpp are H-* module-owner
+territory; the edits are minimal+necessary (store notify-on-store;
+Win32-only hook wiring, MSVC-compile-gated on the PC build) and
+nothing opportunistic was edited (V5 precedent: cross-path fixes on
+one branch were integrated) → ACCEPTED. AGENTS.md NOT edited.
+
+**Re-verify at the exact head (INTEGRATION's own runs, 2026-12-08).**
+Mac: host ctest `100% tests passed out of 410` (21.62 s; V5 baseline
+406 + the 4 new tests, all 4 individually re-run green); client
+`swift run RemoteWindowsAppTests` = `TOTAL: 2515 checks across 26
+suites, 0 failure(s)` (the `swift test` "no tests found" exit under
+CLT is EXPECTED — executableTarget runner convention). Win32 app
+targets: NOT RUN on macOS by design (AGENTS.md). DESKTOP-PC:
+checkout fetched + detached @ `b82d7fc` (porcelain verified), runner
+`build` at the exact head → `RWH status=build_ok`
+(AppController.cpp recompiled — the Win32-only Fix-2 wiring is its
+MSVC compile gate), the 4 new tests green via ctest at the head
+(jitter 3.30 s / media_stats 2.08 s / gap-resync 0.43 s /
+requestKeyframe-deferral 0.04 s), then the sustained-delivery gate
+RE-RUN INTERACTIVELY by the integrator (one-shot schtasks
+LogonType-Interactive via v6_sus_run.bat, SHA256-verified
+local==remote `e9d1d899…6673`; task deleted + absence-verified; PC
+checkout restored to clean detached `ce0a7fb`):
+`RWH-SUS-DELIVERY duration=130389ms fed=2701 accepted=2701
+encoded=2684 packets=2684 drops=0 keyframes=45 consumer_fps=30.0
+sessions=1 encoder=H264 Encoder MFT first_kf=1 first_h264=1
+seq_monotonic=1 ws_start_mb=7 ws_end_mb=94 verdict=PASS` —
+INDEPENDENT GREEN reproducing the branch's GREEN at `ca0bcad`
+(2684/2684/0/30.0 — identical numbers) and BETTER than the V5
+baseline under the polling loop (2644 packets / 40 drops / 29.5
+fps): PERFECT delivery, ONE MFT session, monotonic wire seq, the
+software encoder adopted. The full 464/464 suite was NOT re-run
+(optional per the integration order: the docs-only
+`ca0bcad..b82d7fc` delta is diff-verified and the DECISIVE tests
+were re-run at the exact head; the fixer's full-suite run at
+`ca0bcad` stands as the 464/464 evidence). `media_stats` LIVE-log
+confirmation: NOT RUN (requires a live client connection —
+post-deploy E2E; the unit test proves the event + counters on both
+platforms). Production host untouched throughout (rwh-host.exe
+PID 3952 + charmap.exe PID 7892 alive, session 1; no deploy, no
+E2E, no reboot, no ConsentStore writes).
+
+The branch stays pushed; main pushed after the merge-record commit.
+
+**Branch `agent/H-NET/HI-BOX-NO-VIDEO-FIX-V6`** (from main `ce0a7fb`
+— **MERGED (FF) @ `b82d7fc…` (2026-12-08)**, the original "LOCAL /
+UNMERGED" markers SUPERSEDED by the integration record above; NOT
+deployed — the production host (PID 3952) still runs the PRE-V6
+image from `C:\rwh\release\ce0a7fbc…\rwh-host.exe` (ExecutablePath
+verified), so V6 is merged but NOT yet on the wire; PC checkout
+restored clean @ `ce0a7fb`, production host PID 3952 + charmap PID
+7892 untouched). Residual no-video blocker
 AFTER V5: the host pacer emits ~46 AU/s into LatestFrameStore, but the
 wire carried only ~0.5 keyframes/s (~33 KB IDR bursts every ~2 s; the
 client decoded 0.5 fps — a blank window) — essentially every P-frame was
