@@ -1,6 +1,7 @@
 import AppKit
 import CoreVideo
 import Metal
+import os.log
 import RemoteWindowsCore
 
 /// One real NSWindow per host `window_id`, hosting a `CAMetalLayer` and
@@ -245,6 +246,20 @@ final class VideoSurfaceView: VideoFrameSink {
         }
     }
 
+    /// V7 observability (HI-BOX-NO-VIDEO-FIX-V7): the presentation
+    /// logger. The blank-video defect was INVISIBLE because every
+    /// early return in `render` was a silent `else { return }` — a
+    /// failing texture wrap dropped EVERY frame and nothing was ever
+    /// logged (the window showed its dark-gray background while the
+    /// client decoded 45.5 fps). Every early return below now logs the
+    /// GUARD REASON + state (which object is nil, the buffer dims/
+    /// pixel format, the wrap CVReturn, the dims actually passed).
+    /// STATE ONLY — NEVER pixel content or frame data (the content
+    /// policy, VideoPipeline).
+    private static let log = Logger(
+        subsystem: "com.pc-coherence.remotewindows",
+        category: "VideoPresentation")
+
     /// Render `pixelBuffer` into the drawable with the aspect-fit
     /// letterbox transform (FR-04): the pure `VideoContentScale`
     /// transform maps (decoded frame size, content size) → fit rect in
@@ -253,10 +268,37 @@ final class VideoSurfaceView: VideoFrameSink {
     /// left points are y-flipped at the drawable edge). The drawable
     /// is cleared to BLACK so the letterbox bars (and the no-frame
     /// state) are black, never garbage.
+    ///
+    /// V7 (HI-BOX-NO-VIDEO-FIX-V7): every early return logs WHY (the
+    /// pre-fix silent guards made the presentation failure invisible).
+    /// Behavior is otherwise unchanged — the same guards in the same
+    /// order, just individually instrumented.
     private func render(_ pixelBuffer: CVPixelBuffer) {
-        guard let commandQueue, let pipelineState,
-              let drawable = layer.nextDrawable() else { return }
-        guard let texture = makeTexture(from: pixelBuffer) else { return }
+        guard let commandQueue else {
+            Self.log.error("render: frame dropped — commandQueue nil (window=\(self.windowID, privacy: .public))")
+            return
+        }
+        guard let pipelineState else {
+            Self.log.error("render: frame dropped — pipelineState nil, render pipeline unavailable (window=\(self.windowID, privacy: .public))")
+            return
+        }
+        guard let drawable = layer.nextDrawable() else {
+            Self.log.error("render: frame dropped — CAMetalLayer produced no drawable (window=\(self.windowID, privacy: .public))")
+            return
+        }
+        guard let textureCache else {
+            Self.log.error("render: frame dropped — textureCache nil, no Metal device (window=\(self.windowID, privacy: .public))")
+            return
+        }
+        // V7: the wrap now carries the CVReturn + the dims actually
+        // passed, so this guard can log WHY a frame was dropped — the
+        // pre-fix silent `else { return }` here is exactly what made
+        // the blank window invisible (-6684 on every frame).
+        let wrapped = VideoTextureWrap.wrap(pixelBuffer, cache: textureCache)
+        guard let texture = wrapped.texture else {
+            Self.log.error("render: frame dropped — texture wrap failed status=\(wrapped.status, privacy: .public) passedDims=\(wrapped.width, privacy: .public)x\(wrapped.height, privacy: .public) plane=\(wrapped.planeIndex, privacy: .public) bufferDims=\(CVPixelBufferGetWidth(pixelBuffer), privacy: .public)x\(CVPixelBufferGetHeight(pixelBuffer), privacy: .public) bufferFmt=0x\(String(CVPixelBufferGetPixelFormatType(pixelBuffer), radix: 16), privacy: .public) (window=\(self.windowID, privacy: .public))")
+            return
+        }
 
         let frameSize = CGSize(width: CVPixelBufferGetWidth(pixelBuffer),
                                height: CVPixelBufferGetHeight(pixelBuffer))
@@ -265,7 +307,9 @@ final class VideoSurfaceView: VideoFrameSink {
                                                     contentSize: contentPt) else {
             // The content is not laid out (zero-sized) yet: nothing to
             // fit. The next frame or redraw presents it — never a
-            // distorted one.
+            // distorted one. (V7: logged at debug — a benign transient
+            // during window layout, unlike the failure paths above.)
+            Self.log.debug("render: frame skipped — content not laid out (zero-sized), frame=\(Int(frameSize.width), privacy: .public)x\(Int(frameSize.height), privacy: .public) content=\(Int(contentPt.width), privacy: .public)x\(Int(contentPt.height), privacy: .public) (window=\(self.windowID, privacy: .public))")
             return
         }
         // Content points → drawable pixels (per-axis ratios keep the
@@ -280,16 +324,25 @@ final class VideoSurfaceView: VideoFrameSink {
                              Float(fit.fitRect.height * ry)),
             drawablePx: SIMD2(Float(drawablePx.width),
                               Float(drawablePx.height)))
-        guard let device else { return }
+        guard let device else {
+            Self.log.error("render: frame dropped — device nil (window=\(self.windowID, privacy: .public))")
+            return
+        }
         let uniformBuffer: (any MTLBuffer)? = withUnsafeBytes(of: &uniforms) {
             device.makeBuffer(bytes: $0.baseAddress!,
                               length: MemoryLayout<VideoUniforms>.stride,
                               options: [])
         }
-        guard let uniformBuffer else { return }
+        guard let uniformBuffer else {
+            Self.log.error("render: frame dropped — uniform buffer allocation failed (window=\(self.windowID, privacy: .public))")
+            return
+        }
 
         let commandBuffer = commandQueue.makeCommandBuffer()
-        guard let commandBuffer else { return }
+        guard let commandBuffer else {
+            Self.log.error("render: frame dropped — command buffer allocation failed (window=\(self.windowID, privacy: .public))")
+            return
+        }
         let passDescriptor = MTLRenderPassDescriptor()
         // Black clear: the letterbox bars (and the region outside the
         // fit rect) are black — the documented fit mode, FR-04.
@@ -299,7 +352,10 @@ final class VideoSurfaceView: VideoFrameSink {
         passDescriptor.colorAttachments[0].storeAction = .store
         passDescriptor.colorAttachments[0].texture = drawable.texture
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor)
-        else { return }
+        else {
+            Self.log.error("render: frame dropped — render command encoder creation failed (window=\(self.windowID, privacy: .public))")
+            return
+        }
         encoder.setRenderPipelineState(pipelineState)
         encoder.setFragmentTexture(texture, index: 0)
         // The fit-rect uniform (vertex buffer 0 — the redesigned SDK
@@ -316,18 +372,14 @@ final class VideoSurfaceView: VideoFrameSink {
         commandBuffer.commit()
     }
 
-    /// Decode a pixel buffer into a Metal texture through the
-    /// `CVMetalTextureCache` (the §9 decoder-output surface).
-    /// V7 (HI-BOX-NO-VIDEO-FIX-V7): the wrap itself lives in
-    /// `VideoTextureWrap` (RemoteWindowsCore) so the headless suite
-    /// can exercise the EXACT production path with real
-    /// CVPixelBuffers — it passes the buffer's REAL source dimensions
-    /// (the pre-fix (0,0,0) failed -6684 on this SDK — the BLANK
-    /// root cause, pinned RED→GREEN by `VideoPresentationSuite`).
-    private func makeTexture(from pixelBuffer: CVPixelBuffer) -> MTLTexture? {
-        guard let textureCache else { return nil }
-        return VideoTextureWrap.wrap(pixelBuffer, cache: textureCache).texture
-    }
+    // V7 (HI-BOX-NO-VIDEO-FIX-V7): the former private
+    // `makeTexture(from:)` is gone — render() now calls
+    // `VideoTextureWrap.wrap` directly (the same production path the
+    // headless suite exercises) so the wrap's CVReturn + passed dims
+    // are available for the drop logging above. The wrap lives in
+    // RemoteWindowsCore/Video/VideoTextureWrap.swift and passes the
+    // buffer's REAL source dimensions (the pre-fix (0,0,0) failed
+    // -6684 on this SDK — the BLANK root cause).
 
     func close() {
         // Capture is disabled before the window goes away (task
