@@ -379,7 +379,7 @@ HRESULT pull_ready_output_once(IMFTransform* t, IMFSample** out_sample) {
   IMFSample* os = nullptr;
   if (FAILED(MFCreateSample(&os))) return E_OUTOFMEMORY;
   IMFMediaBuffer* ob = nullptr;
-  if (FAILED(MFCreateMemoryBuffer(8 * 1024 * 1024), &ob))) {
+  if (FAILED(MFCreateMemoryBuffer(8 * 1024 * 1024, &ob))) {
     os->Release();
     return E_OUTOFMEMORY;
   }
