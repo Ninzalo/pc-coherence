@@ -11,7 +11,102 @@ needs to resume. **Read this before touching the no-video path.**
 
 ---
 
+## STATUS: RESOLVED (2026-12-08) — VIDEO FLOWING, proven by the decisive V7 E2E re-run
+
+**VERDICT: VIDEO FLOWING: YES.** The "box has no video" investigation is
+RESOLVED. The decisive V7 E2E re-run (delegation `deleg_a696fd9a`) PASSED
+every stage — including RENDER, the stage V6 failed. Everything below this
+banner is the historical record as of 2026-12-07 (V4 `f6b8179`): it is kept
+intact for the root-cause chain and operational knowledge, but its
+"VIDEO FLOWING: NO" verdict (§0) and its §4 blocker list are SUPERSEDED by
+this section.
+
+### Proof — decisive V7 E2E re-run (2026-12-08, delegation `deleg_a696fd9a`)
+
+Setup: the Windows Host was recovered from a runtime wedge (restart; fresh
+host PID 9296 — see "Host wedge recovery" below), the rebuilt V7 macOS
+Client (binary sha256
+`fb4c6813494524fa1c2a561b37d57e9f6a34ca1a4f68f0359c1f5dc4bcf176e9`, built
+from main `3d43f2a`) was re-paired with a fresh masked code, and Character
+Map was launched via the client catalog. All stages PASS:
+
+- **RENDER (the stage V6 failed): PASS.** The video window shows live
+  Character Map content — **NON-BLANK** (meanLum **204**, **3330 distinct
+  colors**, vs the V6 blank baseline meanLum 39.00 / 1 distinct color);
+  **CORRECT COLORS** (body meanRGB 200/205/208 — neutral greys/whites with
+  black glyphs, NO green/magenta YUV-misread cast); **LIVE** (temporal
+  pixel diffs **6.5–7%** between captures; a frozen frame would be ~0%).
+- Client decode ~45 fps (sustained 47–52 pre-resize), Queue 0, Latency
+  2–3 ms.
+- VideoPresentation os_log **CLEAN** — ZERO render/texture-wrap/present
+  failures (the silent per-frame drop that blanked V6 is gone; render()
+  never hit an early-return).
+- Delivery healthy: media_stats `packets_sent` ≈ `frames_stored`
+  (delta ≤ 2), `obsolete_drops` FROZEN (929, drops_delta 0),
+  `delivered_fps` 40–48, streams 1.
+- Pairing PASS (fresh code, "Connection: Paired" + "Video channel: Open");
+  capture PASS (`window.announced` + `capture.share_ok`); encode PASS
+  (encoder "H264 Encoder MFT", keyframes incrementing).
+- Interaction: "Resize Remote Window" verified on BOTH sides (client UI
+  note "Remote window resized to 452 x 401 px" + host `session.resize
+  ok=true`), 1.74% video pixel change.
+
+### The full fix chain (each layer fixed + proven; all on main)
+
+- **V3** — hidden-helper-window stole the capture anchor (capture never
+  started): visible-preferred anchoring + even-geometry normalization +
+  capture-admission observability. Integration `aae58b3`.
+- **V4** — WGC cadence redraw omitted RDW_INVALIDATE (1 frame over 47,003
+  requests): async `RDW_INVALIDATE|RDW_ALLCHILDREN` cadence. Integration
+  `f6b8179`.
+- **V5** — hardware AVC DX12 encoder broken on this platform (Win 11 Pro
+  26H2 build 26300.10075 + RTX 5080): software-first H264 MFT + seq-reset
+  starvation fix. Integration `ce0a7fb`.
+- **V6** — host delivery starvation (20 ms poll + one frame/tick + blocking
+  sendAll, no timeBeginPeriod): event-driven push loop; client decode
+  0.5 → 45.5 fps. Integration `1814204`.
+- **V7** (the last layer) — the client texture wrap passed (0,0,0) dims to
+  `CVMetalTextureCache` → `kCVReturnPixelBufferNotMetalCompatible` (-6684)
+  → nil texture → render() silently dropped every frame (BLANK), plus
+  VideoToolbox emitted 420v misread by the bgra8Unorm shader (wrong
+  colors). Fixed with real `CVPixelBufferGetWidth/Height` dims + 32BGRA VT
+  output + os_log on every render() early-return. Integration `3d43f2a`
+  (code head `8d92021`).
+
+### Host wedge recovery (context — NOT a V7 defect)
+
+The FIRST V7 E2E attempt was BLOCKED by a host runtime wedge. The old host
+(PID 12844) was alive/healthy but its window scanner froze (zero
+window/capture events for ~58 min) with a leaked WGC session, following a
+close_app storm (close_refused/close_failed). Recovered by restarting the
+SAME V6 image in place (no rebuild) as PID 9296; scanner recovery proven
+(startup sweep tied the charmap window by exact 452x401 geometry). The
+wedge's ROOT CAUSE is PRESERVED BUT UNFIXED at
+`C:\rwh\diag\v6-wedged-host-stderr-preserved-20261208.log` + the wedge
+window of `host.log` — it could recur if close_app is exercised.
+
+### OPEN follow-ups (non-blocking; recorded, NOT fixed)
+
+1. **Host wedge root cause** (close_app storm → leaked WGC session →
+   window-scanner freeze) — evidence preserved for analysis, NOT fixed;
+   could recur if close_app is exercised. Owner: H-NET/H-FOUND (Windows
+   Host).
+2. **Client auto-adjust frame-rate target runaway** — target ran
+   200 → 240 (the cap) against a ~45 fps pacer on a static window. Benign
+   (the client was NOT stalled: Queue 0, Latency 2–3 ms) but worth a
+   policy review. Owner: C-PERF/C-WINDOWS (macOS Client).
+3. **One transient `capture.encoded_error` reason="encoder_wedged_leaked"**
+   — self-healed in ~2 s via the known MFT 10 s-no-output hard-stall path
+   (`win32/video/h264_encoder_mf.cpp`); monitor for recurrence. Owner:
+   H-FOUND (Windows Host).
+
+---
+
 ## 0. BOTTOM LINE (read this first)
+
+> **SUPERSEDED (2026-12-08):** everything in this section is the historical
+> 2026-12-07 V4 record. The investigation is RESOLVED — video now flows
+> end-to-end; see the RESOLVED banner at the top of this document.
 
 - **VIDEO FLOWING END-TO-END: NO** (as of the 2026-12-07 V4 E2E).
 - **The V4 cadence fix IS PROVEN WORKING at the capture level.** WGC now

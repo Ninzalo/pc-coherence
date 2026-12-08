@@ -185,6 +185,22 @@ pre-merge gate lines above where they differ):**
   no .app rebuild, no reboot; the production V6 host PID 12844 on
   DESKTOP-PC untouched).
 
+**Post-merge E2E — PASSED (2026-12-08): VIDEO FLOWING: YES.** This closes
+the "definitive visual proof deferred to the post-merge E2E" notes above.
+The decisive V7 E2E re-run (delegation `deleg_a696fd9a`): the rebuilt V7
+client (binary sha256 `fb4c6813…f176e9`, built from main `3d43f2a`)
+re-paired with the recovered Windows Host (restarted post-wedge, PID 9296)
+→ RENDER PASS: live, NON-BLANK Character Map content (meanLum 204, 3330
+distinct colors vs the V6 blank baseline meanLum 39.00 / 1 distinct
+color), correct colors (body meanRGB 200/205/208 — neutral greys/whites
+with black glyphs, no green/magenta YUV-misread cast), LIVE (temporal
+pixel diffs 6.5–7%; decode ~45 fps, Queue 0, Latency 2–3 ms);
+VideoPresentation os_log CLEAN (zero render/texture-wrap/present
+failures); delivery healthy (packets_sent ≈ frames_stored, delta ≤ 2;
+obsolete_drops frozen at 929; delivered_fps 40–48); pairing, capture,
+encode, and Resize all PASS. Full record: the RESOLVED banner in
+`remote-windows-host/docs/NO_VIDEO_HANDOFF.md`.
+
 ## CURRENT STATE (2026-12-05, latest version — LATEST-VERSION-FINAL docs pass)
 
 Branch `agent/DOCS/LATEST-VERSION-FINAL` — **MERGED (FF) @
