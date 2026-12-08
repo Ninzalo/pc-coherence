@@ -113,6 +113,7 @@ uint64_t MediaServer::handshakeAccepts() const { return accepts_.load(); }
 uint64_t MediaServer::handshakeRejects() const { return rejects_.load(); }
 uint64_t MediaServer::packetsSent() const { return packets_.load(); }
 uint64_t MediaServer::obsoleteDrops() const { return obsolete_drops_.load(); }
+uint64_t MediaServer::keyframesSent() const { return keyframes_sent_.load(); }
 size_t MediaServer::streamsRegistered() const { return streams_.size(); }
 uint64_t MediaServer::ipRejects() const { return ip_rejects_.load(); }
 
@@ -351,6 +352,19 @@ void MediaServer::syncStreams(const std::string& key) {
 // --------------------------------------------------------------- push loop
 
 void MediaServer::pushLoop(std::shared_ptr<Conn> conn) {
+  // HI-BOX-NO-VIDEO-FIX-V6 (Fix 3): periodic delivery-observability
+  // state. The push loop emits a structured "media_stats" event every
+  // kStatsIntervalMs while this connection is alive — the already-
+  // present packetsSent()/obsoleteDrops() counters (plus a new
+  // keyframes_sent_ counter and a delivered-fps rate) were NEVER logged
+  // before, so the 2026-12-08 delivery starvation could not be read
+  // live (the diagnosis needed NIC wire sampling). Counters/rates ONLY
+  // — never frame content, keys, nonces, or window titles (house log
+  // rules; the production wiring maps this to a Logger event). The
+  // baseline is per-connection (reset when a connection supersedes).
+  auto stats_time = std::chrono::steady_clock::now();
+  uint64_t stats_packets = packets_.load();
+  uint64_t stats_drops = obsolete_drops_.load();
   while (running_.load()) {
     // HI-BOX-NO-VIDEO-FIX-V6 (Fix 1): capture the store generation
     // BEFORE reading frames; the iteration ends in waitForFrame(gen),
@@ -375,6 +389,46 @@ void MediaServer::pushLoop(std::shared_ptr<Conn> conn) {
     // server is stopping) — stop pushing immediately; the connection
     // closes its own socket on exit.
     if (conn->superseded.load() || !conn->socket.isOpen()) break;
+    // HI-BOX-NO-VIDEO-FIX-V6 (Fix 3): periodic media_stats emission
+    // (time-gated; runs every iteration but emits only when the interval
+    // elapsed). Counters/rates ONLY — no frame content, keys, nonces,
+    // or window titles. delivered_fps is the packets-sent rate over the
+    // stats interval (the live starvation tell: ~0.5 fps + keyframes
+    // tracking the GOP == the 2026-12-08 no-video signature).
+    if (on_event_) {
+      const auto now = std::chrono::steady_clock::now();
+      const auto elapsed_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              now - stats_time)
+              .count();
+      if (elapsed_ms >= static_cast<int64_t>(kStatsIntervalMs)) {
+        const uint64_t pk = packets_.load();
+        const uint64_t dr = obsolete_drops_.load();
+        const uint64_t kf = keyframes_sent_.load();
+        const uint64_t pk_d = pk - stats_packets;
+        const uint64_t dr_d = dr - stats_drops;
+        const double fps = static_cast<double>(pk_d) * 1000.0 /
+                           static_cast<double>(elapsed_ms);
+        char buf[384];
+        std::snprintf(buf, sizeof(buf),
+                      "frames_stored=%llu packets_sent=%llu "
+                      "packets_delta=%llu obsolete_drops=%llu "
+                      "drops_delta=%llu keyframes_sent=%llu "
+                      "delivered_fps=%.1f streams=%llu",
+                      static_cast<unsigned long long>(
+                          frames_.frameGeneration()),
+                      static_cast<unsigned long long>(pk),
+                      static_cast<unsigned long long>(pk_d),
+                      static_cast<unsigned long long>(dr),
+                      static_cast<unsigned long long>(dr_d),
+                      static_cast<unsigned long long>(kf), fps,
+                      static_cast<unsigned long long>(streamsRegistered()));
+        on_event_("media_stats", buf);
+        stats_time = now;
+        stats_packets = pk;
+        stats_drops = dr;
+      }
+    }
     syncStreams(keys_.latestKey());
     if (streams_.size() == 0) {
       // Bounded wait (Fix 1): never busy-loop while no stream is
@@ -511,6 +565,10 @@ bool MediaServer::sendPacket(Conn& conn, const media::MediaStream& ms,
   st.last_sent = frame.frame_seq;
   st.has_sent = true;
   packets_++;
+  // HI-BOX-NO-VIDEO-FIX-V6 (Fix 3): delivery-observability counter
+  // (the starvation signature is keyframes_sent tracking the ~2s GOP
+  // while packets_sent stalls).
+  if (frame.keyframe) keyframes_sent_++;
   return true;
 }
 

@@ -191,6 +191,10 @@ class MediaServer {
   uint64_t handshakeRejects() const;
   uint64_t packetsSent() const;
   uint64_t obsoleteDrops() const;  // gap/non-keyframe frames dropped (FR-06)
+  // HI-BOX-NO-VIDEO-FIX-V6 (Fix 3): keyframes actually sent on the wire
+  // (a delivery-observability counter — the starvation signature is
+  // "keyframes_sent tracking the ~2s GOP while packets_sent stalls").
+  uint64_t keyframesSent() const;
   size_t streamsRegistered() const;
   // RW-H-022: connections rejected at accept time by the source-IP
   // admission predicate (counters only, secret-free).
@@ -286,6 +290,9 @@ class MediaServer {
   std::atomic<uint64_t> rejects_{0};
   std::atomic<uint64_t> packets_{0};
   std::atomic<uint64_t> obsolete_drops_{0};
+  // HI-BOX-NO-VIDEO-FIX-V6 (Fix 3): keyframes sent on the wire (delivery
+  // observability; see keyframesSent()).
+  std::atomic<uint64_t> keyframes_sent_{0};
   // RW-H-022: source-IP admission (null = accept all, pre-RW-H-022).
   std::function<bool(const std::string&)> admission_;
   std::atomic<uint64_t> ip_rejects_{0};
@@ -293,6 +300,12 @@ class MediaServer {
   static constexpr int kHandshakeTimeoutMs = 5000;
   static constexpr int kSendTimeoutMs = 2000;
   static constexpr uint32_t kPushTickMs = 20;
+  // HI-BOX-NO-VIDEO-FIX-V6 (Fix 3): periodic media_stats delivery-
+  // observability cadence (counters/rates only). ~2s resolves the
+  // ~2s GOP starvation window; the host Logger is append-only with no
+  // rotation, so this cadence is deliberately conservative (~8 MB/day
+  // only while a media connection is up) — tune here if it grows.
+  static constexpr uint32_t kStatsIntervalMs = 2000;
 };
 
 }  // namespace remotewindows::net
