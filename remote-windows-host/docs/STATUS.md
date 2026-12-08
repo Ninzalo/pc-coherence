@@ -10,15 +10,110 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory). Read it before touching the no-video path.
 
-## V5 NO-VIDEO FIX — LOCAL / UNMERGED (2026-12-08)
+## V5 NO-VIDEO FIX — MERGED (FF) @ 19db93de4cb412ea77f03c1da96c46cdd84d10b5 (2026-12-08)
+
+**MERGED (FF) to main @ `19db93de4cb412ea77f03c1da96c46cdd84d10b5`**
+(HI-BOX-NO-VIDEO-FIX-V5 integration — INTEGRATION, 2026-12-08):
+main fast-forwarded from `bd3846bd6135981cce2115faf00c707cbeaab443`
+(== origin/main pre-merge; merge-base == pre-merge main, zero
+conflicts) to `19db93de4cb412ea77f03c1da96c46cdd84d10b5` (== branch
+head == origin/agent/H-FOUND/HI-BOX-NO-VIDEO-FIX-V5) — exact: 6
+commits (`b42aebf` test(video) software-first candidate pins (RED),
+`4d22c85` test(video) sustained delivery gate, `f3e8a19` fix(video)
+the V5 fix, `a9f3c98` test(media) delivery pins, `d38fd99` fix(video)
+MSVC arg-order fixup, `19db93d` docs(host) the STATUS entry below),
+host-tree only, 10 files +1116/−30: app/PacedMfH264Encoder.hpp,
+core/encoder_candidates.hpp, docs/STATUS.md, network/media_server.cpp
+(comments only), tests/CMakeLists.txt, tests/capture_pipeline_test.cpp,
+tests/media_server_test.cpp, tests/win32_sustained_delivery_test.cpp
+(NEW, Win32-only), win32/video/h264_encoder_mf.cpp/.hpp — zero
+client-tree/protocol/AGENTS.md/USER-ACTIONS.md edits. The entry below
+is CONVERGED by this record: its former "LOCAL / UNMERGED" markers
+are SUPERSEDED; its root-cause analysis stands. INTEGRATION
+re-verified, not trusted from the branch's claims:
+
+**Independent review (all against the exact head `19db93d`).** Diff
+scope == exactly the 10 files above (diff --stat verified); full
+line-by-line read of the 1372-line diff. Fix 1 (software-first):
+`core/encoder_candidates.hpp` adds `isSoftwareEncoderCandidate`
+(substr "H264 Encoder MFT" — matches the in-box mfh264enc MFT; the
+QSV name carries the dot "H.264 Encoder MFT" and does NOT match),
+preference tiers software → AVC → QSV → rest, and the distinct label
+`h264_software`; header-only portable rule that production reads at
+the h264_encoder_mf.cpp candidate sort, pinned by
+tests/capture_pipeline_test.cpp (macOS-runnable). Fix 2 (continuous
+feed): `app/PacedMfH264Encoder.hpp` — when the adopted backend is
+the sync MFT (`enc->syncBackend()`, set in ensureInner), encodeFrame
+feeds ONE MFT instance for the stream's lifetime and pumps only READY
+outputs via the new `pumpReadyOutputs()` (bounded 8 single-attempt
+`pull_ready_output_once` polls — structurally identical to the proven
+`pull_one_output_sync` body minus the poll cadence; the d38fd99
+MFCreateMemoryBuffer arg order is correct); the no-pull-while-feeding
+invariant holds (MfH264Encoder::encodeFrame UNCHANGED — feed-first,
+pump only between feeds / on NOTACCEPTING) and the sole-encoder-
+thread invariant holds (the pump runs on the worker thread right
+after the feed, never concurrent with ProcessInput); the async/
+hardware 8-frame envelope path is byte-unchanged (the continuous
+branch returns before it). Fix 3 (monotonic frame_seq): the
+MfH264Encoder ctor gains `initial_frame_seq` (default 0 — existing
+callers unchanged); `out_frame_seq_` is seeded from it and is the
+ONLY seq source (`ef.frame_seq = out_frame_seq_++`,
+h264_encoder_mf.cpp:1866; no reset anywhere — grep-verified); the
+wrapper tracks the `next_frame_seq_` high-water in
+InnerSink::onEncodedFrame (atomic — written on the worker thread,
+read by ensureInner: same-thread recycle/requestKeyframe + caller-
+thread pre-feed start() re-establish) and seeds every re-established
+inner → monotonic for the stream's lifetime, no duplicates.
+MediaServer drop logic UNCHANGED — the network/media_server.cpp diff
+is comments-only (code-only diff empty, grep-verified). Secrets scan
+over the full diff: 0 credential hits (the only long hex is the
+`deadbeef…` test session key — the existing house test-material
+convention, win32_media_e2e_test.cpp:76). Protocol: canonical sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+UNCHANGED (byte-verified at head and pre-merge main); client pinned
+snapshot `shasum -a 256 -c SHA256SUMS` = 30/30 OK. Ownership:
+core/* = H-FOUND (AGENTS.md); app/PacedMfH264Encoder.hpp +
+win32/video/h264_encoder_mf.* + core/encoder_candidates.hpp are
+H-FOUND encoder-fallback lineage files (git log --follow: 80c87d0,
+a0fac68, aa54041 — the V4 integration precedent); the network/ edit
+is comments-only. Head `19db93d` is docs-only over the GREEN-proven
+`d38fd99` (diff-verified: docs/STATUS.md +130 only).
+
+**Re-verify at the exact head (INTEGRATION's own runs, 2026-12-08).**
+Mac: host ctest `100% tests passed out of 406` (15.9 s; baseline 404
++ the 2 new delivery pins, both individually re-run green); client
+`swift run RemoteWindowsAppTests` = `TOTAL: 2515 checks across 26
+suites, 0 failure(s)`. Win32 app targets: NOT RUN on macOS by design.
+DESKTOP-PC: checkout fetched + detached @ `19db93d` (porcelain
+verified), build_v5.bat rebuild at the exact head (BUILD_V5_OK, both
+targets relinked), then the sustained-delivery gate RE-RUN
+INTERACTIVELY by the integrator (one-shot schtasks LogonType-
+Interactive via v5_run.ps1; task deleted + absence-verified; PC
+checkout restored to clean detached `f6b8179`):
+`RWH-SUS-DELIVERY duration=130351ms fed=2701 accepted=2701
+encoded=2684 packets=2645 drops=39 keyframes=45 consumer_fps=29.6
+sessions=1 encoder=H264 Encoder MFT first_kf=1 first_h264=1
+seq_monotonic=1 ws_start_mb=7 ws_end_mb=96 verdict=PASS` —
+INDEPENDENT GREEN reproducing the branch's GREEN (2645 vs 2644
+packets, 39 vs 40 drops, 29.6 vs 29.5 fps): frames flow, ONE MFT
+session, monotonic wire seq, the software encoder adopted. Encoder
+regression `win32_h264_encoder_test` also re-run at the exact head:
+6/6 PASSED (289.9 s), every test adopted `H264 Encoder MFT`. The RED
+run was NOT re-run (requires the pre-fix checkout; the branch's RED
+is established evidence per the task order). Production host
+untouched (rwh-host.exe not running, left that way; no deploy, no
+E2E, no reboot).
+
+The branch stays pushed; main pushed after the merge-record commit.
 
 Branch `agent/H-FOUND/HI-BOX-NO-VIDEO-FIX-V5` (off `origin/main` @
 `bd3846b`; head = this docs commit on top of the five fix/test
-commits below). **LOCAL / UNMERGED** — integration is a separate
-step; nothing here is deployed (the production host still runs
-image `f6b8179`). Win32-only targets are NOT RUN on macOS by design
-(AGENTS.md); the PC interactive results below are the only Windows
-evidence.
+commits below). **MERGED (FF) @ `19db93de…` (2026-12-08)** — the
+original "LOCAL / UNMERGED" markers are SUPERSEDED by the integration
+record above; nothing here is DEPLOYED (the production host still
+runs image `f6b8179`). Win32-only targets are NOT RUN on macOS by
+design (AGENTS.md); the PC interactive results below are the only
+Windows evidence.
 
 Commits: `b42aebf` test(video) candidate pins (RED) · `4d22c85`
 test(video) sustained delivery gate · `f3e8a19` fix(video) the V5
