@@ -352,15 +352,36 @@ void MediaServer::syncStreams(const std::string& key) {
 
 void MediaServer::pushLoop(std::shared_ptr<Conn> conn) {
   while (running_.load()) {
-    {
-      std::this_thread::sleep_for(std::chrono::milliseconds(kPushTickMs));
-    }
+    // HI-BOX-NO-VIDEO-FIX-V6 (Fix 1): capture the store generation
+    // BEFORE reading frames; the iteration ends in waitForFrame(gen),
+    // which returns IMMEDIATELY when a frame is stored during the
+    // iteration (event-driven) or after the bounded kPushTickMs
+    // fallback (silent producer: stream re-sync + stop() latency stay
+    // bounded). Pre-fix the loop slept a FIXED 20ms FIRST and polled
+    // latest() once per tick: with no timeBeginPeriod in the repo,
+    // Windows' default timer resolution stretches that sleep to ~31ms
+    // while the pacer emits every ~21.7ms (~46 AU/s) — frames were
+    // overwritten in the drop-obsolete slot between ticks, every
+    // skipped P-frame hit the gap-drop below, and the stream starved
+    // to keyframe-only delivery (measured 2026-12-08: ~0.5
+    // keyframes/s on the wire, client 0.5 fps, blank window; pinned
+    // pre-fix by FastProducerFeedDeliversEveryFrameNoStarvation:
+    // packets_sent=2 of 120 fed, obsolete_drops=33). The generation
+    // is captured before latest() is read, so any frame stored after
+    // the capture wakes the next iteration: no polling miss is
+    // possible while frames are arriving.
+    const uint64_t gen = frames_.frameGeneration();
     // RW-H-023: a newer same-key connection has superseded us (or the
     // server is stopping) — stop pushing immediately; the connection
     // closes its own socket on exit.
     if (conn->superseded.load() || !conn->socket.isOpen()) break;
     syncStreams(keys_.latestKey());
-    if (streams_.size() == 0) continue;
+    if (streams_.size() == 0) {
+      // Bounded wait (Fix 1): never busy-loop while no stream is
+      // registered; the timeout keeps stream re-sync + stop() bounded.
+      frames_.waitForFrame(gen, std::chrono::milliseconds(kPushTickMs));
+      continue;
+    }
 
     // Snapshot the registered streams (the registry is thread-safe;
     // pointers stay valid until remove/re-add, so copy the state we
@@ -446,6 +467,19 @@ void MediaServer::pushLoop(std::shared_ptr<Conn> conn) {
       }
     }
     if (!conn_ok) break;
+    // HI-BOX-NO-VIDEO-FIX-V6 (Fix 1): EVENT-DRIVEN WAIT — the push
+    // loop parks here until a frame is stored (wakes IMMEDIATELY) or
+    // the bounded kPushTickMs fallback elapses. This replaces the
+    // pre-fix blind 20ms poll-at-the-top: with the generation captured
+    // before latest() was read, any frame stored DURING this iteration
+    // (the blocking sendAll window) wakes the next iteration, so a
+    // producer faster than the wire can drain no longer has frames
+    // silently overwritten between blind polls. The timeout is the
+    // bounded-safety fallback: a silent producer still re-syncs streams
+    // and MediaServer::stop() latency stays <= kPushTickMs (the cv is
+    // NOT notified by stop(), so the bounded wait is what keeps
+    // worker joins from hanging).
+    frames_.waitForFrame(gen, std::chrono::milliseconds(kPushTickMs));
   }
 }
 

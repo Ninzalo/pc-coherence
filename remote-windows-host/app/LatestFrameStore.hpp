@@ -12,6 +12,8 @@
 // the encoder resynchronizes on the next keyframe, so no stale video
 // is ever queued for the wire.
 
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -60,6 +62,18 @@ class LatestFrameStore : public core::IEncodedFrameConsumer,
   // process (for the media stream binder; the shared-window set from
   // the capture manager is the authoritative removal signal).
   std::vector<std::string> knownWindowIds() const override;
+  // HI-BOX-NO-VIDEO-FIX-V6 (Fix 1, H-* module-owner edit — MINIMAL):
+  // the event-driven wake for the media push loop. frameGeneration()
+  // is bumped on every STORED AU (== encodedTotal()); waitForFrame()
+  // blocks until a new frame is stored or the timeout elapses — the
+  // replacement for the push loop's blind 20 ms poll (the delivery-
+  // starvation fix: a poll slower than the producer missed frames,
+  // the drop-obsolete slot overwrote them, and the gap logic starved
+  // the stream to keyframe-only delivery). See the IMediaFrameProvider
+  // comment in network/media_server.hpp for the full mechanism.
+  uint64_t frameGeneration() const override;
+  void waitForFrame(uint64_t since_generation,
+                    std::chrono::milliseconds timeout) const override;
 
   // Diagnostics (structured counters only — never payload content).
   uint64_t encodedTotal() const;
@@ -86,6 +100,12 @@ class LatestFrameStore : public core::IEncodedFrameConsumer,
  private:
   uint64_t nowUs() const;
   mutable std::mutex mu_;
+  // HI-BOX-NO-VIDEO-FIX-V6 (Fix 1): the store->push-loop wake. The
+  // generation bump is under mu_ (the waiter's predicate runs under
+  // mu_), so no wakeup is lost; the notify moves outside the lock to
+  // keep the store path short on the capture worker thread.
+  mutable std::condition_variable frame_cv_;
+  uint64_t frame_generation_ = 0;  // guarded by mu_; == stored-AU count
   std::map<std::string, core::EncodedFrame> latest_;
   // §9.5 anchor: the most recent keyframe per window_id, retained
   // alongside latest_ (overwritten by each newer keyframe).

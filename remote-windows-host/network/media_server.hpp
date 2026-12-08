@@ -60,6 +60,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -98,6 +99,31 @@ class IMediaFrameProvider {
     return std::nullopt;
   }
   virtual std::vector<std::string> knownWindowIds() const = 0;
+  // HI-BOX-NO-VIDEO-FIX-V6 (Fix 1): the event-driven wake seam. The
+  // media push loop blocks in waitForFrame() instead of sleeping a
+  // fixed tick, so a frame stored by the producer wakes it IMMEDIATELY
+  // (no polling miss). Pre-fix the loop slept kPushTickMs (20 ms) per
+  // tick and polled latest() once per tick; with no timeBeginPeriod in
+  // the repo, Windows' default timer resolution stretches that sleep
+  // to ~31 ms while the pacer emits every ~21.7 ms (~46 AU/s) — frames
+  // were overwritten in the drop-obsolete slot between ticks, every
+  // skipped P-frame hit the gap-drop, and the stream starved to
+  // keyframe-only delivery (measured 2026-12-08: ~0.5 keyframes/s on
+  // the wire, client 0.5 fps, blank window).
+  // frameGeneration(): a monotonic per-store counter (LatestFrameStore:
+  // == the stored-AU count; default 0 = "no events ever").
+  // waitForFrame(): blocks until the generation DIFFERS from
+  // `since_generation` OR `timeout` elapses — the timeout is the
+  // bounded-safety fallback (stream re-sync + stop() latency stay
+  // bounded with a silent producer). DEFAULT: plain sleep = the
+  // pre-V6 polling cadence, so providers that do not override (all
+  // test fakes) are unaffected.
+  virtual uint64_t frameGeneration() const { return 0; }
+  virtual void waitForFrame(uint64_t since_generation,
+                            std::chrono::milliseconds timeout) const {
+    (void)since_generation;
+    std::this_thread::sleep_for(timeout);
+  }
 };
 
 // Currently-paired session keys (§9.2/§9.3).

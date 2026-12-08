@@ -16,17 +16,29 @@ void LatestFrameStore::onEncodedFrame(const core::EncodedFrame& frame) {
   // resync are preserved; the WGC capture cadence is unchanged (the pacer
   // sits AFTER encode, before store).
   if (pacer_ && !pacer_->push(frame, nowUs())) return;
-  std::lock_guard<std::mutex> lk(mu_);
-  encoded_total_++;
-  latest_[frame.window_id] = frame;  // drop-obsolete: one frame per window
-  if (frame.keyframe) {
-    // §9.5 anchor: retain the most recent keyframe separately from the
-    // drop-obsolete latest slot. Keyframes arrive only at encoder batch
-    // boundaries, so between boundaries latest() holds a non-keyframe;
-    // a fresh media consumer must still be able to start on a keyframe
-    // (the media push loop's first-packet-must-be-keyframe gate).
-    latest_key_[frame.window_id] = frame;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    encoded_total_++;
+    latest_[frame.window_id] = frame;  // drop-obsolete: one frame per window
+    if (frame.keyframe) {
+      // §9.5 anchor: retain the most recent keyframe separately from the
+      // drop-obsolete latest slot. Keyframes arrive only at encoder batch
+      // boundaries, so between boundaries latest() holds a non-keyframe;
+      // a fresh media consumer must still be able to start on a keyframe
+      // (the media push loop's first-packet-must-be-keyframe gate).
+      latest_key_[frame.window_id] = frame;
+    }
+    // HI-BOX-NO-VIDEO-FIX-V6 (Fix 1): bump the store generation so a
+    // media push loop parked in waitForFrame() wakes IMMEDIATELY
+    // (event-driven delivery replaces the blind 20 ms poll — the
+    // delivery-starvation fix; see network/media_server.hpp).
+    frame_generation_++;
   }
+  // Notify OUTSIDE the lock: the generation bump above is under mu_
+  // (the waiter's predicate runs under mu_), so no wakeup is lost;
+  // notifying under the lock would only lengthen the store path on
+  // the capture worker thread.
+  frame_cv_.notify_all();
 }
 
 void LatestFrameStore::onEncoderError(const std::string& window_id,
@@ -78,6 +90,26 @@ std::vector<std::string> LatestFrameStore::knownWindowIds() const {
   out.reserve(latest_.size());
   for (const auto& [id, f] : latest_) out.push_back(id);
   return out;
+}
+
+// HI-BOX-NO-VIDEO-FIX-V6 (Fix 1): the event-driven wake (see the
+// IMediaFrameProvider comment in network/media_server.hpp). The
+// generation is bumped under mu_ in onEncodedFrame (the waiter's
+// predicate runs under mu_ — no lost wakeup); the notify there is
+// outside the lock. The timeout keeps the wait bounded: a silent
+// producer still lets the push loop re-sync streams and keeps
+// MediaServer::stop() latency at <= kPushTickMs.
+uint64_t LatestFrameStore::frameGeneration() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return frame_generation_;
+}
+
+void LatestFrameStore::waitForFrame(uint64_t since_generation,
+                                    std::chrono::milliseconds timeout) const {
+  std::unique_lock<std::mutex> lk(mu_);
+  frame_cv_.wait_for(lk, timeout, [this, since_generation] {
+    return frame_generation_ != since_generation;
+  });
 }
 
 uint64_t LatestFrameStore::encodedTotal() const {

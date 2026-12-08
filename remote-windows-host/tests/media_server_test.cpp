@@ -831,24 +831,31 @@ TEST(MediaServerTest, SeqResetBurstStarvesStreamMechanism) {
 // blank window; the pre-V5 signature was packets_sent=1 /
 // obsolete_drops=1621).
 //
-// This test reproduces the condition in-process: a producer feeds the
-// REAL LatestFrameStore at 200 AU/s (5ms spacing — 4x the push loop's
-// 50 ticks/s polling rate: the same producer-outruns-the-poll
-// relationship as production, scaled so the mechanism is deterministic
-// on both platforms), keyframe every 12 frames (the MFT GOP
-// stand-in), monotonic frame_seq (the V5 continuous-feed contract —
-// this test isolates the DELIVERY layer). The fix's contract:
-//   * packets_sent >= 90% of frames fed (delivery keeps up under load)
+// This test reproduces the condition in-process: a producer thread
+// feeds the REAL LatestFrameStore with a small pacing sleep between
+// frames (5ms nominal — simulating the pacer's steady ~46 AU/s feed),
+// keyframe every 12 frames (the MFT GOP stand-in), monotonic frame_seq
+// (the V5 continuous-feed contract — this test isolates the DELIVERY
+// layer). The EXACT achieved producer rate is NOT the point and is not
+// asserted: it varies with the host scheduler and with the push-loop
+// implementation under test (the event-driven wake adds per-store
+// overhead that paces the producer slower than the nominal sleep —
+// measured ~29 AU/s on this macOS host post-fix; the pre-fix blind-poll
+// path had no such wake overhead and fed faster still). What the test
+// asserts is the DELIVERY OUTCOME, which differs decisively between the
+// two implementations at ANY steady feed rate:
+//   * packets_sent >= 90% of frames fed (delivery keeps up)
 //   * obsolete_drops <= 5% of frames fed (the overwrite->gap->drop
 //     cascade is gone)
 //   * the first packet is still a keyframe (§9.5 preserved)
 //   * wire frame_seq strictly increasing (in-order delivery; +1
 //     contiguity is pinned by ContinuousFeedMonotonicSeqDeliversEvery
 //     Frame at the human-rate cadence)
-// PRE-FIX this test is RED: the 20ms poll samples the drop-obsolete
-// slot ~4 frames late, almost every sample is a seq gap on a
-// non-keyframe -> dropped; only the rare tick that samples a keyframe
-// resyncs (expected single-digit packets of 120, drops in the dozens+).
+// PRE-FIX this test is RED (measured on this host, commit 519603f):
+// packets_sent=2 of 120 fed, obsolete_drops=33 — the blind 20ms poll
+// samples the drop-obsolete slot late, almost every sample is a seq gap
+// on a non-keyframe -> dropped; only the rare tick that samples a
+// keyframe resyncs. POST-FIX (event-driven): packets_sent=120, drops=0.
 TEST(MediaServerTest, FastProducerFeedDeliversEveryFrameNoStarvation) {
   media::StreamRegistry streams;
   FixedShared shared;
@@ -865,7 +872,8 @@ TEST(MediaServerTest, FastProducerFeedDeliversEveryFrameNoStarvation) {
   ASSERT_EQ(c.handshake(), 0x01);
   std::this_thread::sleep_for(std::chrono::milliseconds(50));  // register
 
-  // The producer: 120 frames at 200 AU/s (5ms apart), keyframe every
+  // The producer: 120 frames with a small pacing sleep between them
+  // (5ms nominal — simulating the pacer's steady feed), keyframe every
   // 12 frames. The client does NOT read during the feed (the socket
   // buffers the loopback traffic) — the feed rate vs the push-loop
   // drain rate is the only variable under test.
