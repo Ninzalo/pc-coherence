@@ -452,9 +452,24 @@ public final class VideoPipeline {
         // Classic C create (macOS 10.8): null output-callback record —
         // frames are emitted through the per-decode `outputHandler`
         // block below.
+        // V7 COLOR FIX (HI-BOX-NO-VIDEO-FIX-V7, approach A): request
+        // 32BGRA output so the decoder emits a SINGLE-PLANE BGRA
+        // buffer that the presentation path's single bgra8Unorm
+        // texture + shader samples correctly. With nil attributes the
+        // HW decoder emits its native YUV 420v (two planes) and the
+        // bgra8Unorm wrap misreads the Y luma plane as BGRA (garbled/
+        // gray "video" even when the wrap succeeds). Verified on this
+        // machine (macOS 27.2 CLT): with these attributes the session
+        // creates (noErr) and the decode output IS 32BGRA
+        // (0x42475241); with nil it is 420v (0x34323076) — pinned by
+        // VideoPresentationSuite.vtDecodeOutputIsBGRAMatching...
+        let imageBufferAttributes: CFDictionary = [
+            kCVPixelBufferPixelFormatTypeKey as String:
+                NSNumber(value: Int(kCVPixelFormatType_32BGRA)),
+        ] as CFDictionary
         let status = VTDecompressionSessionCreate(
             allocator: nil, formatDescription: formatDescription,
-            decoderSpecification: nil, imageBufferAttributes: nil,
+            decoderSpecification: nil, imageBufferAttributes: imageBufferAttributes,
             outputCallback: nil,
             decompressionSessionOut: &vtSession)
         guard status == noErr, let vtSession else {
