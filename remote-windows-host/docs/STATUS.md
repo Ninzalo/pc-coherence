@@ -10,6 +10,136 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory). Read it before touching the no-video path.
 
+## V5 NO-VIDEO FIX — LOCAL / UNMERGED (2026-12-08)
+
+Branch `agent/H-FOUND/HI-BOX-NO-VIDEO-FIX-V5` (off `origin/main` @
+`bd3846b`; head = this docs commit on top of the five fix/test
+commits below). **LOCAL / UNMERGED** — integration is a separate
+step; nothing here is deployed (the production host still runs
+image `f6b8179`). Win32-only targets are NOT RUN on macOS by design
+(AGENTS.md); the PC interactive results below are the only Windows
+evidence.
+
+Commits: `b42aebf` test(video) candidate pins (RED) · `4d22c85`
+test(video) sustained delivery gate · `f3e8a19` fix(video) the V5
+fix · `a9f3c98` test(media) delivery pins · `d38fd99` fix(video)
+MSVC arg-order fixup (first Windows compile of the encoder TU) ·
+(this entry) docs(host).
+
+**Root cause — three coupled host-side defects.**
+1. ENCODER SELECTION: the hardware candidates are broken on this
+   platform (Win 11 Pro 26H2 26300.10075 Insider + RTX 5080 driver
+   32.0.16.2147): 'Microsoft AVC DX12 Encoder' cannot even be adopted
+   on the clean 2026-12-08 boot (`negotiate_failed=80004005`;
+   standalone `SetInputType` → `0xC00D36B4`); pre-reboot it died
+   mid-stream (`encode_failed 0x887A0005` → permanent `0x887A0020`).
+   Intel QSV: `smoke_queue_full`. NVIDIA H.264: `activate=8000FFFF`.
+   The in-box SOFTWARE 'H264 Encoder MFT' is proven stable here
+   (2026-12-08, `C:\rwh\diag\enc_sussw*-out.log`): 30.16 fps
+   @466x538 for 120 s (fed=3636 outputs=3619 keyframes=61,
+   notaccepting_retries=0/drops=0, ws flat ~106 MB) and 30.11 fps
+   @1920x1080 for 90 s (ws plateau ~424 MB).
+2. FEED STRATEGY: the 8-frame paced envelope (`kBatchEnvelope=8`) +
+   per-batch MFT re-create was tuned for the hardware AVC; it
+   starves the software MFT's ~23-frame (~781 ms) lookahead and
+   leaks one MFT-COM set (+ D3D12 device pair on hardware
+   candidates) per batch.
+3. DELIVERY (CONFIRMED in code, `network/media_server.cpp`):
+   `out_frame_seq_` is per-MFT-instance and resets to 0 at every
+   re-establish, so after the first packet (`last_sent=0`) the
+   re-establish keyframe (seq 0) is either duplicate-skipped
+   (`frame_seq == last_sent`, media_server.cpp:417) or overwritten
+   in the drop-obsolete slot before a tick polls it, and every
+   non-keyframe is a gap-drop (`frame_seq != last_sent+1`,
+   media_server.cpp:422 → `obsolete_drops++`). The stream has NO
+   resync point. Production signature: 56 encoded → **1 packet,
+   1621 obsolete_drops** (client `Host 0.0 fps`). The effective
+   push-loop drop rate measured on this host is ~20/s — consistent
+   with 1621 drops over the ~80 s run.
+
+**Fix (encoder-side; the MediaServer drop logic is UNCHANGED).**
+- `core/encoder_candidates.hpp`: software-first preference
+  ('H264 Encoder MFT' → 'Microsoft AVC' → 'Quick Sync' → rest in
+  enumeration order) + distinct label `h264_software`. Portable /
+  header-only → pinned by `tests/capture_pipeline_test.cpp`
+  (macOS-runnable; production reads the same function at
+  h264_encoder_mf.cpp candidate sort).
+- `win32/video/h264_encoder_mf.{hpp,cpp}`: ctor gains
+  `initial_frame_seq` (default 0 — existing callers unchanged); new
+  `syncBackend()` + `pumpReadyOutputs()` (single-attempt
+  `pull_ready_output_once` — the old `pumpUntil` cadence is ~50 ms
+  per call, unfit for a 33 ms feed budget).
+- `app/PacedMfH264Encoder.hpp`: when the adopted backend is the sync
+  (software) MFT, `encodeFrame` feeds ONE MFT instance for the
+  stream's lifetime (no 8-frame envelope, no per-batch re-create)
+  and pumps ready outputs per feed; every re-established inner
+  encoder is seeded with the stream's `frame_seq` high-water →
+  monotonic for the stream's lifetime. The async/hardware envelope
+  path is UNCHANGED (the measured-safe wedge/kill model is
+  preserved for any async candidate).
+- `network/media_server.cpp`: comments only (the V5 mechanism);
+  gap-drop/duplicate-skip logic deliberately UNCHANGED — with a
+  monotonic stream the branches no longer fire for a healthy stream.
+
+**Tests (RED→GREEN).** Candidate pins rewritten FIRST (RED at
+`b42aebf`), fix `f3e8a19` flips them GREEN (6/6). New:
+`tests/win32_sustained_delivery_test.cpp` — the V1+V2 gate (Win32-
+only, `RWH_SUSTAINED_DELIVERY=1`, `RWH_SUSTAINED_SECS` default 90):
+production wiring (PacedMfH264Encoder + real MediaServer/AeadCng/
+§9.2 handshake + client-like consumer at 466x538@30), pins
+packets≥70% of encoded, drops≤5%+5, first-packet keyframe, valid
+annex-B start, monotonic wire seq, sessions==1 (no re-create),
+adopted encoder == 'H264 Encoder MFT', consumer ≥20 fps, ws growth
+<300 MB; emits one `RWH-SUS-DELIVERY` report token. Delivery pins
+in `tests/media_server_test.cpp`:
+`ContinuousFeedMonotonicSeqDeliversEveryFrame` (10/10 frames on the
+wire, 0 drops) + `SeqResetBurstStarvesStreamMechanism` (pins the
+pre-fix 1-packet starvation: drops accumulate, packets stay ≤2).
+
+**Mac gates (2026-12-08, this branch):** host ctest **406/406
+passed (100%)**, 17.0 s (baseline 404 + 2 new); client suite
+(`swift run RemoteWindowsAppTests`, the package's executable
+harness — `swift test` finds no XCTest targets here): **TOTAL:
+2515 checks across 26 suites, 0 failure(s)** (== baseline; no
+client edits on this branch).
+
+**PC interactive verification (2026-12-08, session 1 via one-shot
+schtasks, `C:\rwh\diag\v5_run.ps1`, logs `v5_*-out.log`):**
+- RED (pre-fix `4d22c85`, the gate detecting the bug):
+  `RWH-SUS-DELIVERY duration=122443ms fed=104 accepted=96
+  encoded=96 packets=1 drops=3704 keyframes=1 consumer_fps=0.0
+  sessions=13 encoder=Microsoft AVC DX12 Encoder first_kf=1
+  first_h264=1 seq_monotonic=1 ws_start_mb=7 ws_end_mb=1615
+  verdict=FAIL` — the production signature REPRODUCED and amplified
+  (96 encoded → 1 packet, 3704 drops, 0 fps consumer). Note the
+  hardware AVC WAS adopted here (it is adoptable again on the
+  current GPU state) and STILL starved — the delivery bug is
+  independent of encoder health; and 13 per-batch MFT re-creates
+  grew ws +1608 MB (the ~1.6 GB leak is the re-create path).
+- GREEN (`d38fd99`, the fix):
+  `RWH-SUS-DELIVERY duration=130258ms fed=2701 accepted=2701
+  encoded=2684 packets=2644 drops=40 keyframes=45 consumer_fps=29.5
+  sessions=1 encoder=H264 Encoder MFT first_kf=1 first_h264=1
+  seq_monotonic=1 ws_start_mb=7 ws_end_mb=97 verdict=PASS` —
+  **frames flow**: 2684 encoded → 2644 packets on the wire (98.5%),
+  40 drops (1.5% of packets), consumer 29.5 fps, ONE MFT session
+  for the whole run, monotonic wire seq, valid §9.5 anchor +
+  annex-B start, ws +90 MB (flat; the probe's ~106 MB plateau).
+  Same test, same machine, ~20 min apart: the 1-packet starvation
+  is gone.
+- Encoder regression (`win32_h264_encoder_test` @ `d38fd99`,
+  interactive): **6/6 PASSED (289.9 s)** — CandidateSurvey,
+  EncodeSyntheticFrames (annex-B/SPS+PPS/1:1/source_seq pins hold
+  on the SOFTWARE MFT's output), ReconfigureSizeMidStream,
+  OnDemandKeyframe, CleanShutdownWithPendingFrames,
+  PacedZeroGeometryStartCarriesDetail; every test adopted
+  `H264 Encoder MFT` (software-first in effect).
+
+**NOT done here (separate steps):** integration/merge, deployment,
+live E2E, the ~1.6 GB host leak (separate concern), client
+stream-state after window recreation (C-* owned — interface change
+request, not edited here).
+
 ## CURRENT STATE (2026-12-05, latest version — LATEST-VERSION-FINAL docs pass)
 
 Branch `agent/DOCS/LATEST-VERSION-FINAL` — **MERGED (FF) @
