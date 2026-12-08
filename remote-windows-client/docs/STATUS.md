@@ -1,11 +1,21 @@
 # macOS Client — STATUS
 
-## V7 NO-VIDEO FIX (client video presentation) — LOCAL/UNMERGED (2026-12-08)
+## V7 NO-VIDEO FIX (client video presentation) — MERGED (FF) (2026-12-08)
 
 Branch `agent/C-WINDOWS/HI-BOX-NO-VIDEO-FIX-V7` (code head
-`8d920217a6f0e4b2824e4448a54257402be30e61`; base = main
-`1814204d75a5b744fa3f316632fa4e0e4996f982`) — **LOCAL/UNMERGED**; the
-INTEGRATION child adjudicates ownership and merges. This is the
+`8d920217a6f0e4b2824e4448a54257402be30e61`; branch tip
+`1ba82306afd346f178ed0ad0239154c609a4169c` = the docs-only V7 STATUS
+entry below; base = main
+`1814204d75a5b744fa3f316632fa4e0e4996f982`) — **MERGED (FF)**
+(INTEGRATION, 2026-12-08): main fast-forwarded from `1814204…` to
+`1ba8230…` — exact (merge-base == pre-merge main; zero conflicts;
+6 files, +448/−25, ALL client-tree; zero host-tree / protocol edits).
+The branch tip is a docs-only commit, so verification at the last
+code commit `8d92021` is test-equivalent to the tip — and the
+INTEGRATION child re-verified at the EXACT tip `1ba8230` anyway (see
+the INTEGRATION re-verification section at the end of this entry,
+which is AUTHORITATIVE over the fixer's pre-merge evidence lines).
+This is the
 CLIENT-side half of the no-video chain: the host side is fully fixed
 (V5 encoder + V6 delivery — the stream flows at ~46 fps and the client
 DECODES ~45.5 fps), but the video window was BLANK: the Metal
@@ -105,6 +115,75 @@ most-cited role in this doc (16 task IDs). The `VideoPipeline.swift`
 edit (C-MEDIA/C-CONNECTION lineage: 99d8f89 RW-C-015, 8d7c1a3
 RW-C-012) is a single-attribute change, flagged here for the
 INTEGRATION child's ownership adjudication. AGENTS.md was NOT edited.
+
+**INTEGRATION re-verification (separate reviewer, 2026-12-08, macOS
+27.2 CLT, Apple M5 Pro — AUTHORITATIVE; supersedes the fixer's
+pre-merge gate lines above where they differ):**
+- **MERGED (FF) @ `1ba82306afd346f178ed0ad0239154c609a4169c`** — main
+  fast-forwarded from `1814204d75a5b744fa3f316632fa4e0e4996f982`
+  (merge-base == pre-merge main; zero conflicts; 6 files +448/−25,
+  all client-tree). This merge record is a docs-only commit on top;
+  its own SHA follows this line (house pattern).
+- **Clean rebuild at the EXACT branch tip** (`rm -rf .build`, not the
+  fixer's incremental artifacts): `swift build` → Build complete!
+  (33.18 sec), exit 0; `swift build -c release` → Build complete!
+  (30.37 sec), exit 0; `swift run RemoteWindowsAppTests` →
+  **`TOTAL: 2532 checks across 26 suites, 0 failure(s)`**, exit 0.
+  Baseline sanity: 2515/0 at main `1814204…` + 17 new
+  VideoPresentationSuite checks = 2532/0 ✓. The four V7 pins PASS by
+  name (`decoderBGRABufferWrapsToValidMTLTexture`,
+  `decoderYUV420vBufferWrapsToValidMTLTexture`,
+  `zeroDimsWrapFailsExplicitDimsSucceedsOnThisSDK`,
+  `vtDecodeOutputIsBGRAMatchingThePresentationShader`). The runner's
+  hardcoded "26 suites" label is stale (main.swift now registers 28
+  suite arrays) — pre-existing cosmetic label, NOT a failure; the
+  authoritative counts are this entry. (`swift test` exiting 1 with
+  "no tests found" under the CLT is EXPECTED, not a failure.)
+- **TDD order confirmed:** `fd18275` (RED) is TESTS-ONLY (2 test
+  files, +193; no production fix) and the fixes `99e1a23`/`83a7f2b`
+  come AFTER it; the extraction `6fb2fce` preserved the pre-fix
+  (0,0,0) behavior verbatim (`pixelFormat, 0, 0, planeIndex`), so the
+  RED at `fd18275` was real. The mechanism pin
+  (`zeroDimsWrapFailsExplicitDimsSucceedsOnThisSDK`) durably pins the
+  −6684 SDK behavior, so the RED stays evidenced by a committed test.
+- **No host drift:** `git diff --name-only main..1ba8230 --
+  remote-windows-host` is EMPTY — the Windows runner is NOT re-run for
+  this client-only change (it builds only the host); Win32 host
+  targets are NOT RUN on macOS by design.
+- **Protocol untouched:** canonical
+  `remote-windows-host/protocol/remote_windows.proto` sha256
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  — identical at the branch tip AND at merged main; the client pinned
+  snapshot verifies (`shasum -c SHA256SUMS` in
+  `remote-windows-client/Protocol/Contract/` → 30/30 OK).
+- **Secrets scan:** full-diff credential scan → ZERO hits (tests use
+  repo fixtures / synthetic data only). **SHA sweep:** every hex token
+  in this entry (full and short) resolves via
+  `git rev-parse --verify <sha>^{commit}`.
+- **Ownership adjudication (INTEGRATION verdict; file-level lineage
+  wins over the coarse directory table, V6 precedent; AGENTS.md NOT
+  edited):**
+  1. `Sources/RemoteWindowsApp/Video/VideoSurfaceView.swift` =
+     C-WINDOWS — **ACCEPT**. `git log --follow` lineage: `4276cfd`
+     (RW-C-007), `f0ce37b` (RW-C-008), `aaafaef` (RW-C-011),
+     `32dd3dd` (RW-C-009) — C-WINDOWS is the dominant owner of the
+     primary defect site; the branch name `agent/C-WINDOWS/…` is
+     defensible.
+  2. `Sources/RemoteWindowsCore/Video/VideoPipeline.swift` (fixer
+     cites C-MEDIA/C-CONNECTION lineage `99d8f89` RW-C-015, `8d7c1a3`
+     RW-C-012; table assigns RemoteWindowsCore to C-WINDOWS / C-PERF /
+     C-POWER) — **ACCEPT**: single-attribute edit (imageBufferAttributes
+     → 32BGRA), minimal + necessary for the fix, file-level lineage +
+     minimality; recorded here per the adjudication rule.
+  3. `Sources/RemoteWindowsCore/Video/VideoTextureWrap.swift` (NEW) —
+     **ACCEPT**: purely additive file per the established "testable
+     models live in Core" convention (the test runner links
+     RemoteWindowsCore only and cannot import the App target).
+- **Post-merge step (separate task):** the definitive visual proof
+  (live, correctly-colored video in the window) requires the post-merge
+  E2E with the REBUILT client — NOT performed here (no deploy, no E2E,
+  no .app rebuild, no reboot; the production V6 host PID 12844 on
+  DESKTOP-PC untouched).
 
 ## CURRENT STATE (2026-12-05, latest version — LATEST-VERSION-FINAL docs pass)
 
