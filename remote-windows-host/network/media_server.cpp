@@ -510,6 +510,16 @@ void MediaServer::pushLoop(std::shared_ptr<Conn> conn) {
           // keyframe skipped as a "duplicate" of the sent seq 0 —
           // the stream could never resync).
           obsolete_drops_++;
+          // HI-BOX-NO-VIDEO-FIX-V6 (Fix 2): COLLAPSE THE STARVATION
+          // WINDOW — request an immediate keyframe (edge-triggered per
+          // gap episode via st.keyframe_requested) instead of waiting
+          // for the next SCHEDULED IDR (~2s GOP). Production wires this
+          // to CaptureSessionManager::requestKeyframe (deferred to the
+          // session worker); the hook must not block the push loop.
+          if (keyframe_hook_ && !st.keyframe_requested) {
+            st.keyframe_requested = true;
+            keyframe_hook_(j.stream.window_id);
+          }
           continue;
         }
         // Keyframe after a gap (incl. an encoder re-establish that
@@ -568,7 +578,12 @@ bool MediaServer::sendPacket(Conn& conn, const media::MediaStream& ms,
   // HI-BOX-NO-VIDEO-FIX-V6 (Fix 3): delivery-observability counter
   // (the starvation signature is keyframes_sent tracking the ~2s GOP
   // while packets_sent stalls).
-  if (frame.keyframe) keyframes_sent_++;
+  if (frame.keyframe) {
+    keyframes_sent_++;
+    // HI-BOX-NO-VIDEO-FIX-V6 (Fix 2): the gap episode is satisfied —
+    // clear the edge-trigger so a FUTURE gap can request again.
+    st.keyframe_requested = false;
+  }
   return true;
 }
 

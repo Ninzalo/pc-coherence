@@ -1093,6 +1093,21 @@ int AppController::runGui(const Options& opts) {
   // does not weaken).
   media_server.setSourceIpAdmission(
       [p = ip_policy](const std::string& ip) { return p->admit(ip); });
+  // HI-BOX-NO-VIDEO-FIX-V6 (Fix 2): gap resync. When the push loop
+  // drops a frame on a frame_seq gap it calls this hook IMMEDIATELY,
+  // so the encoder resyncs within ~1 frame instead of the ~2s of
+  // keyframe-only starvation (every P-frame dropped until the next
+  // SCHEDULED GOP IDR). The hook runs on the per-connection push-loop
+  // WORKER thread and must not block: requestKeyframe only sets the
+  // session's keyframe_pending flag + notifies its worker cv — the
+  // encoder call itself is deferred to the session worker
+  // (HI-BOX-ENCODE-CRASH-FIX H3). Lifetime: capture_mgr is declared
+  // BEFORE media_server and media_server.stop() joins the push threads
+  // before destruction, so the captured reference cannot dangle.
+  media_server.setKeyframeRequestHook(
+      [&capture_mgr](const std::string& window_id) {
+        capture_mgr.requestKeyframe(window_id);
+      });
   if (!media_server.start(addr, kMediaPort, err)) {
     log.write(LogLevel::Error, "host.media_start_failed",
               {{"port", std::to_string(kMediaPort)}, {"error", err}});

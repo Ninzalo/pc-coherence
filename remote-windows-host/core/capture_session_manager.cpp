@@ -296,6 +296,29 @@ CaptureError CaptureSessionManager::unshareWindow(const std::string& window_id) 
   return CaptureError::None;
 }
 
+// HI-BOX-NO-VIDEO-FIX-V6 (Fix 2): out-of-band IDR request from the
+// delivery layer (MediaServer gap-resync hook). impl_->mu is held for
+// the WHOLE call — including notifyWorker (which takes worker_mu, the
+// fixed order impl_->mu -> worker_mu) — so the Session cannot be
+// erased between the flag set and the wake (unshareWindow erases under
+// impl_->mu). No teardown_mu: the critical section is a flag set +
+// notify only — the encoder call itself happens on the worker (H3).
+bool CaptureSessionManager::requestKeyframe(const std::string& window_id) {
+  std::lock_guard<std::mutex> mu(impl_->mu);
+  auto it = impl_->sessions.find(window_id);
+  if (it == impl_->sessions.end()) return false;
+  Session& s = *it->second;
+  if (s.state != CaptureSessionState::Running) return false;
+  s.metrics.keyframe_requests++;  // every IDR source is counted
+  // HI-BOX-ENCODE-CRASH-FIX (H3): DEFERRED to the session worker —
+  // the only thread allowed to touch the encoder. keyframe_pending is
+  // in the worker's cv predicate (no lost wakeup); the worker clears
+  // it (exchange) before calling requestKeyframe.
+  s.keyframe_pending.store(true);
+  notifyWorker(s);
+  return true;
+}
+
 // ------------------------------------------------------ start / recreate
 
 CaptureError CaptureSessionManager::startSession(const WindowRecord& record,

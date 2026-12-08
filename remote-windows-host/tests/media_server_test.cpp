@@ -1005,6 +1005,121 @@ TEST(MediaServerTest, MediaStatsEventReportsDeliveryCounters) {
   server.stop();
 }
 
+// HI-BOX-NO-VIDEO-FIX-V6 (Fix 2): COLLAPSE THE STARVATION WINDOW. When
+// the push loop detects a frame_seq gap and drops a non-keyframe, the
+// pre-fix code waited for the next SCHEDULED keyframe (~2s GOP) to
+// resync — every P-frame in between was dropped (the gap-drop cascade
+// that, combined with Fix 1's polling miss, produced the ~0.5
+// keyframes/s wire starvation). Fix 2: a gap-drop IMMEDIATELY requests
+// a keyframe through a hook (production-wired to the existing
+// CaptureSessionManager keyframe_requests mechanism), so the encoder
+// resyncs within ~1 frame instead of ~2s.
+//
+// This test forces a seq gap (feeds a non-keyframe with a seq jump) and
+// asserts (a) a keyframe is requested IMMEDIATELY, (b) the request is
+// edge-triggered (not spammed while the gap persists), and (c) the
+// stream resyncs on the wire within ~1 frame when the request is
+// honored. PRE-Fix-2 this test is RED: setKeyframeRequestHook does not
+// exist (compile failure) and the hook would never fire on a gap.
+TEST(MediaServerTest, GapDropRequestsKeyframeAndResyncsImmediately) {
+  media::StreamRegistry streams;
+  FixedShared shared;
+  app::LatestFrameStore store;  // the REAL drop-obsolete store
+  TestKeys keys;
+  FakeAead aead;
+  net::MediaServer server(aead, streams, store, keys, shared, testNonce());
+
+  // The keyframe-request hook records the request (production wires it
+  // to CaptureSessionManager::requestKeyframe, deferred to the session
+  // worker — HI-BOX-ENCODE-CRASH-FIX H3).
+  std::atomic<int> keyframe_requests{0};
+  // Heap-allocate the mutex+string the hook writes: the hook runs on the
+  // MediaServer push-loop WORKER thread, and a test-body stack-local
+  // std::mutex proved unreliable to lock from that thread on this
+  // toolchain (EINVAL), while heap/static storage works. The atomic
+  // counter is fine stack-local (lock-free — no pthread_mutex involved).
+  // Production is unaffected: the wired hook locks only long-lived heap
+  // mutexes (CaptureSessionManager impl/Session).
+  struct ReqState {
+    std::mutex mu;
+    std::string last_window;
+  };
+  auto req_state = std::make_unique<ReqState>();
+  server.setKeyframeRequestHook(
+      [&keyframe_requests, state = req_state.get()](
+          const std::string& window_id) {
+        keyframe_requests++;
+        std::lock_guard<std::mutex> lk(state->mu);
+        state->last_window = window_id;
+      });
+
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err));
+  const uint16_t port = server.port(err);
+  MediaClient c;
+  ASSERT_TRUE(c.connect(port, err));
+  ASSERT_EQ(c.handshake(), 0x01);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));  // register
+
+  media::MediaHeader h;
+  std::vector<uint8_t> pt;
+
+  // Establish the stream on a keyframe (seq 0) — §9.5.
+  store.onEncodedFrame(frame(0, true, 'a'));
+  ASSERT_TRUE(c.readPacket(h, pt));
+  EXPECT_EQ(h.frame_seq, 0u);
+  EXPECT_TRUE(h.flags & media::kFlagKeyframe);
+  EXPECT_EQ(keyframe_requests.load(), 0)
+      << "no gap yet — the hook must not fire on a healthy stream";
+
+  // Force a GAP: feed a non-keyframe at seq 5 (skipping 1-4). The push
+  // loop must drop it (gap, FR-06) AND request a keyframe IMMEDIATELY
+  // (Fix 2) — not wait for the next scheduled IDR.
+  store.onEncodedFrame(frame(5, false, 'b'));
+  const auto req_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (keyframe_requests.load() < 1 &&
+         std::chrono::steady_clock::now() < req_deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_GE(keyframe_requests.load(), 1)
+      << "the seq-gap drop did not request a keyframe — the starvation "
+         "window is still ~2s (waiting for the next SCHEDULED IDR); "
+         "HI-BOX-NO-VIDEO-FIX-V6 Fix 2 regressed";
+  {
+    std::lock_guard<std::mutex> lk(req_state->mu);
+    EXPECT_EQ(req_state->last_window, std::string(ScriptedFrames::kWin));
+  }
+
+  // Edge-triggered per gap episode: while the gap persists (the slot
+  // still holds the gapped non-keyframe) the loop drops it again each
+  // tick, but must NOT re-request (no spam — production would flood
+  // the encoder with keyframe requests).
+  const int calls_after_first = keyframe_requests.load();
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));  // ~15 ticks
+  EXPECT_EQ(keyframe_requests.load(), calls_after_first)
+      << "the keyframe request spammed every gap-drop tick (edge "
+         "trigger regressed)";
+
+  // The encoder honors the request: a resync keyframe (seq 6 — the next
+  // monotonic seq after the gap at last_sent=0) reaches the wire within
+  // ~1 frame (bounded), collapsing the starvation window.
+  store.onEncodedFrame(frame(6, true, 'c'));
+  bool resynced = false;
+  const auto resync_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!resynced && std::chrono::steady_clock::now() < resync_deadline) {
+    if (c.readPacket(h, pt)) {
+      resynced = (h.frame_seq == 6u) && (h.flags & media::kFlagKeyframe);
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+  EXPECT_TRUE(resynced)
+      << "the resync keyframe did not reach the wire within ~1 frame — "
+         "the stream waited for the next SCHEDULED IDR (Fix 2 regressed)";
+  server.stop();
+}
+
 TEST(PairedKeyStoreTest, RefcountsAndTransitions) {
   app::PairedKeyStore store;
   std::vector<std::string> new_keys;

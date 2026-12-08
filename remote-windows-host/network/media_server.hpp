@@ -155,6 +155,15 @@ class MediaServer {
   // never keys, nonces, or payload bytes.
   using EventSink = std::function<void(const std::string& event,
                                        const std::string& detail)>;
+  // HI-BOX-NO-VIDEO-FIX-V6 (Fix 2): keyframe-request hook (nullptr =
+  // no-op). Called with the window_id the FIRST time a frame_seq gap
+  // forces a non-keyframe drop on a connection, so the host can request
+  // an immediate IDR (production: CaptureSessionManager::requestKeyframe,
+  // deferred to the session worker) instead of waiting for the next
+  // SCHEDULED keyframe (~2s GOP). Edge-triggered per gap episode (the
+  // server does not re-request until a keyframe is actually sent), so a
+  // persistent gap cannot flood the encoder.
+  using KeyframeRequestHook = std::function<void(const std::string& window_id)>;
 
   // All providers/registry/aead must outlive the server (or the last
   // stop()).
@@ -177,6 +186,13 @@ class MediaServer {
   // Set BEFORE start(); a null predicate (default) accepts every peer.
   void setSourceIpAdmission(std::function<bool(const std::string&)> fn) {
     admission_ = std::move(fn);
+  }
+  // HI-BOX-NO-VIDEO-FIX-V6 (Fix 2): set the keyframe-request hook
+  // BEFORE start() (same contract as setSourceIpAdmission). Invoked
+  // from a per-connection worker thread on gap-drop; the hook must not
+  // block (production defers to the capture session worker).
+  void setKeyframeRequestHook(KeyframeRequestHook fn) {
+    keyframe_hook_ = std::move(fn);
   }
   uint16_t port(std::string& err);
   // Stops the listener, closes every connection and JOINS the accept
@@ -205,6 +221,11 @@ class MediaServer {
     uint32_t packet_counter = 0;  // §9.4 nonce counter, per connection
     uint32_t last_sent = 0;
     bool has_sent = false;
+    // HI-BOX-NO-VIDEO-FIX-V6 (Fix 2): edge-trigger for the
+    // keyframe-request hook — true while a keyframe has been requested
+    // for this stream's current gap episode and not yet satisfied (a
+    // keyframe sent). Prevents re-requesting on every gap-drop tick.
+    bool keyframe_requested = false;
   };
   struct Conn {
     Conn(TcpSocket s, uint64_t id) : socket(std::move(s)), id(id) {}
@@ -264,6 +285,8 @@ class MediaServer {
   const IMediaSharedProvider& shared_;
   NonceSource nonce_;
   EventSink on_event_;
+  // HI-BOX-NO-VIDEO-FIX-V6 (Fix 2): keyframe-request hook (null = no-op).
+  KeyframeRequestHook keyframe_hook_;
 
   std::atomic<bool> running_{false};
   std::thread accept_thread_;

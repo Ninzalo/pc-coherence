@@ -105,7 +105,7 @@ struct CaptureSessionMetrics {
   size_t queue_max_depth = 0;    // fixed bound
   uint64_t last_frame_ts_us = 0; // last source frame timestamp
   uint64_t error_count = 0;      // source errors + encoder failures
-  uint64_t keyframe_requests = 0;  // IDR requests issued (start/recreate/resume)
+  uint64_t keyframe_requests = 0;  // IDR requests issued (start/recreate/resume/gap-resync)
   uint64_t surface_starts = 0;   // adapter startSurface successes
   uint64_t last_recreate_ts_us = 0;
 };
@@ -223,6 +223,20 @@ class CaptureSessionManager : public IFrameConsumer {
   // Stop and release ONLY this session. Typed error (None when the
   // session existed or already stopped).
   CaptureError unshareWindow(const std::string& window_id);
+  // HI-BOX-NO-VIDEO-FIX-V6 (Fix 2): out-of-band IDR request for a
+  // RUNNING session. The delivery layer (MediaServer push loop) calls
+  // this when it drops a frame on a frame_seq gap, so the stream
+  // resyncs within ~1 frame instead of waiting for the next
+  // SCHEDULED GOP keyframe (~2s of keyframe-only starvation).
+  // Thread-safe from ANY thread (the production caller is a per-
+  // connection push-loop worker): the request is DEFERRED to the
+  // session worker (HI-BOX-ENCODE-CRASH-FIX H3 — the worker is the
+  // only thread allowed to touch the encoder) via keyframe_pending +
+  // notifyWorker, and counted in metrics.keyframe_requests with the
+  // other IDR sources. Returns false when no session exists for
+  // `window_id` or it is not Running (Paused/Ended/Inactive — the
+  // resume/recreate paths own those IDRs).
+  bool requestKeyframe(const std::string& window_id);
 
   // ------------------------------------------- registry stream (forwarded)
   // Apply one registry notification to the capture policy. Cheap; call

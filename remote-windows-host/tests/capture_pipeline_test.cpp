@@ -870,6 +870,60 @@ TEST(CapturePipeline, MinimizePauseResumeWithFreshFrameAndIdr) {
   EXPECT_EQ(st->keyframe_frames.load(), 2);  // frame 1 (start IDR) + frame 3
 }
 
+// HI-BOX-NO-VIDEO-FIX-V6 (Fix 2): the MediaServer gap-resync hook needs
+// a PUBLIC, thread-safe entry to request an out-of-band IDR for a
+// running session — the push loop detects a frame_seq gap (a P-frame
+// was lost between the store and the wire) and must resync in ~1 frame
+// instead of waiting for the next SCHEDULED GOP keyframe (~2s). The
+// request must be DEFERRED to the session worker (HI-BOX-ENCODE-
+// CRASH-FIX H3: the worker is the only thread allowed to touch the
+// encoder) and counted in metrics.keyframe_requests like the other IDR
+// sources (start/recreate/resume). PRE-Fix-2 this test is RED:
+// requestKeyframe does not exist (compile failure).
+TEST(CapturePipeline, RequestKeyframeIsDeferredToWorkerAndCounted) {
+  Fixture fx;
+  fx.start();
+  const std::string id = createWin(fx.reg, *fx.mgr, "0x1", 100);
+  EXPECT_EQ(fx.share(id), core::CaptureError::None);
+  // Feed one frame so the worker runs encodeFrame at least once —
+  // FakeEncoderStats::encode_thread (the worker identity) is recorded
+  // on the FIRST encodeFrame, and the start IDR's requestKeyframe ran
+  // on THIS (caller) thread before the worker existed.
+  fx.source.emit(frame(id, 1, 100));
+  ASSERT_TRUE(waitFor([&] { return fx.mgr->metrics(id).frames_delivered >= 1; }));
+  auto st = fx.factory.current(id);
+  ASSERT_TRUE(st != nullptr);
+  ASSERT_EQ(st->keyframe_requests.load(), 1);  // the start IDR
+
+  // The public entry: returns true for a Running session, and the
+  // request LANDS on the encoder via the worker thread (bounded wait —
+  // the deferral is asynchronous by design, H3).
+  EXPECT_TRUE(fx.mgr->requestKeyframe(id));
+  EXPECT_TRUE(waitFor([&] { return st->keyframe_requests.load() >= 2; }));
+  EXPECT_EQ(st->keyframe_requests.load(), 2);
+  {
+    // H3 thread affinity: the deferred request ran on the WORKER
+    // thread (== the encode thread), NOT on the caller (this test)
+    // thread — a direct call here would be the pre-H3 data race.
+    std::lock_guard<std::mutex> lk(st->th_mu);
+    ASSERT_EQ(st->request_threads.size(), 2u);
+    EXPECT_EQ(st->request_threads[0], std::this_thread::get_id());  // start
+    EXPECT_EQ(st->request_threads[1], st->encode_thread);           // worker
+  }
+  // The manager-level counter counts EVERY IDR source (start + resync).
+  EXPECT_EQ(fx.mgr->metrics(id).keyframe_requests, 2u);
+
+  // Unknown window: false, no request issued.
+  EXPECT_FALSE(fx.mgr->requestKeyframe("no-such-window"));
+
+  // Non-Running session (paused via the minimize policy): false — no
+  // encoder to resync; the resume path owns that IDR.
+  setMinimized(fx.reg, *fx.mgr, "0x1", true);
+  ASSERT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Paused);
+  EXPECT_FALSE(fx.mgr->requestKeyframe(id));
+  EXPECT_EQ(st->keyframe_requests.load(), 2);  // no extra request landed
+}
+
 TEST(CapturePipeline, MinimizeLowFpsPolicyConfigurable) {
   Fixture fx;
   fx.config.minimize_policy = core::MinimizePolicy::LowFps;
