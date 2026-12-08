@@ -318,19 +318,14 @@ final class VideoSurfaceView: VideoFrameSink {
 
     /// Decode a pixel buffer into a Metal texture through the
     /// `CVMetalTextureCache` (the §9 decoder-output surface).
-    /// SDK 27.2: the texture out-type is imported as `CVMetalTexture`
-    /// (a `CVPixelBuffer` alias) and `CreateTextureFromImage` takes
-    /// (width, height, planeIndex) = (0,0,0) to use source dimensions.
+    /// V7 (HI-BOX-NO-VIDEO-FIX-V7): the wrap itself now lives in
+    /// `VideoTextureWrap` (RemoteWindowsCore) so the headless suite can
+    /// exercise the EXACT production path with real CVPixelBuffers —
+    /// this extraction preserves the pre-fix behavior (the (0,0,0)
+    /// dims are pinned RED by `VideoPresentationSuite` first).
     private func makeTexture(from pixelBuffer: CVPixelBuffer) -> MTLTexture? {
         guard let textureCache else { return nil }
-        var texture: CVMetalTexture?
-        let attrs: CFDictionary? = nil
-        let allocator: CFAllocator? = nil
-        let status = CVMetalTextureCacheCreateTextureFromImage(
-            allocator, textureCache, pixelBuffer, attrs,
-            MTLPixelFormat.bgra8Unorm, 0, 0, 0, &texture)
-        guard status == kCVReturnSuccess, let texture else { return nil }
-        return CVMetalTextureGetTexture(texture)
+        return VideoTextureWrap.wrap(pixelBuffer, cache: textureCache).texture
     }
 
     func close() {
