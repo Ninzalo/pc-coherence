@@ -290,6 +290,37 @@ if(WIN32)
   gtest_discover_tests(win32_h264_encoder_test DISCOVERY_TIMEOUT 30)
 endif()
 
+# HI-BOX-NO-VIDEO-FIX-V5 (H-FOUND): the SUSTAINED encoder + media-
+# channel delivery gate — the acceptance criterion for "video will
+# flow" (the 2026-12-07 no-video run: 56 encoded -> packets_sent=1,
+# 1621 obsolete_drops, client 0 fps). An in-process client-like
+# consumer reads the REAL MediaServer channel (real CNG AES-256-GCM,
+# real §9.2 handshake, real §9.4 framing, real drop-obsolete
+# LatestFrameStore) while the PRODUCTION encoder wrapper
+# (app::PacedMfH264Encoder over the in-box MF H.264 backend) encodes
+# a synthetic 30 fps feed at the production geometry. Gated behind
+# RWH_SUSTAINED_DELIVERY=1 (90+ s by design — the default ctest run
+# skips it; run it interactive via schtasks per the house pattern).
+# Created ONLY on Windows: the MF backend + the real CNG AEAD are
+# Win32; NOT RUN on macOS by design (AGENTS.md). All waits are
+# bounded (the test can never hang).
+if(WIN32)
+  add_executable(win32_sustained_delivery_test
+    win32_sustained_delivery_test.cpp
+    ../app/PairedKeyStore.cpp
+    ../app/LatestFrameStore.cpp)
+  target_link_libraries(win32_sustained_delivery_test PRIVATE
+    rwh_network
+    rwh_media
+    rwh_win32_video
+    bcrypt
+    psapi
+    GTest::gtest
+    GTest::gtest_main
+    Threads::Threads)
+  gtest_discover_tests(win32_sustained_delivery_test DISCOVERY_TIMEOUT 30)
+endif()
+
 # Win32 power adapter smoke test (RW-H-015, H-POWER, FR-08). Created
 # ONLY on Windows: win32/power/*.cpp (and this test) must NOT compile
 # on macOS. SAFETY: constructs the real adapters and runs the privilege
