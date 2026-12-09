@@ -5,6 +5,8 @@
 
 #include "app/Win32Env.hpp"  // <windows.h> pin + SDK macro undefs
 
+#include "core/launch_gate.hpp"  // decideLaunchTarget (the portable gate)
+
 #include <cwchar>
 
 #include <objbase.h>   // CoInitializeEx / CoCreateInstance
@@ -25,6 +27,18 @@
 namespace remotewindows::win32 {
 
 namespace {
+
+// Registry-verified CLSID for the Application Activation Manager
+// (IApplicationActivationManager). <shobjidl_core.h> DECLARES
+// CLSID_ApplicationActivationManager EXTERN_C, but no linked SDK import
+// library is guaranteed to DEFINE it; the value is pinned here instead
+// (SDK DECLSPEC_UUID + HKCR\CLSID\{45BA127D-10A8-46EA-8AB7-56EA9078943C}
+// = "Application Activation Manager", both verified read-only on the
+// runner 2026-12-09) — same local-declaration pattern as SLGP_LONGPATH
+// above. Distinct name => no clash with the SDK declaration.
+const GUID kCLSIDApplicationActivationManager = {
+    0x45BA127DU, 0x10A8U, 0x46EAU,
+    {0x8AU, 0xB7U, 0x56U, 0xEAU, 0x90U, 0x78U, 0x94U, 0x3CU}};
 
 // Deterministic ASCII-only fold. std::towlower is NOT in std under
 // MSVC 14.51 even with <cctype>/<cwchar> included (verified by the
@@ -85,6 +99,23 @@ Win32Launcher::Win32Launcher(std::vector<std::wstring> allowed_roots) {
 }
 
 core::LaunchOutcome Win32Launcher::launch(const core::LaunchRequest& req) {
+  // --- allow-list gate, step 0: the PORTABLE decision
+  // (core/launch_gate.hpp, unit-tested by launch_gate_test). req's
+  // target+type come ONLY from a host-built catalog record —
+  // LaunchService resolves app_id -> catalog entry -> target and the
+  // wire never carries a target (AGENTS rule 5). HI-BOX-CATALOG-
+  // PACKAGED-APPS (#9): a PACKAGED + well-formed-AUMID request now
+  // activates instead of being refused.
+  switch (core::decideLaunchTarget(req)) {
+    case core::LaunchGateVerdict::kDeny:
+      return {false, "unauthorized",
+              "Launch target is not an allow-listed shortcut", 0};
+    case core::LaunchGateVerdict::kAllowPackagedActivation:
+      return launchPackaged(req);
+    case core::LaunchGateVerdict::kAllowShortcut:
+      break;  // fall through: the .lnk contract below is unchanged
+  }
+
   const std::wstring target = utf8ToWide(req.launch_target);
 
   // --- allow-list gate: validation in order; NEVER executes on failure ---
@@ -199,6 +230,48 @@ core::LaunchOutcome Win32Launcher::launch(const core::LaunchRequest& req) {
     out.process_handle = si.hProcess;
   }
   out.pid = pid;
+  return out;
+}
+
+// HI-BOX-CATALOG-PACKAGED-APPS (#9): the PACKAGED activation branch.
+// Reached ONLY via core::decideLaunchTarget == kAllowPackagedActivation:
+// a well-formed AUMID from a host-built PACKAGED catalog record. The
+// AUMID never comes from the wire (the wire carries only app_id;
+// LaunchService resolves app_id -> catalog entry -> target) — AGENTS
+// rule 5 (no arbitrary remote command execution). ActivateApplication
+// gets NO arguments and NO options: the activation surface is exactly
+// "launch this catalog app".
+core::LaunchOutcome Win32Launcher::launchPackaged(
+    const core::LaunchRequest& req) {
+  const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool com_here = SUCCEEDED(hr);
+  if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+    // COM down: the app cannot be activated.
+    return {false, "launch_failed", "The application could not be started", 0};
+  }
+  core::LaunchOutcome out{false, "launch_failed",
+                          "The application could not be started", 0};
+  IApplicationActivationManager* mgr = nullptr;
+  if (SUCCEEDED(CoCreateInstance(kCLSIDApplicationActivationManager, nullptr,
+                                 CLSCTX_INPROC_SERVER,
+                                 __uuidof(IApplicationActivationManager),
+                                 reinterpret_cast<void**>(&mgr))) &&
+      mgr) {
+    const std::wstring aumid = utf8ToWide(req.launch_target);
+    DWORD pid = 0;
+    // NULL arguments + AO_NONE: no command/argument surface at all.
+    if (SUCCEEDED(mgr->ActivateApplication(aumid.c_str(), nullptr,
+                                           AO_NONE, &pid))) {
+      out.ok = true;
+      out.pid = static_cast<uint32_t>(pid);
+      // No process handle: ActivateApplication does not hand one out.
+      // Liveness falls back to pid (LaunchService::sweep ->
+      // ProcessProbe::isAlive) — the same path as a .lnk launch whose
+      // shell reports no process.
+    }
+    mgr->Release();
+  }
+  if (com_here) CoUninitialize();
   return out;
 }
 

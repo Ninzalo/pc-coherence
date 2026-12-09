@@ -86,10 +86,14 @@ target_link_libraries(rwh-signaling-probe PRIVATE rwh_network)
 if(WIN32)
   add_library(rwh_win32_catalog STATIC
     win32/catalog/StartMenuSource.cpp
+    win32/catalog/PackagedAppSource.cpp
     win32/catalog/Win32Launcher.cpp
     win32/catalog/Win32ProcessProbe.cpp
     win32/catalog/Win32ProcessWaiter.cpp)
-  target_link_libraries(rwh_win32_catalog PUBLIC rwh_core ole32 shell32)
+  # oleaut32: PackagedAppSource uses the Shell.Application typed dispatch
+  # (BSTR/Variant APIs: SysAllocString/SysFreeString/VariantInit/
+  # VariantClear) — HI-BOX-CATALOG-PACKAGED-APPS (#9).
+  target_link_libraries(rwh_win32_catalog PUBLIC rwh_core ole32 oleaut32 shell32)
 endif()
 
 # Win32 window source (RW-H-010 Stage 2, H-WINDOWS): SetWinEventHook hook

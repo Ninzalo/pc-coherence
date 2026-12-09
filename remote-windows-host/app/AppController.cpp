@@ -20,6 +20,7 @@
 #include "app/window_emitter.hpp"
 #include "core/catalog.hpp"
 #include "core/catalog_service.hpp"
+#include "core/catalog_source_composite.hpp"
 #include "core/capture_encoder.hpp"
 #include "core/pairing.hpp"
 #include "core/protocol_types.hpp"
@@ -44,6 +45,7 @@
 #include "core/frame_rate_service.hpp"
 #include "core/window_registry.hpp"
 #include "media/aead_cng.hpp"
+#include "win32/catalog/PackagedAppSource.hpp"
 #include "win32/catalog/StartMenuSource.hpp"
 #include "win32/catalog/Win32Launcher.hpp"
 #include "win32/catalog/Win32ProcessProbe.hpp"
@@ -682,9 +684,18 @@ int AppController::runGui(const Options& opts) {
   // SessionAuth. Startup scan so the first client catalog request serves
   // a cached snapshot.
   win32::StartMenuSource start_menu_source;
+  win32::PackagedAppSource packaged_app_source;
   win32::Win32Launcher launcher;
   win32::Win32ProcessProbe probe;
-  core::CatalogService catalog(&start_menu_source);
+  // HI-BOX-CATALOG-PACKAGED-APPS (#9): composite catalog source — the
+  // .lnk Start Menu scan PLUS the packaged (AppX) AppsFolder
+  // enumeration; core::dedupeCatalog merges overlaps (packaged
+  // priority 20 wins). The revision-stamp flow is unchanged: the
+  // composite is just another CatalogSource, and packaged apps now
+  // reach the client typed APP_TYPE_PACKAGED.
+  core::CompositeCatalogSource catalog_source({&start_menu_source,
+                                               &packaged_app_source});
+  core::CatalogService catalog(&catalog_source);
   core::LaunchService launch(catalog, &launcher, &probe);
   // RW-H-015 (FR-08): the real typed power path — SE_SHUTDOWN_NAME gate
   // (Win32PrivilegeChecker) + the documented Win32 power actions

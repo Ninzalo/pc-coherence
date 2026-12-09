@@ -10,6 +10,105 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory). Read it before touching the no-video path.
 
+## HI-BOX-CATALOG-PACKAGED-APPS (#9 packaged AppX apps invisible in the catalog + unlaunchable) — LOCAL / UNMERGED (2026-12-09)
+
+**LOCAL / UNMERGED** — branch `agent/H-FOUND/HI-BOX-CATALOG-PACKAGED-APPS`
+(TDD fix child, 2026-12-09; the INTEGRATION child reviews/merges). Owner
+scope: core/ + win32/catalog/ + app/ (H-FOUND / H-CATALOG catalog path).
+
+**Symptom (2026-12-09, user):** the macOS Client's application list was
+missing apps that exist on the PC — the user's example is Notepad
+(Calculator similarly affected).
+
+**Root cause (traced):** Notepad/Calculator are PACKAGED (AppX) apps
+whose Start Menu presence on Windows 11 is VIRTUAL (the shell
+AppsFolder), not .lnk files. The catalog's only source,
+win32/catalog/StartMenuSource.cpp, enumerates *.lnk exclusively
+(walkDir/parseLnk, :141-238) — a recursive *.lnk search of BOTH Start
+Menu roots finds ZERO matches for notepad/calc while Get-AppxPackage
+confirms both installed, so packaged apps were STRUCTURALLY INVISIBLE
+(could never appear). Separately, win32/catalog/Win32Launcher.cpp
+refused EVERY non-.lnk target ("unauthorized"), so even if a packaged
+app were listed it could never launch. The protocol already carried
+APP_TYPE_PACKAGED=2 (protocol/remote_windows.proto:52-57) but nothing
+populated it.
+
+**Fix (host tree only; NO protocol/client change):**
+(1) core/catalog_source_composite.hpp (NEW) — merges N CatalogSources
+and dedupes by identity_key via core::dedupeCatalog (order-preserving;
+packaged priority 20 beats start_menu 10, so an app in BOTH sources
+appears ONCE, typed by its winning source).
+(2) win32/catalog/PackagedAppSource.{hpp,cpp} (NEW) — packaged-app
+source: Shell.Application COM over shell:AppsFolder (IShellDispatch::
+NameSpace -> Folder::Items -> FolderItems::Item(VARIANT) ->
+FolderItem::get_Name/get_Path; Path IS the AUMID). Emits one
+CatalogRecord per well-formed-AUMID entry (source "packaged", priority
+20 -> APP_TYPE_PACKAGED on the wire). Chosen after measuring the
+alternatives on this host: SHGetKnownFolderItem(FOLDERID_AppsFolder)
+returns E_NOINTERFACE here, and the WinRT PackageManager route needs
+the windowsapp dependency; Shell.Application is in-box, needs no new
+dependency, and its Path property is the AUMID. CLSID_ShellApplication
+is absent from every SDK 10.0.26100 header — declared locally from the
+registry value (same pattern as SLGP_LONGPATH). Read-only PC evidence
+(2026-12-09): AppsFolder holds 131 items, 38 with well-formed AUMIDs —
+incl. Notepad (Microsoft.WindowsNotepad_8wekyb3d8bbwe!App) +
+Calculator (Microsoft.WindowsCalculator_8wekyb3d8bbwe!App); the other
+93 (shell objects, desktop-app ProgIDs, Uninstall entries, web links)
+are correctly excluded — they cannot launch via the activation path.
+(3) core/launch_gate.hpp (NEW) — the PORTABLE gate decision (unit-
+testable on any host): PACKAGED + well-formed AUMID ->
+kAllowPackagedActivation; ".lnk" target -> kAllowShortcut (the .lnk
+contract is unchanged); everything else -> kDeny (type<->target
+consistency). The SAME predicate (isWellFormedAppUserModelId) filters
+the packaged source AND gates the launch — one rule, two uses.
+(4) win32/catalog/Win32Launcher.{hpp,cpp} — PACKAGED branch ->
+IApplicationActivationManager::ActivateApplication(aumid, NULL,
+AO_NONE, &pid). The AUMID comes ONLY from a host-built catalog record.
+(5) app/AppController.cpp — wires the composite (StartMenuSource +
+PackagedAppSource) into CatalogService. The revision-stamp flow is
+unchanged (the composite is just another CatalogSource; adding packaged
+apps yields a new, larger revision).
+
+**Security (AGENTS rule 5 — no arbitrary remote command execution):**
+the wire carries ONLY app_id (LaunchApp{app_id}); LaunchService::
+handleLaunch (core/catalog_service.cpp:96-126) resolves app_id ->
+catalog record -> LaunchRequest{target, type}, and the launcher is
+NEVER called for an unknown app_id ("unknown_app_id"). The launcher
+gate refuses a non-AUMID target under PACKAGED and an AUMID under
+WIN32_SHORTCUT/USER_ADDED BEFORE any OS call, and ActivateApplication
+receives NULL arguments + AO_NONE (no command/argument surface). No
+code path lets the wire inject an arbitrary AUMID or command. Pinned by
+tests: forged path/URI/malformed AUMID -> unauthorized; raw AUMID used
+as app_id -> unknown_app_id with launcher.call_count == 0.
+
+**Known limitations:** icon_ref stays "" (MVP placeholder, same as
+StartMenuSource — a later task); AppsFolder entries whose Path is not
+an AUMID are deliberately NOT enumerated here (desktop apps that DO
+have a Start Menu .lnk stay covered by StartMenuSource). Real packaged
+activation is not asserted on the session-0 runner (UWP activation
+never completes there — documented in tests/win32_launcher_test.cpp),
+so the Win32 test is hermetic: read-only enumeration + gate refusals +
+one well-formed but NONEXISTENT AUMID that fails typed (launch_failed).
+
+**Regression pin (RED->GREEN):** tests/launch_gate_test.cpp (7,
+portable), tests/catalog_source_composite_test.cpp (3, portable),
+tests/packaged_app_source_test.cpp (6, Windows runner only). RED
+verified against the unfixed code (test-first commit, squashed into the
+fix commit per the one-commit rule): Mac launch_gate_test 4/7 (3 FAILED
+— "Expected equality ... kDeny ... vs kAllowPackagedActivation";
+"isWellFormedAppUserModelId ... Actual: false"), catalog_source_
+composite_test 1/3 (2 FAILED — "merged.size() Which is: 2 vs 4u",
+"snap.entries.size() Which is: 1 vs 3u"); PC packaged_app_source_test
+2/6 (4 FAILED — "shell AppsFolder enumeration returned no records",
+"a well-formed catalog AUMID was refused by the allow-list gate").
+GREEN: Mac launch_gate_test 7/7 + composite 3/3 (exit 0). Mac full
+suite at this commit: **434/434 passed, exit 0** (baseline 424 + 10 new
+portable; 24.64 s). Windows runner: this child runs build+ctest at the
+branch HEAD once (the PC checkout is restored afterwards) — results are
+recorded in the branch report; the INTEGRATION child re-verifies at the
+exact head. Protocol contract byte-identical (no protocol/client paths
+touched).
+
 ## HI-BOX-GEOMETRY-AND-TRAY-FIX (#6 client-area crop of the WGC frame + #10 tray status numbers) — MERGED (FF) @ ba1fbbb999d4bea36e6bc240ca8418db8025834b (2026-12-09)
 
 **MERGED (FF) to main @ `ba1fbbb999d4bea36e6bc240ca8418db8025834b`**

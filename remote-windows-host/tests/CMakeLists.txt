@@ -118,7 +118,21 @@ set(RWH_TESTS
   # NOT RUN on macOS by design (the Windows runner is its compile
   # gate; win32_wgc_capture_test.cpp verifies the live path
   # interactively).
-  capture_crop_test)
+  capture_crop_test
+  # HI-BOX-CATALOG-PACKAGED-APPS (#9): the portable launch-gate decision
+  # (core/launch_gate.hpp) + the composite catalog source
+  # (core/catalog_source_composite.hpp). Issue #9: packaged (AppX) apps
+  # like Notepad/Calculator were STRUCTURALLY INVISIBLE in the app
+  # catalog (StartMenuSource enumerates only *.lnk; their Start Menu
+  # presence is the virtual shell AppsFolder) AND the launcher's
+  # allow-list refused every non-.lnk target, so a catalog-sourced
+  # packaged app could never launch. The gate decision (PACKAGED +
+  # well-formed AUMID -> activation; everything else keeps the .lnk
+  # contract or is denied) and the multi-source merge + dedup are pure
+  # logic — run on any host; the Win32 enumeration/activation adapters
+  # are compile-gated on the Windows runner (packaged_app_source_test).
+  launch_gate_test
+  catalog_source_composite_test)
 
 # session_auth_test additionally compiles the portable app-layer session
 # state machine + logger (RW-H-004) so the full handler is testable on
@@ -240,10 +254,11 @@ if(WIN32)
   gtest_discover_tests(media_aead_cng_test DISCOVERY_TIMEOUT 30)
 endif()
 
-# Win32 catalog adapters tests (RW-H-009). Created ONLY on Windows:
+# Win32 catalog adapters tests (RW-H-009; HI-BOX-CATALOG-PACKAGED-APPS
+# adds packaged_app_source_test). Created ONLY on Windows:
 # win32/catalog/*.cpp (and these tests) must NOT compile on macOS.
 if(WIN32)
-  foreach(t startmenu_source_test win32_launcher_test)
+  foreach(t startmenu_source_test win32_launcher_test packaged_app_source_test)
     add_executable(${t} ${t}.cpp)
     target_link_libraries(${t} PRIVATE
       rwh_win32_catalog
