@@ -10,6 +10,43 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory). Read it before touching the no-video path.
 
+## HI-BOX-GEOMETRY-AND-TRAY-FIX (#10 tray status placeholders) — LOCAL / UNMERGED (2026-12-09)
+
+**LOCAL / UNMERGED** — branch `agent/H-WINDOWS/HI-BOX-GEOMETRY-AND-TRAY-FIX`
+(TDD fix child, 2026-12-09; the INTEGRATION child reviews/merges). Owner
+scope: app/resources (H-FOUND).
+
+**Symptom (2026-12-09, live):** the tray status MessageBox rendered the
+values EMPTY — "Windows Host running on port  (connections: , pairing
+sessions: )". **Root cause:** `app/resources/en-US.rc` IDS_STATUS_FORMAT
+used POSITIONAL `%1/%2/%3` (a .NET / Qt / StringCchPrintfExS convention)
+while `TrayController::showStatus` (app/TrayController.cpp:96-97) formats
+with `wsprintfW(text, format, (UINT)port, (UINT)connections,
+(UINT)pairing_sessions)`. wsprintfW understands ONLY the documented
+`%[flags][width][.precision][length]conversion` grammar (`%u/%d/%s/...`)
+— it has NO positional specifiers. `"%1 ("` parses as width-1 + an
+invalid conversion character → the values render empty (undefined
+behavior). The underlying data (port, connection count, pairing-session
+count) was correct and live. **Fix (minimal, lowest-risk — the resource
+string):** the placeholders become `%u` ×3 (the call site already passes
+three `(UINT)` args; no code change). **Sibling check:** en-US.rc is the
+only string table; the only `wsprintfW` call sites are TrayController.cpp:96
+(this format) and :112 (IDS_PAIRING_CODE_FORMAT — `%s`, correct); no
+other positional-format strings are consumed by a non-.NET formatter.
+**Regression pin (RED→GREEN):** tests/tray_status_format_test.cpp
+(portable, reads the REAL en-US.rc — house pattern cf.
+protocol_json_test) pins (a) no positional %N specifiers, (b) exactly
+three wsprintf conversions, all `%u`, (c) a wsprintf-grammar formatter
+renders the three UINT args into the real numbers. RED verified pre-fix
+(3/3 fail: "malformed '%' sequence at offset 29"; output truncated at
+"Windows Host running on port " — the exact live symptom); GREEN
+post-fix (3/3, exit 0). Mac full suite at this commit: **417/417 passed,
+exit 0** (baseline 414 + 3 new; 24.45 s). Windows runner: this child runs
+build+ctest at the branch HEAD once (one runner cycle covers both commits
+of this branch; the PC checkout is restored afterwards) — results are
+recorded in the branch report; the INTEGRATION child re-verifies at the
+exact head.
+
 ## HI-BOX-WEDGE-ENCODER-FIX (encoder-stall watchdog + bounded capture teardown) — MERGED (FF) @ 028b3f9d44683def8ead6fe08cd2e2d891b4cad0 (2026-12-09)
 
 **MERGED (FF) to main @ `028b3f9d44683def8ead6fe08cd2e2d891b4cad0`**

@@ -101,7 +101,14 @@ set(RWH_TESTS
   # win32 cadence path is NOT RUN on macOS by design (the Windows
   # runner is its compile gate; the real-cadence WGC test in
   # win32_wgc_capture_test.cpp verifies the live path interactively).
-  cadence_redraw_test)
+  cadence_redraw_test
+  # HI-BOX-GEOMETRY-AND-TRAY-FIX (#10, app/resources): the tray status
+  # format regression pin — the REAL en-US.rc IDS_STATUS_FORMAT must use
+  # wsprintf-compatible ordered conversions (%u x3), never positional
+  # %1/%2/%3 (wsprintfW has no positional specifiers: the 2026-12-09
+  # live tray status rendered the values EMPTY). Reads the .rc as plain
+  # text — runs on any host (house pattern cf. protocol_json_test).
+  tray_status_format_test)
 
 # session_auth_test additionally compiles the portable app-layer session
 # state machine + logger (RW-H-004) so the full handler is testable on
@@ -183,6 +190,12 @@ foreach(t ${RWH_TESTS})
     RWH_TEST_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../protocol/test-vectors")
   gtest_discover_tests(${t} DISCOVERY_TIMEOUT 30)
 endforeach()
+
+# HI-BOX-GEOMETRY-AND-TRAY-FIX (#10): tray_status_format_test reads the
+# REAL app resource file — point it at the resources dir (en-US.rc is
+# plain text; no Win32 resource compile needed).
+target_compile_definitions(tray_status_format_test PRIVATE
+  RWH_TEST_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../app/resources")
 
 # --- portable media core tests (RW-H-007, PROTOCOL §9) --------------------
 set(RWH_MEDIA_TESTS

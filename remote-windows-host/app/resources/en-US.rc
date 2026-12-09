@@ -6,7 +6,12 @@ STRINGTABLE
 BEGIN
   IDS_APP_TITLE     "Remote Windows Host"
   IDS_TRAY_TOOLTIP  "Remote Windows Host (signaling server)"
-  IDS_STATUS_FORMAT "Windows Host running on port %1 (connections: %2, pairing sessions: %3)"
+  // wsprintf-compatible ORDERED conversions (TrayController::showStatus
+  // formats with wsprintfW — three (UINT) args: port, connections,
+  // pairing sessions). NEVER positional %1/%2/%3: wsprintfW has no
+  // positional specifiers (2026-12-09: the tray status rendered the
+  // values EMPTY; pinned by tests/tray_status_format_test.cpp).
+  IDS_STATUS_FORMAT "Windows Host running on port %u (connections: %u, pairing sessions: %u)"
   IDS_MENU_STATUS   "Status..."
   IDS_MENU_PAIRING_CODE "Show pairing code..."
   IDS_MENU_EXIT     "Exit"
