@@ -10,6 +10,54 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory). Read it before touching the no-video path.
 
+## HI-BOX-REVERT6 — REVERT of ba1fbbb (#6 geometry: announce-vs-capture race wedged the encoder, P0) — LOCAL / UNMERGED (2026-12-09)
+
+**LOCAL / UNMERGED** — branch `agent/H-FOUND/HI-BOX-REVERT6-AND-LIVELOCK`
+(base main `7834dce8cc306f2ed51964e85034dd98da2ce7ac`; fix child,
+2026-12-09; the INTEGRATION child reviews/merges). Owner scope:
+core/ + win32/capture (H-FOUND).
+
+**REVERT of `ba1fbbb` (HI-BOX-GEOMETRY-AND-TRAY-FIX #6 — the client-area
+crop / pool-extent change) is IN COMMIT 1 of this branch.** A systematic
+root-cause diagnosis of the deployed Phase-1 image (main `7834dce`) PROVED
+`ba1fbbb` introduced an ANNOUNCE-VS-CAPTURE GEOMETRY RACE: the client rect
+is announced via GetClientRect at window CREATION, but the capture pool is
+sized from GetWindowRect read ~20 s LATER at capture START
+(win32/capture/WgcCaptureSource.cpp startOnThread); the window changes size
+in between (announced client 465x538 vs pool-derived winrect 466x438 — a
+client area CANNOT be taller than its window rect), so the encoder is fed
+frames whose geometry mismatches the declared size and the MF H.264 encoder
+STALLS. Consequences, both proven on multiple fresh host instances + a
+clean re-test (fresh host, fresh pairing, one charmap):
+(a) **P0 VIDEO REGRESSION** — the encoder wedges ~5-9 s into a stream
+(e.g. freezes at frames_stored=92/packets_sent=91 or 272/271) and delivery
+NEVER recovers: a zombie stream (packets_delta=0, delivered_fps=0.0
+forever, obsolete_drops climbing). Deterministic regression vs the
+pre-deploy ~45 fps baseline (old image `1814204` flowed fine with the same
+app; the encoder files app/PacedMfH264Encoder.hpp +
+win32/video/h264_encoder_mf.cpp are UNCHANGED in 1814204..7834dce — the
+old self-consistent geometry (pool = request/announced geometry, delivered
+as-is) flowed).
+(b) `ba1fbbb` **did NOT actually fix issue #6** — the delivered frame is
+STILL clipped (452x429 vs announced 465x538; bottom grid rows + Copy/Close
+not visible) because of the same geometry race. `ba1fbbb` is therefore a
+PURE REGRESSION: it broke video AND did not fix #6.
+
+**Issue #6 is REOPENED** (the client-area clipping RETURNS with this
+revert — ACCEPTED, since ba1fbbb never fixed it anyway). #6 will be
+re-fixed properly in a SEPARATE dedicated task addressing the
+geometry-race root cause (announce-vs-capture consistency) with 168-DPI /
+startOnThread-wiring tests. Do NOT re-land the ba1fbbb crop shape.
+
+The revert removes core/capture_crop.hpp + tests/capture_crop_test.cpp
+(both added by ba1fbbb) and restores win32/capture/WgcCaptureSource.cpp to
+its pre-ba1fbbb state (pool sized from the request/announced geometry, no
+per-frame crop, original frame handler) — verified byte-identical to
+`ba1fbbb~1`. No later commit depends on the removed files (git log
+ba1fbbb..main over the three paths: only f57c7d9 #9 touched
+tests/CMakeLists.txt, for the catalog tests — unrelated). Historical merge
+records below are KEPT (this entry documents the revert on top of them).
+
 ## HI-BOX-CATALOG-PACKAGED-APPS (#9 packaged AppX apps in the catalog + AUMID launch path) — MERGED (FF) @ f57c7d9b0969f93d5d9d776c0740b01d65c97f14 (2026-12-09)
 
 **MERGED (FF) to main @ `f57c7d9b0969f93d5d9d776c0740b01d65c97f14`**

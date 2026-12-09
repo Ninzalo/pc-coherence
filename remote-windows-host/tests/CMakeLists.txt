@@ -109,16 +109,6 @@ set(RWH_TESTS
   # live tray status rendered the values EMPTY). Reads the .rc as plain
   # text — runs on any host (house pattern cf. protocol_json_test).
   tray_status_format_test
-  # HI-BOX-GEOMETRY-AND-TRAY-FIX (#6, H-WINDOWS/H-FOUND capture): the
-  # client-area crop decision (core/capture_crop.hpp) — the WGC
-  # adapter's delivered frame must be the CLIENT sub-rect of the
-  # full-window capture at the announced client geometry, never the
-  # top-left clamp that cropped the client's bottom/right (2026-12-09
-  # live). Pure arithmetic — runs on any host; the Win32 crop path is
-  # NOT RUN on macOS by design (the Windows runner is its compile
-  # gate; win32_wgc_capture_test.cpp verifies the live path
-  # interactively).
-  capture_crop_test
   # HI-BOX-CATALOG-PACKAGED-APPS (#9): the portable launch-gate decision
   # (core/launch_gate.hpp) + the composite catalog source
   # (core/catalog_source_composite.hpp). Issue #9: packaged (AppX) apps
