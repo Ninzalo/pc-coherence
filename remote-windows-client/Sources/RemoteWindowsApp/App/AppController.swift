@@ -453,9 +453,13 @@ final class AppController: NSObject, NSWindowDelegate,
         // (hidden while the Keychain store is empty — no fake rows).
         let rememberedHostsSection = makeRememberedHostsSection()
 
-        // Keyboard Shortcuts section (RW-C-004): hidden until the user
-        // opens it from the toggle button (plan §6.1: Settings →
-        // Keyboard Shortcuts).
+        // Keyboard Shortcuts section (RW-C-004): the initial disclosure
+        // state comes from the unit-testable Core contract
+        // `KeyboardShortcutsSectionDisclosure` (HI-BOX-KEYBOARD-SHORTCUTS,
+        // issue #12 — the add-shortcut UI was undiscoverable while
+        // hidden by default behind this toggle; plan §6.1: Settings →
+        // Keyboard Shortcuts). The toggle button still collapses/expands
+        // the section at runtime.
         shortcutsToggleButton = makeButton(
             L10n.t("shortcuts.section.title"),
             action: #selector(toggleShortcutsSection))
@@ -464,7 +468,8 @@ final class AppController: NSObject, NSWindowDelegate,
         shortcutsSection.orientation = .vertical
         shortcutsSection.alignment = .leading
         shortcutsSection.spacing = 8
-        shortcutsSection.isHidden = true
+        shortcutsSection.isHidden =
+            KeyboardShortcutsSectionDisclosure.initial.isSectionHidden
 
         [title, version, hostRow, codeRow, stateLabel, hostNameLabel,
          mediaStatusLabel, windowStatusLabel, rememberedHostsSection,

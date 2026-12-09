@@ -1,5 +1,77 @@
 # macOS Client — STATUS
 
+## HI-BOX-KEYBOARD-SHORTCUTS (issue #12 "unable to add keyboard shortcuts") — LOCAL/UNMERGED (2026-12-09)
+
+Branch `agent/C-INPUT/HI-BOX-KEYBOARD-SHORTCUTS` (1 commit on base
+main `7395d043903beb32d24c317329bba63175fceee8`). NOT merged —
+integration is a separate child's job (orchestrator policy).
+
+**Diagnosis — DISCOVERABILITY, not an add-flow logic bug (code-first).**
+The feature is fully implemented client-side and the model add-flow
+(`KeyboardShortcutsSettingsModel.createCustom` → `ShortcutRuleValidator`
+→ `CustomShortcutStore.save`) is complete and unit-tested
+(`settingsModelCustomCrudReorderPersistence`). The defect is that the
+add UI is hidden by default and not surfaced: `AppController.
+showMainWindow` hardcoded `shortcutsSection.isHidden = true`
+(pre-fix AppController.swift:467), leaving the single entry point — a
+plain push button `shortcutsToggleButton` (line 459) — at index 12/14 of
+a ~919pt scrollable settings column inside a 560pt window (comment lines
+477-490), i.e. below the fold in the paired state. The app has NO menu
+bar / other entry point (no `NSMenu`/`mainMenu` anywhere in the tree),
+the toggle gives NO state feedback and does not scroll the section into
+view. A user who "tried to add a shortcut and could not" had no surfaced
+path to the Add… affordance. Confidence: high on the hidden/buried facts
+(file:line-provable); NO live repro performed (the live session must not
+be disturbed, and the capture-field mechanism is not verifiable headless)
+— verdict based on code + triage-B evidence.
+
+**Fix — surface the section by default via a testable Core contract.**
+New `KeyboardShortcutsSectionDisclosure` (RemoteWindowsCore/Keyboard)
+owns the section's initial disclosure state; `AppController` now sets
+`shortcutsSection.isHidden =
+KeyboardShortcutsSectionDisclosure.initial.isSectionHidden` instead of
+the hardcoded `true`. The contract's `initial` is `.revealed`, so the
+add-shortcut affordance is PRESENT in the default state; the toggle
+button still collapses/expands at runtime (the `.collapsed → isHidden`
+mapping is pinned). The state lives in Core (not the AppKit view) because
+the test harness imports RemoteWindowsCore only and runs headless — the
+AppKit renderer itself is not unit-testable here, so the test pins the
+view-model/state that drives the section's visibility (honest limitation;
+the visibility change itself is a layout/visibility change the harness
+cannot exercise).
+
+**TDD.** RED: new case
+`shortcutsSectionRevealedByDefaultForDiscoverability`
+(ShortcutAdaptationSuite) fails against the pre-fix `.collapsed` default
+— verbatim: `FAIL [shortcutsSectionRevealedByDefaultForDiscoverability]
+…/ShortcutAdaptationSuite.swift:820 the Keyboard Shortcuts section must
+start REVEALED so the add-shortcut affordance is discoverable by default
+expected revealed, got collapsed` + `:825 the section must NOT be hidden
+in the default state`; `TOTAL: 2771 checks across 26 suites, 2
+failure(s)`, exit 1. GREEN: flipping `initial` to `.revealed` → `PASS
+shortcutsSectionRevealedByDefaultForDiscoverability`, `TOTAL: 2771
+checks across 26 suites, 0 failure(s)`, exit 0.
+
+**Build/test (this Mac mini).** `swift build` → Build complete!, exit 0
+(the RemoteWindowsApp target with the AppController change compiles; the
+two compiler warnings are pre-existing, in code this change did not
+touch). `swift run RemoteWindowsAppTests` → **2771 checks, 0 failures**,
+exit 0 (baseline 2768 + 3 new checks; no regression). Win32 host targets:
+NOT RUN on macOS by design; this diff is client-tree only — zero
+host-tree / protocol edits.
+
+**Ownership scope.** C-INPUT (shortcuts-stack owner, cf. RW-C-004/009).
+Files: `Sources/RemoteWindowsCore/Keyboard/KeyboardShortcutsSectionDisclosure.swift`
+(new), `Sources/RemoteWindowsApp/App/AppController.swift` (wiring),
+`Tests/RemoteWindowsAppTests/ShortcutAdaptationSuite.swift` (test), this
+STATUS entry. All client-tree; no host/protocol changes. No secrets in
+the diff.
+
+**Live session untouched.** The running host+client session (Windows Host
+PID 10428, macOS Client PID 82987) was NOT restarted or disturbed; this
+change does not redeploy the client binary. main remains at `7395d04`
+(unmerged).
+
 ## HI-BOX-INPUT-AND-FPS-FIX (#7/#8 letterbox input mapping + #2 fps recovery gate) — MERGED (FF) (2026-12-09)
 
 Branch `agent/C-INPUT/HI-BOX-INPUT-AND-FPS-FIX` (2 commits on base

@@ -805,6 +805,32 @@ enum ShortcutAdaptationSuite {
             harness.expectEqual(WinVk.f4, 0x73)
             harness.expectEqual(WinVk.menu, 0x12)
         },
+
+        .case("shortcutsSectionRevealedByDefaultForDiscoverability") {
+            // HI-BOX-KEYBOARD-SHORTCUTS (issue #12): the user reported
+            // "unable to add keyboard shortcuts". Root cause was
+            // DISCOVERABILITY — the whole section (incl. the "Add…"
+            // affordance) was hidden by default behind a single toggle
+            // (`shortcutsSection.isHidden = true` in AppController), with
+            // no menu-bar or other entry point. The fix surfaces the
+            // section by default so the add affordance is PRESENT in the
+            // default state. This pins the Core contract that drives the
+            // section's initial visibility (the AppKit renderer itself is
+            // not unit-testable headless).
+            harness.expectEqual(
+                KeyboardShortcutsSectionDisclosure.initial,
+                .revealed,
+                "the Keyboard Shortcuts section must start REVEALED so the "
+                + "add-shortcut affordance is discoverable by default")
+            harness.expect(
+                !KeyboardShortcutsSectionDisclosure.initial.isSectionHidden,
+                "the section must NOT be hidden in the default state")
+            // Sanity: the collapsed state still maps to hidden (the
+            // toggle button's runtime collapse path stays honest).
+            harness.expect(
+                KeyboardShortcutsSectionDisclosure.collapsed.isSectionHidden,
+                "collapsed must map to isHidden == true")
+        },
     ]
 }
 #endif
