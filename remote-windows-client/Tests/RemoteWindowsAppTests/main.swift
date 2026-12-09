@@ -43,6 +43,7 @@ harness.runAll(WindowResizeSuite.cases)
 harness.runAll(FrameRateControlSuite.cases)
 harness.runAll(KeychainPersistenceSuite.cases)
 harness.runAll(MediaReconnectSuite.cases)
+harness.runAll(MenuBarStateSuite.cases)
 
 let total = harness.checks
 print("")

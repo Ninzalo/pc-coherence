@@ -221,6 +221,27 @@ final class AppController: NSObject, NSWindowDelegate,
     private var hostConnectButtons: [NSButton] = []
     private var hostForgetButtons: [NSButton] = []
 
+    // Menu-bar (tray) presence (task HI-BOX-MENUBAR-TRAY, issue #13
+    // "unable to open tray from a rwc"): an ADDITIVE NSStatusItem (the
+    // app keeps its window + Dock icon — no LSUIElement) giving
+    // tray-style access to the session: a disabled status line (the
+    // session/connection state), "Show Window", "Disconnect" (the
+    // EXISTING client-side teardown — no new wire message), and "Quit"
+    // (the app has NO main menu, so the tray is its only Quit
+    // affordance). The testable state → status/enablement mapping
+    // lives in RemoteWindowsCore (`MenuBarStateModel` — the headless
+    // test harness pins it; this controller is the thin AppKit layer,
+    // the same pattern as the launch/power/resize models).
+    // Code-reviewed AppKit (headless CLT, no display) — NOT RUN
+    // headless.
+    private var statusItem: NSStatusItem?
+    /// The tray's disabled status-line header item (the session/
+    /// connection state).
+    private var menuBarStatusItem: NSMenuItem?
+    private var menuBarShowWindowItem: NSMenuItem?
+    private var menuBarDisconnectItem: NSMenuItem?
+    private var menuBarQuitItem: NSMenuItem?
+
     private static let catalogNameColumnID = NSUserInterfaceItemIdentifier("catalog.name")
     private static let catalogCloseColumnID = NSUserInterfaceItemIdentifier("catalog.close")
     private static let catalogStatusColumnID = NSUserInterfaceItemIdentifier("catalog.status")
@@ -351,6 +372,10 @@ final class AppController: NSObject, NSWindowDelegate,
     }
 
     deinit {
+        // Remove the tray item before its menu items' targets go away
+        // (defensive — in production the controller lives for the app's
+        // lifetime).
+        statusItem = nil
         client.disconnect()
     }
 
@@ -516,6 +541,11 @@ final class AppController: NSObject, NSWindowDelegate,
         window = win
         refreshUI()  // also refreshes the Remembered Hosts section
         startFpsTimer()
+        // Menu-bar (tray) presence (task HI-BOX-MENUBAR-TRAY, issue
+        // #13): installed AFTER the UI is built so the first
+        // `refreshMenuBar()` mirrors live state. Idempotent (the tray
+        // outlives window re-creations).
+        installMenuBar()
     }
 
     /// The 1 Hz FR-06 tick: feed the automatic policy one metrics
@@ -530,6 +560,110 @@ final class AppController: NSObject, NSWindowDelegate,
         // .common: keeps ticking during live resize / tracking.
         RunLoop.main.add(timer, forMode: .common)
         fpsTimer = timer
+    }
+
+    // MARK: Menu-bar (tray) presence (task HI-BOX-MENUBAR-TRAY, issue #13)
+
+    /// Build the tray (issue #13 "unable to open tray from a rwc" — the
+    /// client had NO menu-bar presence at all): an ADDITIVE
+    /// `NSStatusItem` (the app keeps its window + Dock icon — no
+    /// LSUIElement) whose menu gives tray-style access to the session:
+    /// - a DISABLED status line: the session/connection state from
+    ///   `MenuBarStateModel` (RemoteWindowsCore — the headless tests
+    ///   pin the mapping; AppKit is code-reviewed only);
+    /// - "Show Window": activate the app + raise the main window (or
+    ///   re-create it if it was closed);
+    /// - "Disconnect": the EXISTING client-side teardown
+    ///   (`disconnectAction` → `SignalingClient.disconnect`) — NO new
+    ///   wire message;
+    /// - "Quit": `NSApp.terminate` — the app has NO main menu, so this
+    ///   is the only Quit affordance.
+    /// Idempotent (the tray outlives window re-creations).
+    private func installMenuBar() {
+        guard statusItem == nil else { return }
+        let item = NSStatusBar.system.statusItem(
+            withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            // System template image (the same SF Symbol idiom as the
+            // favorites star; the deployment target is macOS 13).
+            let image = NSImage(systemSymbolName: "desktopcomputer",
+                                accessibilityDescription: L10n.t("app.title"))
+            image?.isTemplate = true
+            button.image = image
+        }
+        let menu = NSMenu()
+        // The disabled status-line header (the session/connection state).
+        let status = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        status.isEnabled = false
+        menu.addItem(status)
+        menu.addItem(.separator())
+        let showWindow = NSMenuItem(title: L10n.t("menubar.showWindow"),
+                                    action: #selector(menuBarShowWindowAction),
+                                    keyEquivalent: "")
+        showWindow.target = self
+        menu.addItem(showWindow)
+        // The EXISTING disconnect path — the same action as the main
+        // window's Disconnect button (no new wire message).
+        let disconnect = NSMenuItem(title: L10n.t("disconnect.button"),
+                                    action: #selector(disconnectAction),
+                                    keyEquivalent: "")
+        disconnect.target = self
+        menu.addItem(disconnect)
+        menu.addItem(.separator())
+        // Quit — the app has NO main menu, so the tray is its only Quit
+        // affordance (target nil → the responder chain reaches NSApp).
+        let quit = NSMenuItem(
+            title: String(format: L10n.t("menubar.quitFormat"),
+                          L10n.t("app.title")),
+            action: #selector(NSApplication.terminate(_:)),
+            keyEquivalent: "q")
+        menu.addItem(quit)
+        item.menu = menu
+        statusItem = item
+        menuBarStatusItem = status
+        menuBarShowWindowItem = showWindow
+        menuBarDisconnectItem = disconnect
+        menuBarQuitItem = quit
+        refreshMenuBar()
+    }
+
+    /// Refresh the tray's status line + item enablement from the Core
+    /// model (the model is the backstop; this is the thin AppKit
+    /// mirror). Hooked into the EXISTING state-change points —
+    /// `refreshUI` (the `SignalingClient.onStateChanged` hop) and
+    /// `refreshMediaLabel` (the media-channel open/close) — NO polling.
+    private func refreshMenuBar() {
+        guard statusItem != nil else { return }
+        let snapshot = MenuBarStateModel.snapshot(
+            signaling: client.state,
+            mediaStreaming: isMediaStreaming)
+        menuBarStatusItem?.title = snapshot.statusText
+        menuBarDisconnectItem?.isEnabled = snapshot.disconnectEnabled
+        menuBarShowWindowItem?.isEnabled = snapshot.showWindowEnabled
+        menuBarQuitItem?.isEnabled = snapshot.quitEnabled
+    }
+
+    /// The §9 media refinement for the tray status line: "Streaming"
+    /// iff paired with an OPEN media channel (the same source
+    /// `refreshMediaLabel` reads).
+    private var isMediaStreaming: Bool {
+        guard client.state == .paired,
+              let channel = mediaReconnect.currentChannel else { return false }
+        return channel.state == .open
+    }
+
+    /// "Show Window" (tray): activate the app and raise the main
+    /// window — the existing window-raise idiom
+    /// (`makeKeyAndOrderFront`, what `showMainWindow` uses); if the
+    /// window was closed (video windows can keep the app alive),
+    /// re-create it via the existing `showMainWindow` path.
+    @objc private func menuBarShowWindowAction() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let window, window.isVisible {
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            showMainWindow()
+        }
     }
 
     // MARK: Catalog section (RW-C-002)
@@ -1539,6 +1673,9 @@ final class AppController: NSObject, NSWindowDelegate,
         // paired state (unpaired → hidden; the reset above cleared
         // its state).
         refreshFpsUI()
+        // Menu-bar (tray) presence (task HI-BOX-MENUBAR-TRAY): the
+        // status line + item enablement follow the session state.
+        refreshMenuBar()
     }
 
     private func statusText(for state: SignalingState) -> String {
@@ -2387,6 +2524,11 @@ final class AppController: NSObject, NSWindowDelegate,
         }
         mediaStatusLabel.stringValue =
             L10n.t("video.channel.label") + ": " + text
+        // Menu-bar (tray) presence (task HI-BOX-MENUBAR-TRAY): the
+        // media-channel open/close refines the status line
+        // ("Streaming" vs "Paired") — this is the media-state change
+        // point (the same cadence as the media label).
+        refreshMenuBar()
     }
 
     // MARK: Window delegate

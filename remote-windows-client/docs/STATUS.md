@@ -1,5 +1,116 @@
 # macOS Client — STATUS
 
+## HI-BOX-MENUBAR-TRAY (issue #13 "unable to open tray from a rwc") — LOCAL/UNMERGED (2026-12-09)
+
+Branch `agent/C-FOUND/HI-BOX-MENUBAR-TRAY` (1 commit on base main
+`2725959f1db5302131a9abbeb8881cdc270e0e8b`). NOT merged — integration
+is a separate child's job (orchestrator policy: the FIX child never
+merges its own change). NOT deployed — the live client (PID 82987) and
+Windows Host (PID 10428) were NOT disturbed; the running app still
+carries the pre-fix behavior until a redeploy at a merged SHA.
+
+**Diagnosis — the client had NO menu-bar presence at all (code-first).**
+User symptom (verbatim): "unable to open tray from a rwc." rwc = the
+Remote Windows Client (macOS). The #12 diagnosis grep confirmed there
+is no `NSStatusItem` and no `NSMenu`/`mainMenu` anywhere in the client
+tree — the user had no tray to open (the #12 follow-ups named the
+menu-bar entry point as client issue #13, a separate task). The
+alternative interpretation (remote host-tray control over the wire)
+would need a CONTRACT change and brushes AGENTS.md rule 5 — out of
+scope; NO new wire message was added (Disconnect reuses the existing
+client-side teardown). Confidence: high (file:line-provable); no live
+repro performed (the live session must not be disturbed).
+
+**Fix — an additive `NSStatusItem` menu-bar presence** (the app keeps
+its window + Dock icon; no LSUIElement, no packaging change):
+- **Testable model in RemoteWindowsCore** (house convention — the
+  headless Core-only harness cannot exercise AppKit):
+  `Sources/RemoteWindowsCore/MenuBar/MenuBarState.swift` —
+  `MenuBarStateModel.snapshot(signaling:mediaStreaming:)` maps the
+  client's EXISTING session/connection state (`SignalingState` + the
+  §9 media-channel state — no invented states) to an Equatable
+  `MenuBarSnapshot`: status-line L10n key + composed text
+  ("<app title> — <state>") + per-item enablement. Mapping:
+  disconnected → "Disconnected" (Disconnect DISABLED — mirrors the
+  main window's button, `state != .disconnected`); connecting →
+  "Connecting…"; pairing → "Pairing…"; paired → "Paired", refined to
+  "Streaming" iff the media channel is OPEN
+  (`mediaReconnect.currentChannel?.state == .open` — the same source
+  `refreshMediaLabel` reads); rejected → "Rejected"; locked →
+  "Locked". Show Window + Quit always enabled.
+- **Thin AppKit wiring in `AppController`** (C-FOUND-owned):
+  `installMenuBar()` (called from `showMainWindow()`, idempotent)
+  builds the status item (SF Symbol `desktopcomputer`, template image
+  — the same idiom as the favorites star; deployment target macOS 13)
+  + the menu: disabled status-line header; "Show Window"
+  (`NSApp.activate` + `makeKeyAndOrderFront`, or re-create via the
+  existing `showMainWindow()` path if the window was closed);
+  "Disconnect" (the EXISTING `disconnectAction` →
+  `SignalingClient.disconnect` — no new wire message); "Quit"
+  (`NSApp.terminate` — the app has NO main menu, so the tray is its
+  only Quit affordance). `refreshMenuBar()` mirrors a snapshot onto
+  the items, hooked into the EXISTING state-change points —
+  `refreshUI()` (the `onStateChanged` hop) and `refreshMediaLabel()`
+  (media-channel open/close) — NO polling.
+- **All user-facing strings via the centralized resources** (rule 3):
+  9 new keys in `Sources/RemoteWindowsCore/Resources/
+  Localizable.en.json` (`menubar.status.disconnected`,
+  `menubar.status.connecting`, `menubar.status.pairing`,
+  `menubar.status.paired`, `menubar.status.streaming`,
+  `menubar.status.rejected`, `menubar.status.locked`,
+  `menubar.showWindow`, `menubar.quitFormat`); the tray's Disconnect
+  item REUSES the existing `disconnect.button` key (same action, same
+  words — no duplicate resource). (The task packet's
+  "RemoteWindowsApp/Resources" path does not exist — the real
+  centralized table is the Core one, where the #12 keys landed.)
+
+**TDD (seam-then-flip, the proven #12 pattern — RED verified at
+runtime, not assumed).** `MenuBarStateSuite` (11 cases, 57 checks)
+pins the intended mapping; the model was first introduced with a
+pre-fix-behavior seam (every state → disconnected, all items
+disabled) so the suite compiles and FAILS at runtime rather than as a
+compile error. Verbatim RED (seam in place, before the L10n keys +
+real mapping): `TOTAL: 2828 checks across 26 suites, 48 failure(s)`,
+exit 1 — e.g. `FAIL [connectingMapsToConnectingStatus] … expected
+menubar.status.connecting, got menubar.status.disconnected`. GREEN
+after flipping the seam + adding the keys: `swift build` → Build
+complete!, exit 0; `swift run RemoteWindowsAppTests` → `TOTAL: 2828
+checks across 26 suites, 0 failure(s)`, exit 0 (baseline 2771 + 57
+new checks; no regression). `swift build -c release` (all targets) →
+exit 0. (`swift test` exits 1 "no tests found" — the documented CLT
+behavior, no XCTest target; the authoritative runner is the debug
+executable. The runner's "26 suites" label is a PRE-EXISTING stale
+hardcoded literal — 29 suites are registered after this change; the
+check count is authoritative, per the #12 merge record's cosmetic
+note.)
+
+**Honest limitations.** AppKit visibility is NOT exercisable headless
+(CLT, no display) — the tray icon/menu rendering is code-reviewed
+only; the tests pin the Core state that DRIVES it (house convention —
+the same limitation the #12 record notes for the AppKit renderer).
+Closing the main window still disconnects the session (`windowWillClose`,
+pre-existing) and the app still terminates after the last window
+closes (`applicationShouldTerminateAfterLastWindowClosed`,
+pre-existing, unchanged) — the tray is additive, not a background-mode
+change. NOT RUN on a display: the visual tray interaction needs a
+human at the Mac mini (or the integrator's E2E pass).
+
+**Ownership scope.** C-FOUND (`Sources/RemoteWindowsApp/` owner; the
+Core addition follows the #12 precedent of testable client models in
+RemoteWindowsCore). Files:
+`Sources/RemoteWindowsCore/MenuBar/MenuBarState.swift` (new),
+`Sources/RemoteWindowsCore/Resources/Localizable.en.json` (keys),
+`Sources/RemoteWindowsApp/App/AppController.swift` (wiring),
+`Tests/RemoteWindowsAppTests/MenuBarStateSuite.swift` (new),
+`Tests/RemoteWindowsAppTests/main.swift` (suite registration), this
+STATUS entry. All client-tree; zero host-tree / protocol edits. No
+secrets in the diff.
+
+**Live session untouched.** The running host+client session (Windows
+Host PID 10428, macOS Client PID 82987) was NOT restarted, redeployed,
+or disturbed; this change does not touch the running binary. main
+remains at `2725959` (unmerged).
+
 ## HI-BOX-KEYBOARD-SHORTCUTS (issue #12 "unable to add keyboard shortcuts") — MERGED (FF) (2026-12-09)
 
 Branch `agent/C-INPUT/HI-BOX-KEYBOARD-SHORTCUTS` (1 commit on base
