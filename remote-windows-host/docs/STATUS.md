@@ -8,9 +8,118 @@
 > stream-state issue after video-window recreation, and a ~1.6 GB host memory
 > leak. Full root-cause chain, current state, remaining blockers, concrete next
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
-> directory). Read it before touching the no-video path.
+> directory. Read it before touching the no-video path.
 
-## HI-BOX-LIVELOCK — encoder-stall recycle bound UNREACHABLE at the production cadence (99581aa #3 watchdog livelock) — LOCAL / UNMERGED (2026-12-09)
+## HI-BOX-REVERT6-AND-LIVELOCK — REVERT of ba1fbbb (#6 geometry: announce-vs-capture race wedged the encoder, P0) + encoder-stall recycle-bound reachability fix — MERGED (FF) @ b80c7c25e39c100b39ffbcc24308b87f002cff96 (2026-12-10)
+
+**MERGED (FF) to main @ `b80c7c25e39c100b39ffbcc24308b87f002cff96`**
+(HI-BOX-REVERT6-AND-LIVELOCK integration — INTEGRATION, 2026-12-10):
+main fast-forwarded from `7834dce8cc306f2ed51964e85034dd98da2ce7ac`
+(== origin/main pre-merge; `git merge-base --is-ancestor` verified, zero
+conflicts, linear FF) to `b80c7c25e39c100b39ffbcc24308b87f002cff96`
+(== branch head == origin/agent/H-FOUND/HI-BOX-REVERT6-AND-LIVELOCK) —
+exact: TWO commits (`9d9c0e9` revert(capture): HI-BOX-GEOMETRY ba1fbbb —
+announce-vs-capture race wedged the encoder (P0) and did not fix #6;
+`b80c7c2` fix(capture): HI-BOX-LIVELOCK — encoder-stall recycle bound
+unreachable at the production cadence (99581aa #3 watchdog livelock)),
+HOST tree only, 8 files +237/−414: core/capture_crop.hpp (DELETED −142),
+core/capture_session_manager.cpp (+31), core/capture_session_manager.hpp
+(±13), docs/STATUS.md (+103), tests/CMakeLists.txt (−10),
+tests/capture_crop_test.cpp (DELETED −164),
+tests/capture_pipeline_test.cpp (+86), win32/capture/WgcCaptureSource.cpp
+(−102 net) — zero client-tree/protocol edits (verified by
+`git diff --name-only`; proto sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+IDENTICAL in both trees). The two LOCAL entries below are CONVERGED by
+this record: their "LOCAL / UNMERGED" markers are SUPERSEDED; their
+root-cause analyses stand.
+
+**Revert completeness (integrator re-verified AT THE TIP, not the fix
+child's report):** `git diff ba1fbbb~1 b80c7c2 --
+win32/capture/WgcCaptureSource.cpp` is EMPTY (byte-identical restoration
+of the pre-ba1fbbb state — pool sized from the request/announced geometry,
+no per-frame crop, original frame handler); capture_crop.hpp +
+capture_crop_test.cpp absent at the tip; ZERO code references to
+capture_crop / computeClientCrop / computeCapturePoolMax /
+scaleAnchorToSurface remain (git grep at tip — only the historical STATUS
+entries mention them); tests/CMakeLists.txt: the #6 capture_crop_test
+registration removed while the #9 catalog registrations (launch_gate_test,
+catalog_source_composite_test, packaged_app_source_test — added by
+f57c7d9) and the tray test are intact. Ownership adjudication: the revert
+touches win32/capture/ (H-MEDIA per remote-windows-host/AGENTS.md) but is
+a PURE restoration of a merged change — the empty diff above proves no
+H-MEDIA-foreign logic was introduced; the livelock fix touches
+core/capture_session_manager.{hpp,cpp}, whose file-level history is the
+media-pipeline lineage (99581aa = the very #3 watchdog this fix repairs) —
+file-level ownership wins over the coarse directory table (house rule);
+recorded, not a blocker.
+
+**Independent re-verification (integrator, at the exact tip `b80c7c2`).**
+Mac host ctest RE-RUN with a CLEAN rebuild (build dir wiped; fresh
+configure + full build + ctest --output-on-failure): **428/428 passed,
+exit 0** (26.89 s; baseline 434 − 7 crop tests removed by the revert + 1
+new test). The new test passes individually (#146
+CapturePipeline.EncoderStallSlowRecycleCadenceStillExhausts, 1.92 s) and
+the pre-existing watchdog tests pass UNCHANGED (#144
+EncoderStallWatchdogRecyclesProactively 0.73 s, #145
+EncoderStallRecycleBoundEndsStream 1.03 s — the sliding-window bound is
+kept as the fast-cadence disjunct, so the original 99581aa behaviour is
+unregressed). **INDEPENDENT RED REPRODUCTION** (throwaway worktree at the
+tip; ONLY b80c7c2's core/ changes reverted to 7834dce, the new test kept;
+capture_pipeline_test built): verbatim —
+`capture_pipeline_test.cpp:2513: Failure / Value of: waitFor([&] { return
+sink.hasError("stall-cadence-1", "encoder_recycle_exhausted"); }, 3000) /
+Actual: false / Expected: true` — `[ FAILED ]
+CapturePipeline.EncoderStallSlowRecycleCadenceStillExhausts (6504 ms)`
+(exhaustion NEVER fires at the slow cadence against the unfixed
+window-only bound — the test is a genuine regression guard; worktree
+removed afterwards via `git worktree remove --force` + prune).
+
+**Livelock-fix review verdict (integrator, file re-read at the tip):**
+`Session::unrecovered_recycles` is WORKER-THREAD ONLY (checkEncoderStall
+runs solely in the worker loop; the startSession reset sits under
+impl_->mu at the encoder-generation boundary AFTER the previous worker was
+joined or leaked — the same established pattern as the adjacent
+stall_recycles/last_stall_fire_us fields, so no cross-generation leakage
+and no race). stall_reported semantics traced: noteEncoded exchanges it to
+false when output resumes (the delivery-restored signal), the watchdog
+stores true at each fire — `load()==false` at a fire therefore means
+delivery recovered since the last fire and the streak resets. Exhaustion
+trace: fires 1–3 each recycle with the streak growing 1→3 (three
+CONSECUTIVE recycles that did not restore delivery), fire 4 ends the
+session with `encoder_recycle_exhausted` — cadence-INDEPENDENT, bounded at
+exactly encoder_recycle_max recycles. The window bound is checked FIRST
+and unchanged (fast-cadence leak-rate bound kept). No locks are acquired
+by the new code (no lock-ordering impact); #1 bounded teardown
+(joinAndRelease) and encoder-side kRecycleDrainMs untouched. Secret scan
+of the merged diff: clean. All cited git SHAs sweep-verified to resolve
+(`git rev-parse --verify <sha>^{commit}`). Windows runner: the fix child
+reported build_ok + 488/488 at this exact tip; the integrator did NOT
+re-run the runner (the task gate is the Mac ctest; the LIVE session —
+host rwh-host.exe PID 7100 on DESKTOP-PC + Mac client PID 35614 — and the
+PC checkout were left untouched; no PC commands were issued).
+
+**Follow-ups:**
+- (#a) **Issue #6 is REOPENED** (the client-area clipping RETURNS with
+  this revert — ACCEPTED, since ba1fbbb never fixed it): a dedicated
+  re-fix task is REQUIRED, addressing the announce-vs-capture geometry
+  race root cause (client rect announced at window creation vs pool sized
+  from GetWindowRect ~20 s later at capture START) with 168-DPI /
+  startOnThread-wiring tests. Do NOT re-land the ba1fbbb crop shape.
+- (#b) The livelock fix is verified via the simulation harness ONLY
+  (RED→GREEN at test-scale arithmetic) — LIVE confirmation is pending the
+  redeploy + E2E.
+- (#c) NEXT children: PC redeploy of the new image (staged artifact at
+  the merge head) + clean E2E video-flow proof (staged verdicts: capture
+  / encode / delivery / render) + live encoder_recycle_exhausted
+  behaviour confirmation on the recovered stream.
+
+The final main head after THIS docs-only record differs from the verified
+head `b80c7c2` only in docs/STATUS.md (no build inputs) — the 428/428 run
+covers the final tree; the post-record re-run at the final head is
+recorded in the integration report.
+
+## HI-BOX-LIVELOCK — encoder-stall recycle bound UNREACHABLE at the production cadence (99581aa #3 watchdog livelock) — LOCAL / UNMERGED (2026-12-09) — SUPERSEDED by the MERGED record above
 
 **LOCAL / UNMERGED** — branch `agent/H-FOUND/HI-BOX-REVERT6-AND-LIVELOCK`
 (commit 2; base main `7834dce8cc306f2ed51964e85034dd98da2ce7ac`; fix child,
@@ -65,7 +174,7 @@ cadence, window bound reachable) and `EncoderStallWatchdogRecyclesProactively`
 (recovery path) still pass unchanged — the fix is strictly ADDITIVE to
 exhaustion reachability.
 
-## HI-BOX-REVERT6 — REVERT of ba1fbbb (#6 geometry: announce-vs-capture race wedged the encoder, P0) — LOCAL / UNMERGED (2026-12-09)
+## HI-BOX-REVERT6 — REVERT of ba1fbbb (#6 geometry: announce-vs-capture race wedged the encoder, P0) — LOCAL / UNMERGED (2026-12-09) — SUPERSEDED by the MERGED record above
 
 **LOCAL / UNMERGED** — branch `agent/H-FOUND/HI-BOX-REVERT6-AND-LIVELOCK`
 (base main `7834dce8cc306f2ed51964e85034dd98da2ce7ac`; fix child,
