@@ -1,10 +1,105 @@
 # macOS Client — STATUS
 
-## HI-BOX-KEYBOARD-SHORTCUTS (issue #12 "unable to add keyboard shortcuts") — LOCAL/UNMERGED (2026-12-09)
+## HI-BOX-KEYBOARD-SHORTCUTS (issue #12 "unable to add keyboard shortcuts") — MERGED (FF) (2026-12-09)
 
 Branch `agent/C-INPUT/HI-BOX-KEYBOARD-SHORTCUTS` (1 commit on base
-main `7395d043903beb32d24c317329bba63175fceee8`). NOT merged —
-integration is a separate child's job (orchestrator policy).
+main `7395d043903beb32d24c317329bba63175fceee8`:
+`b17081a3b52fcdb5f461218872e6dcdf27b06c4b` "fix(client): surface
+Keyboard Shortcuts section by default") — **MERGED (FF)** (INTEGRATION,
+2026-12-09): main fast-forwarded from `7395d04` to `b17081a`
+(merge-base == pre-merge main; zero conflicts; 4 files, +146/−4, ALL
+client-tree; zero host-tree / protocol edits — protocol sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+re-hashed and verified byte-identical on both trees). This merge record
+is a docs-only commit on top; its own SHA follows this line (house
+pattern). The fixer's LOCAL/UNMERGED entry below is SUPERSEDED by this
+record.
+
+**Re-verify (INTEGRATION, clean rebuild at the EXACT tip
+`b17081a`, `.build` wiped):** `swift build` → Build complete!, exit 0
+(two compiler warnings pre-existing, in code this diff does not touch).
+`swift run RemoteWindowsAppTests` → `TOTAL: 2771 checks across 26
+suites, 0 failure(s)`, exit 0 — matches the fixer's report (baseline
+2768 + 3 new checks; no regression). Win32 host targets: NOT RUN on
+macOS by design (client-only diff; no Windows runner re-run needed).
+
+**Review verdicts (file-by-file at the tip, not from the report):**
+- **Fix correctness — ACCEPT.** `KeyboardShortcutsSectionDisclosure`
+  (new, RemoteWindowsCore/Keyboard, 39 lines) is the right testability
+  seam: purely additive Core file, headless-testable by the Core-only
+  test harness (house convention for testable client models). Wiring at
+  `AppController.swift:471-472`: `shortcutsSection.isHidden =
+  KeyboardShortcutsSectionDisclosure.initial.isSectionHidden` replaces
+  the hardcoded `true` (pre-fix :467). The toggle
+  (`toggleShortcutsSection`, :964-966, plain `isHidden.toggle()`) is
+  UNCHANGED and functional both directions — with the section starting
+  revealed, the first click collapses, the next expands. Toggle-button
+  title consistency: the button is titled by the NEUTRAL section title
+  `shortcuts.section.title` = "Keyboard Shortcuts" (Localizable.en.json)
+  — it never said "Show/Hide", so a revealed default does not make the
+  title misleading (the pre-existing no-state-feedback limitation is
+  unchanged, not worsened).
+- **RED honesty — ACCEPT, independently reproduced.** The INTEGRATION
+  step re-ran the probe in a throwaway worktree at `b17081a` with
+  `initial` flipped to `.collapsed` (pre-fix behavior): the new case
+  `shortcutsSectionRevealedByDefaultForDiscoverability` genuinely FAILS
+  — verbatim: `FAIL … ShortcutAdaptationSuite.swift:820 … expected
+  revealed, got collapsed` + `:825 the section must NOT be hidden in
+  the default state`, `TOTAL: 2771 checks … 2 failure(s)`, exit 1 —
+  matching the fixer's quoted RED exactly. The test is a real
+  behavioral pin of the Core contract, not a tautology (it also pins
+  `collapsed.isSectionHidden == true`, so the toggle's collapse mapping
+  stays honest). Cosmetic note (pre-existing harness quirk, NOT a diff
+  defect): the runner prints a per-case `PASS` line based on the case
+  body not throwing, while `expect`/`expectEqual` failures increment
+  the failure counter without throwing — the authoritative count is the
+  TOTAL line (2 failures RED / 0 GREEN, exit codes 1/0).
+- **UX judgment — ACCEPT as a Phase-1 minimal fix.** Revealing the
+  section by default makes the main window longer (the section still
+  sits low in the ~919pt scrollable column, above the catalog), but the
+  toggle can collapse it and the add affordance is now PRESENT in the
+  default state — directly addressing the user-reported symptom. The
+  menu-bar entry point is client issue #13, a SEPARATE future task; the
+  #12 fix stands on its own and must not be conflated with it. Follow-ups
+  recorded below (not merge-blocking).
+- **Scope/conventions — ACCEPT.** C-INPUT (shortcuts-stack owner) in
+  the client tree, consistent with the AGENTS.md ownership table. The
+  fix adds NO new user-facing strings (verified: no Localizable change
+  in the diff; the only strings touched are test messages) — rule 3
+  satisfied without a Localizable edit. STATUS.md LOCAL/UNMERGED entry
+  present and coherent. Secret scan of the diff: the single regex hit
+  is the STATUS line "No secrets in the diff" itself — zero actual
+  secrets. Host tree: `git diff --name-only` vs remote-windows-host is
+  EMPTY.
+
+**FOLLOW-UPS (recorded, not merge-blocking):**
+1. The Keyboard Shortcuts section still sits LOW in the scrollable
+   settings column (index ~12/14 of ~919pt); a menu-bar entry point
+   (client issue #13 — separate task, not yet implemented) or moving the
+   section higher in the column would COMPLETE discoverability. The
+   toggle also still gives no state feedback and does not scroll the
+   section into view (pre-existing).
+2. `ShortcutCaptureField` key-capture has NEVER been exercised at
+   runtime (headless limitation — the AppKit renderer is not
+   unit-testable). If the user's real blocker behind issue #12 was key
+   CAPTURE rather than discoverability, post-deploy live verification
+   must confirm the add flow end-to-end (press keys → capture → Save →
+   rule appears in Custom Mappings).
+3. Default-reveal lengthens the main window; users who prefer the old
+   compact layout can collapse the section with the toggle. A persisted
+   disclosure preference (remember the user's collapse choice across
+   launches) is a possible future refinement, not required for #12.
+4. The live session (Windows Host PID 10428, macOS Client PID 82987)
+   was NOT disturbed by this integration; the fix is NOT yet deployed
+   to the running client binary — the deployed app still carries the
+   pre-fix behavior until a redeploy at a merged SHA.
+
+## HI-BOX-KEYBOARD-SHORTCUTS (issue #12 "unable to add keyboard shortcuts") — ~~LOCAL/UNMERGED~~ SUPERSEDED by the MERGED (FF) record above (2026-12-09)
+
+Branch `agent/C-INPUT/HI-BOX-KEYBOARD-SHORTCUTS` (1 commit on base
+main `7395d043903beb32d24c317329bba63175fceee8`). ~~NOT merged —
+integration is a separate child's job (orchestrator policy).~~ MERGED
+(FF) — see the record above.
 
 **Diagnosis — DISCOVERABILITY, not an add-flow logic bug (code-first).**
 The feature is fully implemented client-side and the model add-flow
