@@ -10,7 +10,170 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory). Read it before touching the no-video path.
 
-## HI-BOX-CATALOG-PACKAGED-APPS (#9 packaged AppX apps invisible in the catalog + unlaunchable) — LOCAL / UNMERGED (2026-12-09)
+## HI-BOX-CATALOG-PACKAGED-APPS (#9 packaged AppX apps in the catalog + AUMID launch path) — MERGED (FF) @ f57c7d9b0969f93d5d9d776c0740b01d65c97f14 (2026-12-09)
+
+**MERGED (FF) to main @ `f57c7d9b0969f93d5d9d776c0740b01d65c97f14`**
+(HI-BOX-CATALOG-PACKAGED-APPS integration — INTEGRATION, 2026-12-09):
+main fast-forwarded from `ec4e2353b91928c80bfbcd4eeda43d9c0752b529`
+(== origin/main pre-merge; merge-base == pre-merge main, zero conflicts,
+linear FF) to `f57c7d9b0969f93d5d9d776c0740b01d65c97f14` (== branch head
+== origin/agent/H-FOUND/HI-BOX-CATALOG-PACKAGED-APPS) — exact: ONE commit
+(`f57c7d9` fix(catalog): enumerate packaged (AppX) apps + AUMID launch
+path (#9)), HOST tree only, 13 files +1151/−15: CMakeLists.txt (+5/−1),
+app/AppController.cpp (+12/−1), core/catalog_source_composite.hpp (NEW
++50), core/launch_gate.hpp (NEW +91), docs/STATUS.md (+99),
+tests/CMakeLists.txt (+18/−3), tests/catalog_source_composite_test.cpp
+(NEW +178), tests/launch_gate_test.cpp (NEW +233),
+tests/packaged_app_source_test.cpp (NEW +147),
+win32/catalog/PackagedAppSource.cpp (NEW +161),
+win32/catalog/PackagedAppSource.hpp (NEW +53),
+win32/catalog/Win32Launcher.cpp (+73), win32/catalog/Win32Launcher.hpp
+(+31/−10) — zero client-tree/protocol edits (verified by
+`git diff --name-only`). Owner scope per the commit body: H-FOUND
+(core/) + H-CATALOG/H-* (win32/catalog/, app/) — the AGENTS.md table
+assigns core/ to H-FOUND and win32//app/ to the H-* module owners;
+consistent, no cross-owner opportunistic edits. The LOCAL entry below is
+CONVERGED by this record: its "LOCAL / UNMERGED" marker is SUPERSEDED;
+its root-cause analysis stands.
+
+**Independent re-verification (integrator, at the exact head `f57c7d9`).**
+Mac host ctest RE-RUN at the tip with a CLEAN rebuild (build dir wiped;
+configure + full build + ctest): **434/434 passed, exit 0** (24.31 s;
+baseline 424 + 10 new portable — LaunchGate x7, CompositeCatalogSource
+x3, ctest #402-#411, each passing individually). The final main head
+after THIS docs-only record differs from the verified head `f57c7d9` only
+in docs/STATUS.md (no build inputs) — the 434/434 run covers the final
+tree; the post-record re-run at the final head is recorded in the
+integration report. Windows runner at this exact tip was run by the fix
+child (build_ok; "100% tests passed out of 494", ctest_exit=0 — baseline
+478 + 16, including PackagedAppSource.EnumeratesNotepadAndCalculator) —
+the integrator did NOT re-run the runner (no specific doubt the Mac-side
+review could not resolve; the Win32 enumeration/activation adapters are
+compile-gated on the PC and the fixer's build_ok + 494/494 at the tip is
+the compile+test evidence; the live host+client session and the PC
+checkout were left untouched). Protocol contract byte-identical: sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f` in BOTH
+trees; secret scan of the diff: clean (zero matches). All cited git SHAs
+sweep-verified to resolve (`git rev-parse --verify <sha>^{commit}`). The
+fixer's transient doubled-path STATUS.md edit failure was confirmed
+RECOVERED on the branch: the LOCAL/UNMERGED entry reads complete and
+coherent end-to-end (no stray/duplicated text), and the full suite is
+green at the head.
+
+**AGENTS rule-5 SECURITY verdict: MERGE — the wire→catalog→gate→
+activation trace holds; no code path lets a wire-supplied value reach an
+OS activation/exec call without passing a host-built catalog record +
+the gate.** Trace with file:line evidence (all re-read by the
+integrator at the head):
+(1) WIRE CARRIES ONLY app_id — `protocol/remote_windows.proto:205-207`
+`message LaunchApp { string app_id = 1; }` (no other field exists);
+`core/catalog_service.cpp:96-126` `LaunchService::handleLaunch` resolves
+app_id -> `catalog_.find` -> `LaunchRequest{rec->app_id,
+rec->launch_target, appTypeFromSource(rec->source)}` (:116-117), and an
+unknown app_id returns `unknown_app_id` (:104-109) BEFORE the launcher is
+touched. The launcher interface is invoked at EXACTLY ONE site in the
+whole tree (`grep -rn 'launcher_->launch' core/ app/ win32/` ->
+catalog_service.cpp:118 only); the selftest path (AppController.cpp:1376)
+uses fake source/launcher/probe and never a real one.
+(2) GATE — `core/launch_gate.hpp:69-90` `decideLaunchTarget`: PACKAGED +
+well-formed AUMID -> kAllowPackagedActivation; ".lnk"-suffixed target ->
+kAllowShortcut (the .lnk contract, unchanged); everything else -> kDeny.
+`win32/catalog/Win32Launcher.cpp:102-113`: kDeny returns "unauthorized"
+BEFORE any OS call (the switch is step 0, above utf8ToWide/existence/
+roots checks); kAllowPackagedActivation -> launchPackaged; kAllowShortcut
+falls through to the untouched .lnk path. Type<->target consistency is
+enforced both ways: an AUMID under WIN32_SHORTCUT/USER_ADDED and a
+path/URI under PACKAGED are both denied.
+(3) ONE RULE TWO USES — `core::isWellFormedAppUserModelId`
+(launch_gate.hpp:40-66) is the SAME predicate that filters
+PackagedAppSource enumeration (PackagedAppSource.cpp:117-118) AND gates
+the launch (launch_gate.hpp:72-75): a target the source could never emit
+can never pass the gate. The predicate rejects empty/oversized/multiple
+'!'/empty sides/control/non-ASCII and the path/URI/shell metacharacters
+(`\ / : * ? " < > |`).
+(4) ACTIVATION SURFACE — Win32Launcher.cpp launchPackaged:
+`IApplicationActivationManager::ActivateApplication(aumid, NULL, AO_NONE,
+&pid)` — NULL arguments + AO_NONE: no command/argument surface at all;
+no process handle retained (liveness falls back to pid via
+LaunchService::sweep -> ProcessProbe::isAlive — the same path a .lnk
+launch whose shell reports no process takes). The AUMID passed to
+ActivateApplication derives solely from `req.launch_target`, which
+LaunchService fills solely from a host-built catalog record.
+(5) SECURITY TESTS — all pass at the head and genuinely pin the
+discipline: LaunchGate.RawAumidOrUnknownAppIdIsUnknownAndNeverReachesLauncher
+(raw AUMID / forged app_id -> unknown_app_id, launcher.call_count==0 —
+Mac #408), LaunchGate.PackagedRequestWithForgedOrMalformedTargetIsDenied
+(#403: cmd.exe path, shell: URI, ms-app: URI, 11 malformed shapes ->
+kDeny), and on the runner (Win32LauncherPackaged, hermetic — no real
+activation): ForgedPathUnderPackagedTypeIsUnauthorized,
+MalformedAumidIsUnauthorized, AumidUnderShortcutTypeIsUnauthorized,
+WellFormedNonexistentAumidFailsTypedNotUnauthorized (a well-formed but
+NONEXISTENT AUMID passes the gate and fails typed launch_failed — the
+discriminator that proves the gate is type-consistent, not a shape
+free-for-all).
+
+**Catalog assessment (integrator). ENUMERATION: correct.** Shell.Application
+COM over shell:AppsFolder: CoInitializeEx(MTA) with the
+RPC_E_CHANGED_MODE guard (PackagedAppSource.cpp:70-71), CoCreateInstance
+with the locally-declared registry-verified CLSID (the value is absent
+from SDK headers — the local-declaration pattern has repo precedent,
+SLGP_LONGPATH; the typed IIDs come from __uuidof so no SDK IID symbol
+links), IShellDispatch::NameSpace(VT_BSTR) -> Folder::Items ->
+get_Count/Item(VARIANT 1-based) -> FolderItem::get_Name/get_Path with
+correct BSTR/Variant lifecycle (SysFreeString on the BSTRs, VariantClear
+on the VT_I4 index and the VT_BSTR folder arg — no double-free; every
+interface Released on all paths, :139-153). FolderItem::Path IS the
+AUMID for packaged entries (runner-verified read-only: Notepad ->
+Microsoft.WindowsNotepad_8wekyb3d8bbwe!App). The measured justification
+for the mechanism (SHGetKnownFolderItem(FOLDERID_AppsFolder) ->
+E_NOINTERFACE on this host; WinRT PackageManager adds a dependency;
+Shell.Application is in-box) is documented in the header and consistent
+with the code. oleaut32 added to the link line (CMakeLists.txt) for the
+Variant/BSTR APIs — the Windows-only target list was updated
+(tests/CMakeLists.txt foreach adds packaged_app_source_test).
+**DEDUP: correct.** Deduping by identity_key (=normalizeIdentity(display
+name), PackagedAppSource.cpp:125 — the SAME derivation as
+StartMenuSource.cpp:231) is the right choice: makeAppId hashes
+identity_key+launch_target, so an AUMID key would give the two sources'
+records for the same app DIFFERENT app_ids and defeat cross-source dedup;
+identity_key collapses an app present in BOTH sources to ONE record with
+dedupeCatalog's priority rule (packaged 20 > start_menu 10,
+catalog.cpp:36-56, order-preserving, `available` OR-ed). Legitimate
+apps are not dropped: distinct display names keep distinct identity_keys;
+the composite test pins each-app-exactly-once + the .lnk-only app
+surviving + the overlap resolving to the packaged record.
+**RISK 1 (icon_ref empty): ACCEPTED as a documented MVP placeholder —
+identical to StartMenuSource's current behavior; the proto comment
+forbids an executable path, and an empty host-local ref is safe. Follow-up
+#a.** **RISK 2 (hermetic activation test): ACCEPTED as honest test design
+—** real UWP activation cannot complete on the session-0 runner (the
+failure mode win32_launcher_test.cpp already documents for the real
+Notepad alias); the in-suite test asserts read-only enumeration + gate
+refusals + typed failure for a nonexistent AUMID (8 ms, never hangs,
+never launches a real app). Real activation is a post-deploy E2E
+confirmation — follow-up #b. **RISK 3 (93 of 131 AppsFolder items not
+enumerated): ACCEPTED —** shell objects, desktop-app ProgIDs, Uninstall
+entries and web links cannot launch via the activation path and the gate
+would refuse them anyway; desktop apps WITH a Start Menu .lnk remain
+covered by StartMenuSource (kept unchanged below the gate switch), so no
+.lnk-covered app regresses. Revisit only if a real app is found missing
+that has neither a .lnk nor an activatable AUMID — follow-up #c.
+**REVISION FLOW: preserved.** The composite is just another CatalogSource
+(AppController.cpp:687-698); CatalogStore::addOrUpdate bumps the revision
+per record and CatalogService::snapshot reports it — the composite test
+pins a forced rescan yielding a strictly larger revision; adding packaged
+apps simply yields a new, larger catalog.
+
+**Follow-ups recorded:** (a) icon_ref is an empty MVP placeholder —
+source icons from AppsFolder items in a later task; (b) REAL packaged-app
+activation (launch Notepad/Calculator via the client and see them open)
+is a POST-DEPLOY E2E confirmation — the session-0 runner cannot complete
+UWP activation and the in-suite test is hermetic; (c) the 93
+non-activatable AppsFolder items are intentionally excluded — revisit only
+if a real app is found missing that has neither a .lnk nor an activatable
+AUMID.
+
+## HI-BOX-CATALOG-PACKAGED-APPS (#9 packaged AppX apps invisible in the catalog + unlaunchable) — LOCAL / UNMERGED (2026-12-09) [SUPERSEDED by the integration record above]
 
 **LOCAL / UNMERGED** — branch `agent/H-FOUND/HI-BOX-CATALOG-PACKAGED-APPS`
 (TDD fix child, 2026-12-09; the INTEGRATION child reviews/merges). Owner
