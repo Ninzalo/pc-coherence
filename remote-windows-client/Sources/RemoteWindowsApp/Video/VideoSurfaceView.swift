@@ -119,6 +119,26 @@ final class VideoSurfaceView: VideoFrameSink {
     /// Test/inspection surface for the stale-frame path.
     var hasLastFrame: Bool { lastPixelBuffer != nil }
     var lastDecodedFrameSize: CGSize { lastFrameSize }
+    /// The renderer's CURRENT aspect-fit letterbox fit (issues #7/#8,
+    /// HI-BOX-CLIENT-INPUT-FPS-FIX): set by every successful `render`
+    /// — the input path inverse-maps captured coordinates through the
+    /// SAME rect the frame is drawn into. Nil until the first frame
+    /// (the mapper falls back to the full-bounds mapping).
+    private(set) var lastContentFit: ContentFit?
+    /// The window's effective DPI in percent (the host window record's
+    /// `dpiScalePercent`; the AppController sets it at creation and on
+    /// `window_update`): the input inverse-mapping scales physical
+    /// frame px → logical wire coordinates with it (issues #7/#8).
+    /// 0 = unknown → treated as 100.
+    var dpiScalePercent: UInt32 = 0
+    /// The render state the input path inverse-maps through (issues
+    /// #7/#8): the CURRENT fit rect + the frame it was computed for +
+    /// the window DPI.
+    var currentInputGeometry: InputRenderGeometry {
+        InputRenderGeometry(contentFit: lastContentFit,
+                            frameSize: lastFrameSize,
+                            dpiScalePercent: dpiScalePercent)
+    }
     /// The window's current content size (points) — the fit transform's
     /// content input (the capture view IS the content view).
     var contentPointSize: CGSize { captureView.bounds.size }
@@ -214,6 +234,13 @@ final class VideoSurfaceView: VideoFrameSink {
         self.window = win
         self.layer = metalLayer
         self.pipelineState = pipelineState
+        // Issues #7/#8 (HI-BOX-CLIENT-INPUT-FPS-FIX): the capture view
+        // inverse-maps captured mouse coordinates through the render's
+        // CURRENT aspect-fit letterbox fit rect — supplied per event
+        // (the fit changes with every frame and every resize).
+        captureView.inputGeometryProvider = { [weak self] in
+            self?.currentInputGeometry ?? .empty
+        }
         win.makeKeyAndOrderFront(nil)
     }
 
@@ -312,6 +339,10 @@ final class VideoSurfaceView: VideoFrameSink {
             Self.log.debug("render: frame skipped — content not laid out (zero-sized), frame=\(Int(frameSize.width), privacy: .public)x\(Int(frameSize.height), privacy: .public) content=\(Int(contentPt.width), privacy: .public)x\(Int(contentPt.height), privacy: .public) (window=\(self.windowID, privacy: .public))")
             return
         }
+        // Issues #7/#8 (HI-BOX-CLIENT-INPUT-FPS-FIX): retain the fit
+        // the frame is ACTUALLY drawn into — the input path
+        // inverse-maps captured coordinates through it.
+        lastContentFit = fit
         // Content points → drawable pixels (per-axis ratios keep the
         // rect exact when the drawable size does not divide evenly).
         let drawablePx = layer.drawableSize
@@ -389,6 +420,9 @@ final class VideoSurfaceView: VideoFrameSink {
         // retained last decoded pixel buffer.
         lastPixelBuffer = nil
         lastFrameSize = .zero
+        // Issues #7/#8: the input geometry goes with it (no render
+        // state outlives the surface).
+        lastContentFit = nil
         window.close()
     }
 

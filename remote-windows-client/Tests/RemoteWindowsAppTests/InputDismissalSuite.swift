@@ -122,6 +122,222 @@ enum InputRoutingSuite {
             harness.expectEqual(p.x, Int32(-5))
             harness.expectEqual(p.y, Int32(45))
         },
+        .case("mapperClientAreaPointInverseLetterboxTopBottomBars") {
+            // Issues #7/#8 (HI-BOX-CLIENT-INPUT-FPS-FIX): the renderer
+            // draws into a CENTERED aspectFit rect with black letterbox
+            // bars; the wire coordinate must be the INVERSE fit mapping
+            // of the view point (the pre-fix mapper y-flipped the FULL
+            // view bounds — every coordinate was offset by the bar
+            // origin and mis-scaled by the fit factor). Frame
+            // 2560x1440 physical px into 1280x800 points: scale 0.5,
+            // fitted 1280x720, top/bottom bars (40 pt each).
+            let content = CGSize(width: 1280, height: 800)
+            let frame = CGSize(width: 2560, height: 1440)
+            let fit = VideoContentScale.aspectFit(frameSize: frame,
+                                                  contentSize: content)!
+            harness.expectEqual(fit.scaleFactor, CGFloat(0.5))
+            let geo = InputRenderGeometry(contentFit: fit,
+                                           frameSize: frame,
+                                           dpiScalePercent: 100)
+            // The fitted rect's center maps to the frame's center.
+            var p = RemoteInputMapper.clientAreaPoint(
+                CGPoint(x: 640, y: 400), viewSize: content, geometry: geo)
+            harness.expectEqual(p.x, Int32(1280))
+            harness.expectEqual(p.y, Int32(720),
+                                "center of the fit rect = center of the frame")
+            // A point in the TOP letterbox bar extrapolates OUTSIDE
+            // the client area — preserved, NOT clamped (the host does
+            // not clamp; the same no-clamp contract as the full-bounds
+            // mapping).
+            p = RemoteInputMapper.clientAreaPoint(
+                CGPoint(x: 640, y: 790), viewSize: content, geometry: geo)
+            harness.expectEqual(p.x, Int32(1280))
+            harness.expectEqual(p.y, Int32(-60))
+            // The fit rect's corners map to the frame's corners
+            // (bottom-left → (0, frameH); top-right → (frameW, 0)).
+            p = RemoteInputMapper.clientAreaPoint(
+                CGPoint(x: 0, y: 40), viewSize: content, geometry: geo)
+            harness.expectEqual(p.x, Int32(0))
+            harness.expectEqual(p.y, Int32(1440))
+            p = RemoteInputMapper.clientAreaPoint(
+                CGPoint(x: 1280, y: 760), viewSize: content, geometry: geo)
+            harness.expectEqual(p.x, Int32(2560))
+            harness.expectEqual(p.y, Int32(0))
+        },
+        .case("mapperClientAreaPointInverseLetterboxLeftRightBars") {
+            // Asymmetric bars (portrait frame in a landscape content):
+            // frame 1440x2560 into 800x600 → scale 15/64 (0.234375),
+            // fitted 337.5x600, LEFT/RIGHT bars (231.25 pt each).
+            let content = CGSize(width: 800, height: 600)
+            let frame = CGSize(width: 1440, height: 2560)
+            let fit = VideoContentScale.aspectFit(frameSize: frame,
+                                                  contentSize: content)!
+            harness.expectEqual(fit.scaleFactor, CGFloat(0.234375))
+            let geo = InputRenderGeometry(contentFit: fit,
+                                           frameSize: frame,
+                                           dpiScalePercent: 100)
+            var p = RemoteInputMapper.clientAreaPoint(
+                CGPoint(x: 400, y: 300), viewSize: content, geometry: geo)
+            harness.expectEqual(p.x, Int32(720))
+            harness.expectEqual(p.y, Int32(1280),
+                                "center of the fit rect = center of the frame")
+            // Inside the LEFT bar: extrapolated, not clamped.
+            p = RemoteInputMapper.clientAreaPoint(
+                CGPoint(x: 50, y: 300), viewSize: content, geometry: geo)
+            harness.expectEqual(p.x, Int32(-773))
+            harness.expectEqual(p.y, Int32(1280))
+            // The fit rect's left/right edges map to the frame's edges.
+            p = RemoteInputMapper.clientAreaPoint(
+                CGPoint(x: 231.25, y: 300), viewSize: content, geometry: geo)
+            harness.expectEqual(p.x, Int32(0))
+            p = RemoteInputMapper.clientAreaPoint(
+                CGPoint(x: 681.25, y: 300), viewSize: content, geometry: geo)
+            harness.expectEqual(p.x, Int32(1920))
+        },
+        .case("mapperClientAreaPointNoBarsNativeScaleUnchanged") {
+            // No bars + native scale: the inverse mapping must be
+            // IDENTICAL to the legacy full-bounds y-flip (the common
+            // case must not regress) — at 100% AND 200% DPI (the DPI
+            // factor cancels: the content view size IS the frame's
+            // logical size).
+            let frame = CGSize(width: 1920, height: 1080)
+            let content100 = CGSize(width: 1920, height: 1080)
+            let fit100 = VideoContentScale.aspectFit(frameSize: frame,
+                                                     contentSize: content100)!
+            let geo100 = InputRenderGeometry(contentFit: fit100,
+                                              frameSize: frame,
+                                              dpiScalePercent: 100)
+            for pt in [CGPoint(x: 10, y: 5), CGPoint(x: 0, y: 0),
+                       CGPoint(x: 1920, y: 1080), CGPoint(x: -5, y: 5)] {
+                let mapped = RemoteInputMapper.clientAreaPoint(
+                    pt, viewSize: content100, geometry: geo100)
+                let legacy = RemoteInputMapper.clientAreaPoint(
+                    pt, viewSize: content100)
+                harness.expectEqual(mapped.x, legacy.x,
+                                    "x unchanged at 100% DPI for \(pt)")
+                harness.expectEqual(mapped.y, legacy.y,
+                                    "y unchanged at 100% DPI for \(pt)")
+            }
+            // 200% DPI: frame 1920x1080 physical = 960x540 logical;
+            // the content view is sized to the LOGICAL size.
+            let content200 = CGSize(width: 960, height: 540)
+            let fit200 = VideoContentScale.aspectFit(frameSize: frame,
+                                                     contentSize: content200)!
+            let geo200 = InputRenderGeometry(contentFit: fit200,
+                                              frameSize: frame,
+                                              dpiScalePercent: 200)
+            for pt in [CGPoint(x: 480, y: 270), CGPoint(x: 100, y: 50),
+                       CGPoint(x: 960, y: 540), CGPoint(x: 0, y: 0)] {
+                let mapped = RemoteInputMapper.clientAreaPoint(
+                    pt, viewSize: content200, geometry: geo200)
+                let legacy = RemoteInputMapper.clientAreaPoint(
+                    pt, viewSize: content200)
+                harness.expectEqual(mapped.x, legacy.x,
+                                    "x unchanged at 200% DPI for \(pt)")
+                harness.expectEqual(mapped.y, legacy.y,
+                                    "y unchanged at 200% DPI for \(pt)")
+            }
+        },
+        .case("mapperClientAreaPointInverseLetterboxResizedNoBars") {
+            // No bars but SCALED (a local resize of the resizable video
+            // window keeps the aspect but changes the content size):
+            // the proportional mapping applies — the legacy full-bounds
+            // mapping was wrong here too (mis-scaled by the fit factor).
+            let content = CGSize(width: 960, height: 540)
+            let frame = CGSize(width: 1920, height: 1080)
+            let fit = VideoContentScale.aspectFit(frameSize: frame,
+                                                  contentSize: content)!
+            let geo = InputRenderGeometry(contentFit: fit,
+                                           frameSize: frame,
+                                           dpiScalePercent: 100)
+            let p = RemoteInputMapper.clientAreaPoint(
+                CGPoint(x: 480, y: 270), viewSize: content, geometry: geo)
+            harness.expectEqual(p.x, Int32(960))
+            harness.expectEqual(p.y, Int32(540),
+                                "the resized view's center = the frame's center")
+        },
+        .case("mapperClientAreaPointInverseLetterboxHighDpiWithBars") {
+            // Bars + 200% DPI: the wire carries LOGICAL client
+            // coordinates (the host multiplies by dpi/100), so the
+            // inverse mapping also divides by the DPI ratio — frame
+            // 2560x1440 physical = 1280x720 logical at 200%.
+            let content = CGSize(width: 1280, height: 800)
+            let frame = CGSize(width: 2560, height: 1440)
+            let fit = VideoContentScale.aspectFit(frameSize: frame,
+                                                  contentSize: content)!
+            let geo = InputRenderGeometry(contentFit: fit,
+                                           frameSize: frame,
+                                           dpiScalePercent: 200)
+            let p = RemoteInputMapper.clientAreaPoint(
+                CGPoint(x: 640, y: 400), viewSize: content, geometry: geo)
+            harness.expectEqual(p.x, Int32(640))
+            harness.expectEqual(p.y, Int32(360),
+                                "center → logical frame center (1280x720 / 2)")
+        },
+        .case("mapperClientAreaPointWithoutRenderStateFallsBackToFullBounds") {
+            // No render state yet (nothing presented): the legacy
+            // full-bounds y-flip — every "empty geometry" flavor.
+            let viewSize = CGSize(width: 100, height: 50)
+            let pt = CGPoint(x: 10, y: 5)
+            let nilGeo = RemoteInputMapper.clientAreaPoint(pt,
+                                                           viewSize: viewSize)
+            harness.expectEqual(nilGeo.x, Int32(10))
+            harness.expectEqual(nilGeo.y, Int32(45))
+            // geometry supplied but no fit (no frame rendered):
+            let frame = CGSize(width: 2560, height: 1440)
+            let noFit = InputRenderGeometry(contentFit: nil,
+                                             frameSize: frame,
+                                             dpiScalePercent: 100)
+            let noFitMapped = RemoteInputMapper.clientAreaPoint(
+                pt, viewSize: viewSize, geometry: noFit)
+            harness.expectEqual(noFitMapped.x, Int32(10))
+            harness.expectEqual(noFitMapped.y, Int32(45))
+            // fit supplied but a zero frame size (not yet usable):
+            let degenerate = InputRenderGeometry(
+                contentFit: VideoContentScale.aspectFit(
+                    frameSize: CGSize(width: 100, height: 50),
+                    contentSize: viewSize),
+                frameSize: .zero, dpiScalePercent: 100)
+            let degenMapped = RemoteInputMapper.clientAreaPoint(
+                pt, viewSize: viewSize, geometry: degenerate)
+            harness.expectEqual(degenMapped.x, Int32(10))
+            harness.expectEqual(degenMapped.y, Int32(45))
+        },
+        .case("mapperMouseInputEventCarriesInverseLetterboxedCoordinates") {
+            // The WIRE event carries the inverse-letterboxed coordinate
+            // (the capture view supplies the surface's render state).
+            let id = WindowFixtures.a
+            let content = CGSize(width: 1280, height: 800)
+            let frame = CGSize(width: 2560, height: 1440)
+            let fit = VideoContentScale.aspectFit(frameSize: frame,
+                                                  contentSize: content)!
+            let geo = InputRenderGeometry(contentFit: fit,
+                                           frameSize: frame,
+                                           dpiScalePercent: 100)
+            let ev = RemoteInputMapper.inputEvent(
+                windowID: id, mouse: .move, button: .unspecified,
+                point: CGPoint(x: 640, y: 400), viewSize: content,
+                geometry: geo)
+            harness.expectEqual(ev.windowID, id)
+            if case .mouse(let m) = ev.input {
+                harness.expectEqual(m.x, Int32(1280))
+                harness.expectEqual(m.y, Int32(720),
+                                    "the wire coordinate is the "
+                                    + "inverse-letterboxed point")
+            } else {
+                try harness.fail("expected a mouse payload")
+            }
+            // Without the render state: the legacy full-bounds mapping.
+            let legacyEv = RemoteInputMapper.inputEvent(
+                windowID: id, mouse: .move, button: .unspecified,
+                point: CGPoint(x: 640, y: 400), viewSize: content)
+            if case .mouse(let m) = legacyEv.input {
+                harness.expectEqual(m.x, Int32(640))
+                harness.expectEqual(m.y, Int32(400))
+            } else {
+                try harness.fail("expected a mouse payload")
+            }
+        },
         .case("mapperAssemblesWindowTargetedInputEvents") {
             let id = WindowFixtures.a
             // Mouse move (button/wheel ignored by the host for moves).

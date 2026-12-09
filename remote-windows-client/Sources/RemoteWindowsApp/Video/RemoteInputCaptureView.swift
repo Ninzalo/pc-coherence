@@ -61,6 +61,13 @@ final class RemoteInputCaptureView: NSView {
     /// input target (local Mac shortcuts behave normally otherwise).
     var shortcutService: ShortcutAdaptationService?
     var shortcutInputDecision: (() -> RemoteInputDecision?)?
+    /// The video surface's CURRENT render geometry (issues #7/#8,
+    /// HI-BOX-CLIENT-INPUT-FPS-FIX): the aspect-fit letterbox fit
+    /// rect + frame size + DPI the mouse coordinates are
+    /// inverse-mapped through (`RemoteInputMapper.clientAreaPoint`).
+    /// Set by `VideoSurfaceView` at init; `nil` = no render state
+    /// known (the mapper falls back to the full-bounds y-flip).
+    var inputGeometryProvider: (() -> InputRenderGeometry)?
     /// A left double-click is emitted as ONE `double_click` whose host
     /// expansion ends in an up — the matching mouseUp is not sent.
     private var suppressNextLeftMouseUp = false
@@ -107,9 +114,13 @@ final class RemoteInputCaptureView: NSView {
                            _ event: NSEvent,
                            wheelDelta: Int32 = 0) {
         let point = convert(event.locationInWindow, from: nil)
+        // Issues #7/#8 (HI-BOX-CLIENT-INPUT-FPS-FIX): the coordinate
+        // is inverse-mapped through the render's CURRENT letterbox fit
+        // rect (the surface's render state, supplied per event).
         onInput?(RemoteInputMapper.inputEvent(
             windowID: windowID, mouse: kind, button: button,
-            point: point, viewSize: bounds.size, wheelDelta: wheelDelta))
+            point: point, viewSize: bounds.size,
+            geometry: inputGeometryProvider?(), wheelDelta: wheelDelta))
     }
 
     override func mouseMoved(with event: NSEvent) {

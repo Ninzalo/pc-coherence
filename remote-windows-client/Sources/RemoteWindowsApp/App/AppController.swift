@@ -1985,6 +1985,9 @@ final class AppController: NSObject, NSWindowDelegate,
             // Re-announce of a known window: update the existing
             // NSWindow IN PLACE (idempotent upsert — no duplicate).
             surface.update(title: title, frame: windowFrame(for: incoming))
+            // Issues #7/#8 (HI-BOX-CLIENT-INPUT-FPS-FIX): keep the
+            // input inverse-mapping's DPI in sync with the record.
+            surface.dpiScalePercent = incoming.dpiScalePercent
             if needsCipherRegistration {
                 // Capture surface changed: fresh decode session (the
                 // Host's recreation starts with a new in-band
@@ -1996,6 +1999,11 @@ final class AppController: NSObject, NSWindowDelegate,
             let surface = VideoSurfaceView(windowID: announce.windowID,
                                            title: title,
                                            frame: windowFrame(for: incoming))
+            // Issues #7/#8 (HI-BOX-CLIENT-INPUT-FPS-FIX): the surface
+            // inverse-maps captured mouse coordinates through its
+            // aspect-fit letterbox rect; the DPI scales physical frame
+            // px → logical wire coordinates.
+            surface.dpiScalePercent = incoming.dpiScalePercent
             // Input capture (task RW-C-008): mouse/key events on this
             // NSWindow are routed (through the plan's modality
             // decision) as input_event to THIS window_id. The window's
@@ -2077,6 +2085,9 @@ final class AppController: NSObject, NSWindowDelegate,
         let title = record.title.isEmpty
             ? L10n.t("video.window.fallbackTitle") : record.title
         surface.update(title: title, frame: windowFrame(for: record))
+        // Issues #7/#8 (HI-BOX-CLIENT-INPUT-FPS-FIX): the update may
+        // carry a new DPI — keep the input inverse-mapping in sync.
+        surface.dpiScalePercent = record.dpiScalePercent
         applyPresentationPlan()
     }
 

@@ -32,6 +32,42 @@ import CoreGraphics
 ///   host never re-injects it).
 /// - `nil` VK = no Windows counterpart (Fn, dead keys, untranslatable)
 ///   — the caller sends nothing for that event.
+
+/// The render state the input inverse-mapping needs (task
+/// HI-BOX-CLIENT-INPUT-FPS-FIX, issues #7/#8): the renderer's
+/// CURRENT aspect-fit letterbox fit rect, the frame it was computed
+/// for, and the window's effective DPI. The video surface supplies
+/// it to the capture view at event time
+/// (`VideoSurfaceView.currentInputGeometry`).
+public struct InputRenderGeometry: Equatable {
+    /// The renderer's CURRENT fit (`VideoContentScale.aspectFit` of
+    /// the last presented frame into the content size) — the SAME
+    /// rect the frame is drawn into (content points, bottom-left
+    /// origin). `nil` = no frame presented yet (the mapper falls
+    /// back to the full-bounds mapping).
+    public let contentFit: ContentFit?
+    /// The last presented frame's size (physical px) — the space the
+    /// fit rect scales out of; the wire's LOGICAL coordinates are
+    /// derived from it together with `dpiScalePercent`.
+    public let frameSize: CGSize
+    /// The window's effective DPI in percent (the host window record's
+    /// `dpiScalePercent`); 0 = unknown → treated as 100.
+    public let dpiScalePercent: UInt32
+
+    public init(contentFit: ContentFit?, frameSize: CGSize,
+                dpiScalePercent: UInt32) {
+        self.contentFit = contentFit
+        self.frameSize = frameSize
+        self.dpiScalePercent = dpiScalePercent
+    }
+
+    /// No render state known (nothing presented yet): the mapper
+    /// falls back to the full-bounds mapping.
+    public static let empty = InputRenderGeometry(contentFit: nil,
+                                                   frameSize: .zero,
+                                                   dpiScalePercent: 0)
+}
+
 public enum RemoteInputMapper {
 
     // MARK: Side-specific modifier VKs (WINUSER.H)
@@ -90,30 +126,72 @@ public enum RemoteInputMapper {
 
     /// A captured point in the view's coordinate system (NOT flipped:
     /// bottom-left origin, points) → integer CLIENT-area coordinates
-    /// with TOP-LEFT origin for the wire. Only the y axis is flipped
-    /// (the view bounds ARE the captured surface); the point is
-    /// rounded, and out-of-bounds values are preserved (drag may leave
-    /// the window — the host does not clamp to the client area).
+    /// with TOP-LEFT origin for the wire.
+    ///
+    /// WITH render state (`geometry` — the renderer's CURRENT
+    /// aspect-fit letterbox fit, issues #7/#8), the point is
+    /// INVERSE-mapped through the SAME fit rect the frame is drawn
+    /// into: the wire coordinate is the point's position within the
+    /// fitted frame, converted to LOGICAL client coordinates (the
+    /// frame is physical px; the host multiplies by
+    /// `dpiScalePercent / 100` — `input_router.cpp` `mapPoint`). The
+    /// y axis is flipped in frame space (AppKit bottom-left → wire
+    /// top-left). Points inside a letterbox bar extrapolate outside
+    /// the client area — preserved, NOT clamped (the existing
+    /// no-clamp contract; the host does not clamp).
+    ///
+    /// WITHOUT render state (nothing presented yet — or a degenerate
+    /// fit/frame size), the legacy full-bounds mapping applies: only
+    /// the y axis is flipped (the view bounds ARE the captured
+    /// surface) and the point is rounded. Out-of-bounds values are
+    /// preserved in both paths (a drag may leave the window — the
+    /// host maps them to a screen point outside it).
     public static func clientAreaPoint(_ point: CGPoint,
-                                       viewSize: CGSize) -> (x: Int32, y: Int32) {
-        (Int32(point.x.rounded()),
-         Int32((viewSize.height - point.y).rounded()))
+                                       viewSize: CGSize,
+                                       geometry: InputRenderGeometry? = nil) -> (x: Int32, y: Int32) {
+        guard let g = geometry, let fit = g.contentFit,
+              fit.scaleFactor > 0,
+              g.frameSize.width > 0, g.frameSize.height > 0 else {
+            // No usable render state (nothing presented yet): the
+            // legacy full-bounds mapping.
+            return (Int32(point.x.rounded()),
+                    Int32((viewSize.height - point.y).rounded()))
+        }
+        // The fit rect is in content POINTS against the frame's
+        // PHYSICAL pixels; the wire carries LOGICAL client coordinates
+        // (the host multiplies by dpi/100 — input_router.cpp mapPoint).
+        let dpiRatio: CGFloat = g.dpiScalePercent == 0
+            ? 1.0 : CGFloat(g.dpiScalePercent) / 100.0
+        // View point → frame physical px (the fit rect's own space).
+        let frameX = (point.x - fit.fitRect.minX) / fit.scaleFactor
+        let frameY = (point.y - fit.fitRect.minY) / fit.scaleFactor
+        // Frame physical px → wire logical client coordinates, y-flipped
+        // (AppKit bottom-left → wire top-left). Points in a letterbox
+        // bar extrapolate outside the client area — preserved, NOT
+        // clamped (the existing no-clamp contract; the host does not
+        // clamp to the client area either).
+        let logicalX = frameX / dpiRatio
+        let logicalY = (g.frameSize.height - frameY) / dpiRatio
+        return (Int32(logicalX.rounded()), Int32(logicalY.rounded()))
     }
 
     // MARK: InputEvent assembly
 
     /// Assemble the wire `InputEvent` for a captured mouse event.
     /// `point` is in the capture view's coordinates (bottom-left
-    /// origin); `button`/`wheelDelta` are ignored by the host for
-    /// kinds that do not use them (move/wheel carry `.unspecified` /
-    /// line delta respectively).
+    /// origin); `geometry` is the surface's CURRENT render state
+    /// (issues #7/#8 — the letterbox inverse mapping; `nil`/empty =
+    /// the legacy full-bounds mapping); `button`/`wheelDelta` are
+    /// ignored by the host for kinds that do not use them (move/wheel
+    /// carry `.unspecified` / line delta respectively).
     public static func inputEvent(windowID: String,
                                   mouse kind: RWMouseKind,
                                   button: RWMouseButton = .unspecified,
                                   point: CGPoint,
                                   viewSize: CGSize,
+                                  geometry: InputRenderGeometry? = nil,
                                   wheelDelta: Int32 = 0) -> InputEvent {
-        let p = clientAreaPoint(point, viewSize: viewSize)
+        let p = clientAreaPoint(point, viewSize: viewSize, geometry: geometry)
         return InputEvent(windowID: windowID, input: .mouse(
             MouseInput(kind: kind, button: button, x: p.x, y: p.y,
                        wheelDelta: wheelDelta)))
