@@ -19,10 +19,12 @@ import Foundation
 ///   shape (NO request_id — the host's kind table carries no flag; the
 ///   per-connection sequence IS carried);
 /// - AUTOMATIC POLICY: sustained-degrade lowers (bounded step
-///   max(1, target/4)), sustained (longer) recover raises (fixed 5),
-///   HYSTERESIS (a single-frame blip never acts), [floor 5, cap 240]
-///   (at a bound = no-op), the policy NEVER pauses/un-pauses, the user
-///   override pauses it until re-enabled + manual mode disables it;
+///   max(1, target/4)), sustained (longer) recover raises (fixed 5 —
+///   gated on ACTUAL FLOW + clamped to the achieved rate + margin,
+///   issue #2), HYSTERESIS (a single-frame blip never acts), [floor 5,
+///   cap 240] (at a bound = no-op), the policy NEVER pauses/un-pauses,
+///   the user override pauses it until re-enabled + manual mode
+///   disables it;
 /// - READOUT: stream_status.actual_fps (the MEASURED emitted rate —
 ///   shown, never the target) + state + error code, the client's
 ///   decode FPS / queue depth / arrival→display latency
@@ -365,6 +367,98 @@ enum FrameRateControlSuite {
             _ = model.applyMetrics(windowID: w1, sample: neutral)
             harness.expectEqual(model.targetFps(for: w1), 35,
                                 "an interrupted streak does not raise")
+        },
+
+        // MARK: The automatic policy — recovery requires ACTUAL FLOW
+        // (issue #2, HI-BOX-CLIENT-INPUT-FPS-FIX)
+
+        .case("policyRecoverRequiresActualFlowStaticWindowNeverRamps") {
+            // Issue #2: recovery was decided on queue/latency ALONE —
+            // a STATIC window (decodeFps 0, the host emits nothing)
+            // keeps the pipeline's LAST latency sample (stale-low), so
+            // the "good" test stayed true forever and the target walked
+            // toward the 240 cap against a dead stream. Recovery now
+            // requires ACTUAL FLOW: decodeFps > 0 OR the host's
+            // measured rate > 0.
+            let s = FakeSession.make()
+            try paired(s)
+            let model = FrameRateControlModel(client: s.client)
+            _ = model.registerWindow(w1)   // default target 60
+            let afterReg = frameRateRequestCount(s)
+            // The static signature: nothing decoded (decodeFps 0),
+            // empty queue, the LAST latency sample retained (40 ms).
+            let stale = FrameRateMetricsSample(decodeFps: 0,
+                                               queueDepth: 0,
+                                               latencyMs: 40)
+            for i in 1...60 {
+                harness.expectEqual(
+                    model.applyMetrics(windowID: w1, sample: stale),
+                    FrameRateControlModel.PolicyOutcome.unchanged,
+                    "static window: no recover raise at sample \(i)")
+            }
+            harness.expectEqual(model.targetFps(for: w1), 60,
+                                "a static window (decodeFps 0) never "
+                                + "ramps the target")
+            harness.expectEqual(frameRateRequestCount(s), afterReg,
+                                "no frame_rate_request while the "
+                                + "stream is dead")
+            // The host explicitly reporting 0 fps = the same dead
+            // stream (hostMeasuredFps 0 is not flow either).
+            _ = model.registerWindow(w2)
+            model.applyStreamStatus(StreamStatus(windowID: w2,
+                                                 state: .running,
+                                                 actualFps: 0))
+            for _ in 1...30 {
+                _ = model.applyMetrics(windowID: w2, sample: stale)
+            }
+            harness.expectEqual(model.targetFps(for: w2), 60,
+                                "hostMeasuredFps 0 + decodeFps 0 = "
+                                + "no flow -> no ramp")
+        },
+
+        .case("policyRecoverClampsTargetToAchievedRateDamageLimitedHost") {
+            // Issue #2: a DAMAGE-LIMITED host (~45 fps delivered —
+            // stream_status.actual_fps 45, the client decodes ~45)
+            // with healthy queue/latency used to walk the target to
+            // 100+ (ultimately the 240 cap) — a meaningless readout
+            // against a pacer that can never deliver more. Each raise
+            // is now clamped to the best MEASURED rate + margin:
+            // max(decodeFps, hostMeasuredFps) * 1.2 + 10 = 64 for
+            // 45 fps.
+            let s = FakeSession.make()
+            try paired(s)
+            let model = FrameRateControlModel(client: s.client)
+            _ = model.registerWindow(w1)   // default target 60
+            let afterReg = frameRateRequestCount(s)
+            model.applyStreamStatus(StreamStatus(windowID: w1,
+                                                 state: .running,
+                                                 actualFps: 45))
+            let damageLimited = FrameRateMetricsSample(decodeFps: 45,
+                                                       queueDepth: 1,
+                                                       latencyMs: 40)
+            for i in 1...14 {
+                harness.expectEqual(
+                    model.applyMetrics(windowID: w1, sample: damageLimited),
+                    FrameRateControlModel.PolicyOutcome.unchanged,
+                    "sample \(i) of 15: no raise yet")
+            }
+            harness.expectEqual(
+                model.applyMetrics(windowID: w1, sample: damageLimited),
+                FrameRateControlModel.PolicyOutcome.raised(from: 60, to: 64),
+                "the raise is clamped to the achieved-rate ceiling "
+                + "(45 * 1.2 + 10 = 64)")
+            for _ in 1...105 {
+                harness.expectEqual(
+                    model.applyMetrics(windowID: w1, sample: damageLimited),
+                    FrameRateControlModel.PolicyOutcome.unchanged,
+                    "the ceiling holds the target (no runaway to the "
+                    + "240 cap)")
+            }
+            harness.expectEqual(model.targetFps(for: w1), 64,
+                                "the target stays clamped near the "
+                                + "achieved rate")
+            harness.expectEqual(frameRateRequestCount(s), afterReg + 1,
+                                "exactly ONE request: the clamped raise")
         },
 
         // MARK: The [floor, cap] bounds

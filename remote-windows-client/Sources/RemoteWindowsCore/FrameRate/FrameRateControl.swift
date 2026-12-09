@@ -40,8 +40,9 @@ import Foundation
 ///   `applyMetrics` at 1 Hz; the sample is the unit of hysteresis):
 ///   the QUEUE DEPTH (decoded frames buffered before display) + the
 ///   ARRIVAL→DISPLAY LATENCY (ms, the latest measured; the client's
-///   decode FPS is part of the sample for the readout but the decision
-///   is queue + latency).
+///   decode FPS is part of the sample for the readout AND the
+///   recovery flow gate — issue #2; the DEGRADE decision is queue +
+///   latency).
 /// * DEGRADE (lower the target — reduce load): the queue depth is at or
 ///   above `degradeQueueThreshold` (8 buffered frames) OR the latency is
 ///   at or above `degradeLatencyThresholdMs` (250 ms — roughly 8 frames
@@ -57,6 +58,16 @@ import Foundation
 ///   `recoverSustainSamples` (15) consecutive samples — recovery is
 ///   3× slower than degradation, so a brief good stretch cannot undo a
 ///   degrade (no oscillation).
+///   RECOVERY REQUIRES ACTUAL FLOW (issue #2, HI-BOX-CLIENT-INPUT-
+///   FPS-FIX): the client's decode FPS or the host's measured rate
+///   (stream_status.actual_fps) must be > 0 — a static/stalled window
+///   RETAINS its last latency sample (stale-low), which alone would
+///   look "good" forever and ramp the target against a dead stream;
+///   with no flow the sample is treated as no-data (the recover streak
+///   restarts). AND each raise is clamped to the best MEASURED rate +
+///   margin (`recoverMeasuredMarginFactor` × `recoverMeasuredMargin-
+///   Fps`) — the target stays clamped NEAR THE ACHIEVED RATE instead
+///   of running away to the cap against a damage-limited pacer.
 /// * STEP (bounded): a degrade lowers by `max(1, target / 4)` (a
 ///   quarter of the current target, minimum 1 fps — bounded per move,
 ///   never to zero in one step); a recover raises by a fixed
@@ -101,6 +112,15 @@ public enum FrameRateConstants {
     /// The fixed raise step (fps) — slower than the bounded degrade
     /// step (asymmetric anti-oscillation).
     public static let raiseStepFps: UInt32 = 5
+    // Achieved-rate recovery clamp (issue #2, HI-BOX-CLIENT-INPUT-
+    // FPS-FIX): a recover raise never lifts the target above the best
+    // MEASURED rate (the client's decode FPS or the host's
+    // stream_status.actual_fps) times `recoverMeasuredMarginFactor`,
+    // plus `recoverMeasuredMarginFps` — the target stays clamped NEAR
+    // THE ACHIEVED RATE instead of running away to the cap against a
+    // damage-limited pacer.
+    public static let recoverMeasuredMarginFactor: Double = 1.2
+    public static let recoverMeasuredMarginFps: Double = 10
 }
 
 // MARK: - Metrics sample (policy input)
@@ -110,7 +130,9 @@ public enum FrameRateConstants {
 /// pipeline's `VideoPipeline.frameMetrics()`).
 public struct FrameRateMetricsSample: Equatable {
     /// The client's own decode FPS (frames decoded per second, rolling
-    /// window) — readout data; the decision is queue + latency.
+    /// window) — readout data AND the recovery flow gate (issue #2:
+    /// recovery requires actual flow; 0 = nothing decoded in the
+    /// rolling window = the latency sample is stale).
     public var decodeFps: Double
     /// The QUEUE DEPTH: decoded frames buffered before display.
     public var queueDepth: Int
@@ -450,11 +472,14 @@ public final class FrameRateControlModel {
     /// the documented heuristic (see `FrameRateConstants`): a
     /// SUSTAINED degrade condition lowers the target by the bounded
     /// step `max(1, target/4)`; a SUSTAINED (longer) recover condition
-    /// raises it by the fixed `raiseStepFps`; the target is confined
-    /// to [autoFloorFps, autoCapFps] (the policy never pauses). Each
-    /// adjustment sends ONE fire-and-forget `frame_rate_request`.
-    /// Returns the outcome (the UI/tests observe it; the send is a
-    /// side effect only when the target actually moved).
+    /// raises it by the fixed `raiseStepFps` — recovery additionally
+    /// requires ACTUAL FLOW (decode FPS or the host's measured rate >
+    /// 0; issue #2) and each raise is clamped to the achieved rate +
+    /// margin; the target is confined to [autoFloorFps, autoCapFps]
+    /// (the policy never pauses). Each adjustment sends ONE
+    /// fire-and-forget `frame_rate_request`. Returns the outcome (the
+    /// UI/tests observe it; the send is a side effect only when the
+    /// target actually moved).
     @discardableResult
     public func applyMetrics(windowID: String,
                              sample: FrameRateMetricsSample) -> PolicyOutcome {
@@ -483,6 +508,18 @@ public final class FrameRateControlModel {
             && (sample.latencyMs.map {
                 $0 <= FrameRateConstants.recoverLatencyThresholdMs } ?? false)
 
+        // ACTUAL-FLOW GATE (issue #2, HI-BOX-CLIENT-INPUT-FPS-FIX):
+        // recovery additionally requires ACTUAL FLOW — the client's
+        // decode rate or the host's measured rate > 0. decodeFps == 0
+        // means nothing was decoded in the rolling window, so the
+        // sample's latency is STALE (the pipeline retains the last
+        // presented frame's latency): a static/stalled window would
+        // otherwise look "good" forever (empty queue + stale-low
+        // latency) and ramp the target against a dead stream. No flow
+        // → the sample is no-data for recovery (the streak restarts).
+        let hostMeasured = w.hostMeasuredFps ?? 0
+        let hasFlow = sample.decodeFps > 0 || hostMeasured > 0
+
         var outcome: PolicyOutcome = .unchanged
         var newTarget: UInt32?
 
@@ -502,22 +539,41 @@ public final class FrameRateControlModel {
                 w.degradeStreak = 0
                 w.recoverStreak = 0
             }
-        } else if good {
+        } else if good, hasFlow {
             // Sustain the recover (3× longer than the degrade —
             // asymmetric anti-oscillation).
             w.degradeStreak = 0
             w.recoverStreak += 1
             if w.recoverStreak >= FrameRateConstants.recoverSustainSamples,
                target < FrameRateConstants.autoCapFps {
-                newTarget = min(FrameRateConstants.autoCapFps,
-                                target + FrameRateConstants.raiseStepFps)
-                outcome = .raised(from: target, to: newTarget!)
-                w.degradeStreak = 0
-                w.recoverStreak = 0
+                // ACHIEVED-RATE CLAMP (issue #2): a raise never lifts
+                // the target above the best MEASURED rate (the client's
+                // decode rate or the host's measured rate) + margin —
+                // the target stays clamped NEAR THE ACHIEVED RATE
+                // instead of running away to the cap against a
+                // damage-limited pacer. At/below the clamp the raise is
+                // a no-op (the same bound semantics as the cap: no
+                // repeated sends, the streak persists).
+                let measured = max(sample.decodeFps, hostMeasured)
+                let ceiling = measured
+                    * FrameRateConstants.recoverMeasuredMarginFactor
+                    + FrameRateConstants.recoverMeasuredMarginFps
+                let stepped = Double(target)
+                    + Double(FrameRateConstants.raiseStepFps)
+                let capped = min(min(Double(FrameRateConstants.autoCapFps),
+                                      stepped), ceiling)
+                if capped > Double(target) {
+                    newTarget = UInt32(capped.rounded(.down))
+                    outcome = .raised(from: target, to: newTarget!)
+                    w.degradeStreak = 0
+                    w.recoverStreak = 0
+                }
             }
         } else {
-            // Neither band: the condition is not sustained in either
-            // direction — both streaks restart.
+            // Neither band (or good metrics with NO flow — issue #2:
+            // a static/stalled window whose latency sample is stale):
+            // the condition is not sustainably good — both streaks
+            // restart.
             w.degradeStreak = 0
             w.recoverStreak = 0
         }
