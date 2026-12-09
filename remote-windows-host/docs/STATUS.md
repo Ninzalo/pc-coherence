@@ -10,7 +10,124 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory). Read it before touching the no-video path.
 
-## HI-BOX-WEDGE-ENCODER-FIX (encoder-stall watchdog + bounded capture teardown) — LOCAL / UNMERGED @ 99581aa (2026-12-09)
+## HI-BOX-WEDGE-ENCODER-FIX (encoder-stall watchdog + bounded capture teardown) — MERGED (FF) @ 028b3f9d44683def8ead6fe08cd2e2d891b4cad0 (2026-12-09)
+
+**MERGED (FF) to main @ `028b3f9d44683def8ead6fe08cd2e2d891b4cad0`**
+(HI-BOX-WEDGE-ENCODER-FIX integration — INTEGRATION, 2026-12-09):
+main fast-forwarded from `3bbe0aefcfe8ede0a796659933a8897e8355d301`
+(== origin/main pre-merge; merge-base == pre-merge main, zero conflicts,
+linear FF) to `028b3f9d44683def8ead6fe08cd2e2d891b4cad0` (== branch head
+== origin/agent/H-FOUND/HI-BOX-WEDGE-AND-ENCODER-FIX) — exact: 2 commits
+(`99581aa79c15db3d25330227bcc71a35920e3236` fix(capture) encoder-stall
+watchdog + bounded teardown, `028b3f9d44683def8ead6fe08cd2e2d891b4cad0`
+docs(host) the LOCAL entry below), HOST tree only, 5 files +930/−17:
+core/capture_encoder.hpp (+12), core/capture_session_manager.cpp (+369),
+core/capture_session_manager.hpp (+69/−17), docs/STATUS.md,
+tests/capture_pipeline_test.cpp (+483) — zero client-tree/protocol/
+Win32-layer edits. The LOCAL entry below is CONVERGED by this record: its
+"LOCAL / UNMERGED" marker is SUPERSEDED; its root-cause analysis stands.
+
+**Independent re-verification (integrator, at the exact head `028b3f9`).**
+Mac host ctest RE-RUN at the tip: **414/414 passed, exit 0** (24.36 s;
+baseline 410 + 4 new). Windows runner at this exact tip was run by the fix
+child (build_ok; ctest_exit=0 / tests_ok; 468 tests, 0 failures; all 4 new
+tests [OK]) — the integrator did NOT re-run the runner (no specific doubt
+the Mac-side review could not resolve; the live host+client session was
+left untouched, PC checkout untouched). Protocol contract byte-identical:
+sha256 `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+in BOTH trees; `git diff --name-only` confirms no protocol/client paths
+touched. Secret scan of the diff: clean. All cited SHAs sweep-verified to
+resolve (`git rev-parse --verify <sha>^{commit}`). Ownership adjudication
+(file-level history convention): `core/capture_session_manager.*` file
+history is the media-pipeline fix lineage (V6 delivery, bounded idle pump,
+FLAKE-CAP) inside the H-FOUND-assigned `core/` — file-level ownership
+wins per the directory-table convention; recorded here, AGENTS.md NOT
+edited (out of integration scope).
+
+**Wedge-residual verdict: MERGE — #1 is adequately eliminated for the
+evidenced P0 vector; the unbounded WGC-internal joins are a DISTINCT,
+unevidenced residual class, recorded as follow-up #1 below.**
+
+Scanner call-path trace (code evidence): the window scanner/hook thread
+reaches capture teardown via Win32WindowSource → ProductionWindowSink::
+onWindowEvent/onScan (app/AppController.cpp:353-358) →
+handleNotifications → processNotification → capture_mgr->
+onRegistryNotification (AppController.cpp:374) → unshareWindow
+(core/capture_session_manager.cpp:848) or startSession/recreate. The
+fixer's claim VERIFIED: every adapter stop/start call runs OUTSIDE
+`impl_->mu` — unshareWindow `source.stopSurface` (:368, manager-lock scope
+ends :364), startSession `source.stopSurface` (:531) /
+`source.startSurface` (:775), pause-stop (:972), resume-start (:1019).
+The WGC frame handler takes `frame_mu` (win32/capture/
+WgcCaptureSource.cpp:473) and holds it across the D3D11 copy +
+`consumer->onCapturedFrame` (:583); `onCapturedFrame` takes the manager
+`impl_->mu` (capture_session_manager.cpp:1085-1098); surface-worker
+teardown waits on `frame_mu` (WgcCaptureSource.cpp:739). The AB-BA
+inversion variant is therefore STRUCTURALLY PREVENTED: the scanner thread
+never holds `impl_->mu` while blocked in an adapter join, so the frame
+handler can always acquire `impl_->mu`, finish, and release `frame_mu`.
+RESIDUAL (fixer-flagged, integrator-confirmed): the WGC-internal joins
+remain UNBOUNDED — `stopSurface` `victim->worker.join()`
+(WgcCaptureSource.cpp:892), `startSurface` retired/timeout/failure joins
+(:847, :858, :870). A WGC frame handler stuck for a NON-lock reason (e.g.
+blocked in a D3D11/WinRT driver call while holding `frame_mu`) would still
+block the scanner thread through those joins. Assessment: this is a
+DISTINCT class from the evidenced Dec-8/09 wedge (the manager worker
+stuck inside a hard-stalled MFT call — measured live, recurred twice),
+which IS eliminated at the root (bounded join + detach + bounded-leak +
+`worker_join_timeout_leaked` event; capture_session_manager.cpp:226-250,
+worker_exited handshake :747-751; pinned by
+StuckWorkerTeardownIsBoundedAndLeaks). No incident history exists for a
+WGC frame handler hanging on a driver call (the documented GPU-degradation
+class on this PC manifests as RETURNED HRESULT failures — 0x887A0005 /
+0x887A0020 — which the handler catches at WgcCaptureSource.cpp:584-600;
+TDR bounds true GPU hangs to seconds), and the #3 SourceClosed debounce
+reduces the churn that drives repeated stop/start calls. Hence MERGE with
+the WGC-join bounding recorded as an explicit follow-up.
+
+**Heartbeat-omission assessment: ACCEPTED.** The bounded join removes the
+evidenced dead-scanner mode at the root, and observability is now
+event-driven: a wedge emits `worker_join_timeout_leaked` through the
+established error channel (ResumeFailureSink → WARN capture.encoded_error
+in host.log, AppController.cpp:775-782) BEFORE downstream corruption. The
+periodic scanner-alive heartbeat is defense-in-depth observability, not a
+fix; recorded as optional follow-up #2.
+
+**Review findings (non-blocking, recorded for follow-up):**
+1. `onEncoderRecovered` (core/capture_encoder.hpp:130, default no-op;
+   fired at capture_session_manager.cpp:1310) is NOT overridden by the
+   production app-layer sink chain — ResumeFailureSink (AppController.cpp:
+   752) forwards only the hooks it overrides, so the recovery event
+   currently reaches the default no-op and is NOT logged in production
+   (the test EncodedSink DOES override it, so the tests cover it). The
+   stall/exhausted/leaked events DO ride `onEncoderError`, which IS
+   logged. Additive + harmless by design; the app-layer log line named in
+   the header comment ("the app layer logs the INFO event
+   capture.encoder_recovered") is not yet wired — follow-up #3.
+2. Sustained-delivery regression (`RWH_SUSTAINED_DELIVERY=1`) at the
+   merged head was NOT run by the integrator (live session; PC untouched)
+   — carried as follow-up #4. The watchdog adds only a few atomic loads +
+   an early-out per worker iteration in a healthy stream (checkEncoderStall
+   early-outs on `fed == 0 || fed <= delivered`), expected zero throughput
+   impact.
+
+**Follow-ups recorded (explicit):**
+1. Bound the WGC-internal joins — `WgcCaptureSource.cpp` stopSurface
+   (:892) + startSurface retired/timeout/failure joins (:847, :858, :870)
+   — with leak-on-timeout (the manager's bounded-leak model), OR move the
+   whole capture teardown (stopSurface/startSurface/joinAndRelease) to a
+   dedicated teardown worker thread so the scanner thread never blocks on
+   ANY join. (Residual wedge vector; highest-risk Win32 layer — COM/D3D12
+   crash history — warrants its own focused task + runner verification.)
+2. Optional periodic scanner-alive heartbeat (defense-in-depth
+   observability for any residual freeze mode).
+3. Wire `onEncoderRecovered` in the app-layer sink chain (ResumeFailureSink
+   override → INFO capture.encoder_recovered) so the recovery event reaches
+   host.log (currently default no-op in production; test sink covers it).
+4. Windows runner sustained-delivery regression (`RWH_SUSTAINED_DELIVERY=1`)
+   at the merged head.
+
+## HI-BOX-WEDGE-ENCODER-FIX (encoder-stall watchdog + bounded capture teardown) — LOCAL / UNMERGED @ 99581aa (2026-12-09) — SUPERSEDED by the MERGED record above
 
 **LOCAL / UNMERGED** — branch `agent/H-FOUND/HI-BOX-WEDGE-AND-ENCODER-FIX`, base `3bbe0ae` (== origin/main at branch time), head `99581aa`. A separate INTEGRATION child reviews + FF-merges + supersedes this LOCAL marker with the MERGED record. Two intertwined host-side capture-lifecycle defects (the Dec-8/09 live wedge recurrences), both fixed in the PORTABLE capture-session manager — no Win32-layer change, no protocol change, no client-tree change.
 
