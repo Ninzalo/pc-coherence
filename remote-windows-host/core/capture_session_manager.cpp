@@ -63,6 +63,27 @@ struct CaptureSessionManager::Session {
   // encoder's inner state — a data race, UAF/double-free class).
   std::atomic<bool> keyframe_pending{false};
   bool worker_joined = false;  // guarded by the manager mutex
+  // HI-BOX-WEDGE-ENCODER-FIX (#1): the worker sets this as its LAST
+  // act (under worker_mu, with the cv notify) so a teardown caller can
+  // wait for the exit with a BOUND instead of an unbounded join().
+  // Guarded by worker_mu (written under it, read by the joiner's
+  // cv-wait predicate).
+  bool worker_exited = false;
+  // HI-BOX-WEDGE-ENCODER-FIX (#3): mid-stream encoder-stall watchdog
+  // state. enc_fed / enc_delivered / enc_last_output_us are touched
+  // from the encoder's sink callbacks (worker thread by contract, but
+  // atomic for seam safety); last_feed_us / last_stall_fire_us /
+  // stall_recycles are WORKER-THREAD ONLY (the watchdog fires on the
+  // worker — the sole encoder thread). Reset per encoder generation
+  // (startSession), never across a leak.
+  std::atomic<uint64_t> enc_fed{0};
+  std::atomic<uint64_t> enc_delivered{0};
+  std::atomic<uint64_t> enc_last_output_us{0};
+  std::atomic<uint64_t> enc_first_feed_us{0};
+  std::atomic<bool> stall_reported{false};
+  uint64_t last_feed_us = 0;
+  uint64_t last_stall_fire_us = 0;
+  std::vector<uint64_t> stall_recycles;  // watchdog-recycle timestamps
   std::atomic<bool> fps_active{false};
   FpsGate fps_gate;  // guarded by worker_mu; the worker is its only user
   uint32_t recreate_attempts = 0;  // guarded by the manager mutex
@@ -103,6 +124,17 @@ struct CaptureSessionManager::Impl {
   // concurrent stops of the same session never double-join.
   std::mutex teardown_mu;
   std::map<std::string, std::unique_ptr<Session>> sessions;
+  // HI-BOX-WEDGE-ENCODER-FIX (#1): bounded-leak holder for sessions
+  // whose worker never exited (stuck inside a hard-stalled MFT call —
+  // the encoder_wedged_leaked class). The holder is INTENTIONALLY
+  // LEAKED (heap-allocated on first use, never destroyed): the stuck
+  // worker thread still references its Session AND its encoder, and
+  // destroying either under a live encoder call is exactly the
+  // 0xc0000005 / heap-corruption class this codebase avoids (the same
+  // bounded-leak model as the wedged MFT itself, PacedMfH264Encoder).
+  // Bounded accounting: one entry per wedge event; the session is
+  // unreachable afterwards (a later share starts a fresh one).
+  std::vector<std::unique_ptr<Session>>* leaked_sessions = nullptr;
 };
 
 // ------------------------------------------------------------- lifecycle
@@ -166,15 +198,73 @@ void CaptureSessionManager::stopSessionLocked(Session& s,
   }
 }
 
-// Join the worker and release the encoder. teardown_mu held; the
-// manager lock is NOT held (the worker's last callbacks take it).
-void CaptureSessionManager::joinAndRelease(Session& s) {
-  if (s.worker.joinable() && !s.worker_joined) s.worker.join();
+// HI-BOX-WEDGE-ENCODER-FIX (#1): TIME-BOUNDED replacement for the
+// unbounded `worker.join()` teardown. teardown_mu held; the manager
+// lock is NOT held (the worker's last callbacks take it).
+//
+// WHY: the worker can be stuck FOREVER inside a hard-stalled MFT call
+// (the encoder_wedged_leaked class — input accepted, no output, no
+// MEError; measured live 2026-12-08/09). The old code joined
+// unbounded on the CALLING thread — in production that is the window
+// scanner/hook thread (registry notification -> onRegistryNotification
+// -> unshareWindow/recreate) — freezing the whole window pipeline: no
+// further window.announced/update/remove, registry stale, media
+// pipeline silent while the process kept serving (recurred twice on
+// Dec 8). The worker now sets worker_exited as its last act (under
+// worker_mu with the cv notify — the same lost-wakeup discipline as
+// notifyWorker); the joiner waits for that flag with a BOUND.
+//
+// On timeout the worker is STUCK: the thread is DETACHED (never joined
+// again) and the encoder is NOT touched — the stuck worker may be
+// inside it, and touching a used MFT from another thread is the
+// 0xc0000005 / heap-corruption class this codebase avoids. The caller
+// must then LEAK the session (leakSessionEntry: bounded-leak model,
+// the same class as the wedged MFT itself). Returns false.
+//
+// On timely exit the old behavior is preserved exactly: join (returns
+// promptly — the flag is the worker's last act) + encoder stop/release.
+bool CaptureSessionManager::joinAndRelease(Session& s) {
+  if (s.worker.joinable() && !s.worker_joined) {
+    const uint64_t timeout_ms = impl_->config.worker_join_timeout_ms;
+    bool exited = true;
+    if (timeout_ms > 0) {
+      std::unique_lock<std::mutex> lk(s.worker_mu);
+      exited = s.worker_cv.wait_for(
+          lk, std::chrono::milliseconds(timeout_ms),
+          [&s] { return s.worker_exited; });
+    }
+    if (!exited) {
+      // STUCK worker: detach + skip the encoder release (see above).
+      s.worker.detach();
+      s.worker_joined = true;  // never joined; never will be
+      return false;
+    }
+    s.worker.join();
+  }
   s.worker_joined = true;
   if (s.encoder) {
     s.encoder->stop();
     s.encoder.reset();
   }
+  return true;
+}
+
+// HI-BOX-WEDGE-ENCODER-FIX (#1): move the map entry for `window_id`
+// into the never-destroyed holder (bounded-leak model). Call AFTER
+// joinAndRelease returned false (the worker is detached; the encoder
+// is untouched — the stuck worker may be inside it). The session is
+// unreachable afterwards: a later share/recreate of the same window
+// starts a FRESH session (the stale entry is gone from the map).
+// Takes impl_->mu briefly; no callbacks under the lock.
+void CaptureSessionManager::leakSessionEntry(const std::string& window_id) {
+  std::lock_guard<std::mutex> mu(impl_->mu);
+  auto it = impl_->sessions.find(window_id);
+  if (it == impl_->sessions.end()) return;
+  auto entry = std::move(it->second);
+  impl_->sessions.erase(it);
+  if (!impl_->leaked_sessions)
+    impl_->leaked_sessions = new std::vector<std::unique_ptr<Session>>();
+  impl_->leaked_sessions->push_back(std::move(entry));
 }
 
 // FLAKE-CAP: the worker waits on worker_cv with worker_mu held
@@ -243,6 +333,11 @@ size_t CaptureSessionManager::runningSurfaceCount() const {
   return n;
 }
 
+size_t CaptureSessionManager::leakedSessionCount() const {
+  std::lock_guard<std::mutex> mu(impl_->mu);
+  return impl_->leaked_sessions ? impl_->leaked_sessions->size() : 0;
+}
+
 // ------------------------------------------------------------- app layer
 
 CaptureError CaptureSessionManager::shareWindow(const WindowRecord& record) {
@@ -274,6 +369,7 @@ CaptureError CaptureSessionManager::unshareWindow(const std::string& window_id) 
   // Join the worker OUTSIDE the manager lock (its last callbacks take
   // it), then erase the entry.
   Session* sp = nullptr;
+  bool leaked = false;  // HI-BOX-WEDGE-ENCODER-FIX (#1): stuck worker
   {
     std::lock_guard<std::mutex> mu(impl_->mu);
     auto it = impl_->sessions.find(window_id);
@@ -281,11 +377,33 @@ CaptureError CaptureSessionManager::unshareWindow(const std::string& window_id) 
   }
   if (sp) {
     sp->surface_started = false;
-    joinAndRelease(*sp);
-    std::lock_guard<std::mutex> mu(impl_->mu);
-    auto it = impl_->sessions.find(window_id);
-    if (it != impl_->sessions.end()) impl_->sessions.erase(it);
+    const bool exited = joinAndRelease(*sp);
+    if (exited) {
+      std::lock_guard<std::mutex> mu(impl_->mu);
+      auto it = impl_->sessions.find(window_id);
+      if (it != impl_->sessions.end()) impl_->sessions.erase(it);
+    } else {
+      // HI-BOX-WEDGE-ENCODER-FIX (#1): the worker is STUCK (e.g.
+      // inside a hard-stalled MFT call). LEAK the session (bounded-leak
+      // model) instead of destroying it under the detached thread —
+      // destroying the encoder under a live encoder call is the
+      // 0xc0000005 / heap-corruption class. The entry leaves the map:
+      // a later share of this window starts a fresh session. The
+      // teardown CALLER (the scanner/hook thread in production) is
+      // released within worker_join_timeout_ms instead of blocking
+      // forever — the wedge class this fix removes.
+      leakSessionEntry(window_id);
+      leaked = true;
+    }
   }
+  // HI-BOX-WEDGE-ENCODER-FIX (#1): observability — a leaked (stuck)
+  // session is a wedge event. Surface it through the established error
+  // channel (the app layer logs WARN capture.encoded_error with the
+  // reason token) so a dead scanner is visible in host.log BEFORE it
+  // corrupts downstream results (the close_app failure-storm signature
+  // of the Dec-8 incidents). Outside the manager lock.
+  if (leaked)
+    impl_->encoded_sink.onEncoderError(window_id, "worker_join_timeout_leaked");
   // RW-H-023 (H-MEDIA): the session is fully released — tell the app
   // encoded sink to free any per-window state it retained (the
   // LatestFrameStore drops its drop-obsolete latest frame + the §9.5
@@ -382,7 +500,31 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
     std::lock_guard<std::mutex> mu(impl_->mu);
     stopSessionLocked(*s, CaptureSessionState::Inactive);
   }
-  joinAndRelease(*s);
+  if (!joinAndRelease(*s)) {
+    // HI-BOX-WEDGE-ENCODER-FIX (#1): the PREVIOUS worker is STUCK
+    // (hard-stalled MFT call — the encoder_wedged_leaked class). Leak
+    // that session (bounded-leak model) and start a FRESH one for this
+    // (re)start. `s` dangles after the leak (the entry left the map).
+    // entry_state / need_stop are kept: the coalesce-timestamp block
+    // below still treats this start as a recreation, and the old
+    // surface is released below exactly as before (the adapter stop is
+    // keyed by window_id). The stuck worker keeps running detached
+    // against the leaked session — the scanner/hook thread that drove
+    // this recreation is released within worker_join_timeout_ms
+    // instead of freezing forever (the Dec-8 wedge class).
+    leakSessionEntry(record.window_id);
+    {
+      std::lock_guard<std::mutex> mu(impl_->mu);
+      auto sess = std::make_unique<Session>();
+      sess->gate.reset(cfg.queue_depth);
+      sess->window_id = record.window_id;
+      s = impl_->sessions
+              .emplace(record.window_id, std::move(sess))
+              .first->second.get();
+    }
+    impl_->encoded_sink.onEncoderError(record.window_id,
+                                       "worker_join_timeout_leaked");
+  }
   if (need_stop) {
     // Release the adapter surface (outside the manager lock; the
     // adapter's stop path may fire onSourceError, which takes the lock).
@@ -398,6 +540,22 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
     s->sink = std::make_unique<CountingSink>(*this, record.window_id);
     s->encoder = impl_->encoder_factory.create(record.window_id, *s->sink);
     enc = s->encoder.get();
+    // HI-BOX-WEDGE-ENCODER-FIX (#3): fresh encoder generation — reset
+    // the stall-watchdog state. The counters/timestamps describe the
+    // PREVIOUS generation; a stale enc_fed > enc_delivered would fire
+    // the watchdog against the fresh encoder instantly. (The recycle
+    // bound timestamps are ALSO reset: a recreation is a new lease on
+    // the encoder — the bound accounts for recycles WITHIN a session's
+    // running life, and the registry recreate path is separately
+    // bounded by max_recreate_attempts.)
+    s->enc_fed.store(0);
+    s->enc_delivered.store(0);
+    s->enc_last_output_us.store(0);
+    s->enc_first_feed_us.store(0);
+    s->stall_reported.store(false);
+    s->last_feed_us = 0;
+    s->last_stall_fire_us = 0;
+    s->stall_recycles.clear();
   }
 
   bool encoder_ok = false;
@@ -511,6 +669,14 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
         if (s->keyframe_pending.exchange(false) && !s->stop_worker.load()) {
           if (s->encoder) s->encoder->requestKeyframe();
         }
+        // HI-BOX-WEDGE-ENCODER-FIX (#3): mid-stream encoder-stall
+        // watchdog — runs HERE (the worker thread, the sole encoder
+        // thread; the requestKeyframe inside is safe by the same H3
+        // invariant as the deferred keyframe above). Returns true when
+        // the recycle bound was exhausted and the session was ended:
+        // exit now (the gate was discarded; the remaining frames are
+        // moot for a dead encoder).
+        if (checkEncoderStall(*s)) break;
         CapturedFrame frame;
         if (!s->gate.pop(frame)) {
           if (s->stop_worker.load()) break;
@@ -558,7 +724,30 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
           std::lock_guard<std::mutex> mu(impl_->mu);
           auto it = impl_->sessions.find(s->window_id);
           if (it != impl_->sessions.end()) it->second->metrics.error_count++;
+        } else {
+          // HI-BOX-WEDGE-ENCODER-FIX (#3): watchdog feed bookkeeping.
+          // The feed recency is the watchdog's "the stream is ACTIVE"
+          // signal: a stalled stream keeps being fed (the surface keeps
+          // delivering, ProcessInput keeps accepting), a sparse/idle
+          // stream stops being fed. Worker-thread-local writes.
+          s->enc_fed.fetch_add(1);
+          const uint64_t feed_now = monotonicUs();
+          if (s->enc_first_feed_us.load() == 0)
+            s->enc_first_feed_us.store(feed_now);
+          s->last_feed_us = feed_now;
         }
+      }
+      // HI-BOX-WEDGE-ENCODER-FIX (#1): the worker's LAST act — the
+      // bounded-join handshake. joinAndRelease waits on worker_cv for
+      // this flag instead of blocking in an unbounded join() (a stuck
+      // worker — inside a hard-stalled MFT call — used to freeze the
+      // calling scanner/hook thread forever). Under worker_mu with the
+      // notify (the same lost-wakeup discipline as notifyWorker); the
+      // flag is read ONLY by the joiner's cv-wait predicate.
+      {
+        std::lock_guard<std::mutex> lk(s->worker_mu);
+        s->worker_exited = true;
+        s->worker_cv.notify_all();
       }
     });
   }
@@ -621,10 +810,17 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
     }
   }
   if (failed_hard) {
-    joinAndRelease(*s);
-    {
+    if (joinAndRelease(*s)) {
       std::lock_guard<std::mutex> mu2(impl_->mu);
       impl_->sessions.erase(record.window_id);
+    } else {
+      // HI-BOX-WEDGE-ENCODER-FIX (#1): stuck worker — LEAK instead of
+      // erase (erasing would destroy the session under the detached
+      // thread — the 0xc0000005 / heap-corruption class). Practically
+      // unreachable here (the worker was just spawned and cannot be
+      // inside an encoder call yet) but the bound holds for EVERY
+      // teardown path.
+      leakSessionEntry(record.window_id);
     }
     // RW-H-023: the session was hard-released (a surface start failure
     // that will not be retried) — free the sink's per-window state
@@ -926,7 +1122,23 @@ void CaptureSessionManager::onSourceError(const std::string& window_id,
       s.stop_worker.store(true);
       s.gate.discard();
       notifyWorker(s);
-      if (s.recreate_attempts < cfg.max_recreate_attempts) {
+      // HI-BOX-WEDGE-ENCODER-FIX (#3): debounce the recreation. A
+      // SourceClosed BURST (the resize-churn signature: the WGC
+      // surface dies on every resize step; the Dec-8 wedge evidence
+      // ended with a leaked '[wgc] start ... size=937x661' resized
+      // from 901x601 with NO matching stop) used to restart the
+      // surface + encoder on EVERY error — bypassing
+      // recreate_coalesce_ms and feeding the scanner-wedge churn (each
+      // restart is unbounded-join territory on the scanner thread).
+      // The restart is DEFERRED when the last recreation is inside the
+      // coalesce window: the session stays Ended and the next registry
+      // notification retries it (the Ended recreate path, bounded by
+      // max_recreate_attempts). The attempt budget is NOT consumed by
+      // a deferral (the check precedes the increment).
+      const uint64_t coalesce_us =
+          static_cast<uint64_t>(cfg.recreate_coalesce_ms) * 1000;
+      if (s.recreate_attempts < cfg.max_recreate_attempts &&
+          nowUs() - s.metrics.last_recreate_ts_us >= coalesce_us) {
         s.recreate_attempts++;
         restart = true;
         auto_shared = s.auto_shared;
@@ -957,16 +1169,145 @@ void CaptureSessionManager::onSourceError(const std::string& window_id,
   if (restart) startSession(restart_rec, auto_shared, nowUs());
 }
 
+// ------------------------------------------------- encoder-stall watchdog
+
+// HI-BOX-WEDGE-ENCODER-FIX (#3): mid-stream encoder-stall watchdog.
+// WORKER-THREAD ONLY (the sole encoder thread — the requestKeyframe
+// below is safe by the same H3 invariant as the deferred keyframe
+// handling in the worker loop; no lock is held at any call).
+//
+// WHY: the in-box software H264 encoder hard-stalls mid stream (input
+// accepted, no output, no MEError — measured live 2026-12-08/09:
+// delivered_fps=0.0 for minutes while media_stats kept logging).
+// Detection existed ONLY at stop() time (h264_encoder_mf.cpp
+// encoder_wedged_leaked), so recovery was purely EXTERNAL (the client
+// gap-resync keyframe request) and a stalled stream stayed frozen
+// until a user poked it — and every recycle is exactly the churn that
+// feeds the #1 scanner wedge. The worker now recycles the encoder
+// PROACTIVELY (requestKeyframe == full recycle on the paced wrapper:
+// drain + stop + fresh MFT) instead of waiting to be poked.
+//
+// Fire condition (all must hold):
+//  * frames fed but nothing encoded back (enc_fed > enc_delivered —
+//    input in flight, output starved);
+//  * the stall window elapsed since the last output (or the first feed
+//    when nothing was ever emitted);
+//  * feeding is RECENT — a stalled stream keeps being fed (the surface
+//    keeps delivering, ProcessInput keeps accepting), while a
+//    sparse/idle stream stops being fed; its pending output is
+//    lookahead, not a stall, and recycling would leak a COM set for
+//    nothing (the V4 idle-pump signature: 1 frame over 25.8 min);
+//  * the per-fire cooldown elapsed — after a recycle, the fresh
+//    encoder gets a full window to prove output. enc_fed > enc_delivered
+//    stays true across a recycle until the new generation's output
+//    catches up; without the cooldown the watchdog would re-fire every
+//    iteration and exhaust the bound instantly.
+//
+// Returns true when the recycle bound was EXHAUSTED and the session
+// was ended (the worker must exit).
+bool CaptureSessionManager::checkEncoderStall(Session& s) {
+  const uint64_t threshold_ms = impl_->config.encoder_stall_watchdog_ms;
+  if (threshold_ms == 0) return false;  // watchdog disabled
+  if (s.stop_worker.load()) return false;
+
+  const uint64_t fed = s.enc_fed.load();
+  const uint64_t delivered = s.enc_delivered.load();
+  if (fed == 0 || fed <= delivered) return false;  // nothing in flight
+
+  const uint64_t now = monotonicUs();
+  const uint64_t threshold_us = threshold_ms * 1000;
+  const uint64_t last_out = s.enc_last_output_us.load();
+  const uint64_t ref = last_out != 0 ? last_out : s.enc_first_feed_us.load();
+  if (ref == 0 || now - ref < threshold_us) return false;
+  // Feed recency (see above).
+  if (s.last_feed_us != 0 && now - s.last_feed_us > threshold_us) return false;
+  // Per-fire cooldown (see above).
+  if (s.last_stall_fire_us != 0 && now - s.last_stall_fire_us < threshold_us)
+    return false;
+
+  // Recycle bound (bounded-leak model): each recycle leaks one COM set
+  // under the bounded-leak model and is exactly the churn that feeds
+  // the scanner wedge. K recycles in T -> end the session with an
+  // error instead of leaking forever.
+  const uint64_t window_us =
+      static_cast<uint64_t>(impl_->config.encoder_recycle_window_ms) * 1000;
+  while (!s.stall_recycles.empty() && now - s.stall_recycles.front() > window_us)
+    s.stall_recycles.erase(s.stall_recycles.begin());
+  if (s.stall_recycles.size() >= impl_->config.encoder_recycle_max) {
+    exhaustEncoder(s);
+    return true;
+  }
+  s.stall_recycles.push_back(now);
+  s.last_stall_fire_us = now;
+  s.stall_reported.store(true);
+
+  // Observability: the established error channel (the app layer logs
+  // WARN capture.encoded_error reason=encoder_stalled — the same
+  // channel as encoder_wedged_leaked, so the existing monitoring keeps
+  // working). noteEncoderError takes impl_->mu ALONE (no worker_mu is
+  // held here — the fixed lock order impl_->mu -> worker_mu holds).
+  noteEncoderError(s.window_id, "encoder_stalled");
+  {
+    std::lock_guard<std::mutex> mu(impl_->mu);
+    auto it = impl_->sessions.find(s.window_id);
+    if (it != impl_->sessions.end()) it->second->metrics.keyframe_requests++;
+  }
+  // Proactive recycle: requestKeyframe on the paced wrapper == full
+  // recycle (drain + stop + fresh MFT -> fresh IDR). Worker thread —
+  // the sole encoder thread (H3 invariant).
+  if (s.encoder) s.encoder->requestKeyframe();
+  return false;
+}
+
+// HI-BOX-WEDGE-ENCODER-FIX (#3): the recycle bound is exhausted — end
+// the session instead of leaking COM sets forever. WORKER-THREAD ONLY
+// (the sole encoder thread — stop() is safe here; the backend applies
+// its own bounded-leak model). The session stays in the map (Ended):
+// the registry-driven recreate path can retry it within the existing
+// max_recreate_attempts bound. The adapter surface is NOT stopped here
+// (an adapter join from the worker thread is the #1 wedge class; the
+// surface is released by the next teardown/recreate — frames of an
+// Ended session are dropped, so the stream is stopped from the
+// client's perspective either way).
+void CaptureSessionManager::exhaustEncoder(Session& s) {
+  {
+    std::lock_guard<std::mutex> mu(impl_->mu);
+    s.state = CaptureSessionState::Ended;
+    s.metrics.state = CaptureSessionState::Ended;
+    s.metrics.error_count++;
+  }
+  s.stop_worker.store(true);
+  s.gate.discard();
+  if (s.encoder) s.encoder->stop();
+  noteEncoderError(s.window_id, "encoder_recycle_exhausted");
+}
+
 // ------------------------------------------------------- encoded bookkeep
 
 void CaptureSessionManager::noteEncoded(const std::string& window_id,
                                         const EncodedFrame& frame) {
+  bool recovered = false;
   {
     std::lock_guard<std::mutex> mu(impl_->mu);
     auto it = impl_->sessions.find(window_id);
-    if (it != impl_->sessions.end())
-      it->second->metrics.frames_delivered++;
+    if (it != impl_->sessions.end()) {
+      Session& s = *it->second;
+      s.metrics.frames_delivered++;
+      // HI-BOX-WEDGE-ENCODER-FIX (#3): watchdog bookkeeping — the
+      // encoder produced output. enc_delivered is the watchdog's
+      // "output resumed" signal (enc_fed > enc_delivered = input in
+      // flight with nothing encoded back).
+      s.enc_delivered.fetch_add(1);
+      s.enc_last_output_us.store(monotonicUs());
+      // A stall was reported for this session and output resumed: the
+      // proactive recycle recovered the stream. Fire the recovery
+      // event at most once per stall episode (the exchange re-arms on
+      // the next stall report).
+      if (s.stall_reported.exchange(false)) recovered = true;
+    }
   }
+  if (recovered)
+    impl_->encoded_sink.onEncoderRecovered(window_id);  // outside the lock
   impl_->encoded_sink.onEncodedFrame(frame);  // outside the lock
 }
 

@@ -126,6 +126,38 @@ struct CaptureManagerConfig {
   // Max adapter-surface recreation attempts after a SourceClosed before
   // the session stays Ended (a later registry notification can retry).
   uint32_t max_recreate_attempts = 3;
+  // HI-BOX-WEDGE-ENCODER-FIX (#3): mid-stream encoder-stall watchdog.
+  // The in-box software H264 encoder hard-stalls mid stream (input
+  // accepted, no output, no MEError — measured live 2026-12-08/09:
+  // delivered_fps=0.0 for minutes while media_stats kept logging).
+  // Detection existed ONLY at stop() time (h264_encoder_mf.cpp
+  // encoder_wedged_leaked), so recovery was purely external (client
+  // gap-resync keyframe request) and a stalled stream stayed frozen
+  // until a user poked it. The worker now watches for "frames fed but
+  // nothing encoded back" and recycles the encoder proactively
+  // (requestKeyframe == full recycle on the paced wrapper). 0 disables
+  // the watchdog. Default matches the stop()-time wedge threshold
+  // (10 s) — a healthy encoder always emits inside a window at the
+  // production cadence (V4 idle pump, V5 sync feed).
+  uint32_t encoder_stall_watchdog_ms = 10000;
+  // Recycle-loop bound: each watchdog recycle leaks one COM set under
+  // the bounded-leak model (a used MFT can never be safely released
+  // again — SEH 0xc0000005 measured 2026-12-01), and each recycle is
+  // exactly the churn that feeds the scanner wedge. After
+  // `encoder_recycle_max` watchdog recycles inside
+  // `encoder_recycle_window_ms`, the session is ended with an
+  // encoder_recycle_exhausted error instead of leaking forever.
+  uint32_t encoder_recycle_max = 3;
+  uint32_t encoder_recycle_window_ms = 60000;
+  // HI-BOX-WEDGE-ENCODER-FIX (#1) teardown bound: the manager worker
+  // join is TIME-BOUNDED. A worker stuck inside a hard-stalled MFT
+  // call (the encoder_wedged_leaked class) used to block the calling —
+  // scanner/hook — thread FOREVER via joinAndRelease, freezing the
+  // whole window pipeline (recurred 2026-12-08). On timeout the
+  // session is LEAKED (bounded-leak model, same class as the wedged
+  // MFT) and the teardown returns. 0 = wait forever (never in
+  // production).
+  uint32_t worker_join_timeout_ms = 5000;
   // HI-BOX-VIDEO-FIX (H-MEDIA): optional per-window periodic frame-
   // REQUEST target resolver (the app wires the FrameRateService).
   // Returns the window's active frame-rate target for the static-
@@ -255,6 +287,13 @@ class CaptureSessionManager : public IFrameConsumer {
   size_t sharedCount() const;
   // Adapter surfaces currently running (leak check; == Running sessions).
   size_t runningSurfaceCount() const;
+  // HI-BOX-WEDGE-ENCODER-FIX (#1): sessions whose worker failed to
+  // exit within `worker_join_timeout_ms` and were leaked (bounded-leak
+  // model) instead of blocking the teardown caller — the scanner
+  // wedge class. Bounded accounting: one leaked session per wedge
+  // event, never more (a later share of the same window starts a
+  // fresh session; the leaked one stays unreachable).
+  size_t leakedSessionCount() const;
 
   // -------------------------------------------------- IFrameConsumer
   void onCapturedFrame(const CapturedFrame& frame) override;
@@ -274,9 +313,6 @@ class CaptureSessionManager : public IFrameConsumer {
   // (those may call back into the manager). Must be called with
   // teardown_mu held and no manager lock held.
   void stopSessionLocked(Session& s, CaptureSessionState next_state);
-  // Join the worker and release the encoder. teardown_mu held; the
-  // manager lock is NOT held (the worker's last callbacks take it).
-  static void joinAndRelease(Session& s);
   // Wake the session's worker. worker_cv is waited on with worker_mu
   // held, so the notify must hold worker_mu as well: a notify issued
   // without it can land in the waiter's predicate-check -> futex-block
@@ -292,6 +328,33 @@ class CaptureSessionManager : public IFrameConsumer {
   void noteEncoded(const std::string& window_id, const EncodedFrame& frame);
   void noteEncoderError(const std::string& window_id,
                         const std::string& reason);
+
+  // HI-BOX-WEDGE-ENCODER-FIX (#1): bounded replacement for the
+  // unbounded `worker.join()` teardown. Returns true when the worker
+  // exited within `worker_join_timeout_ms` (the caller then finishes
+  // the normal release); false when the worker is STUCK (e.g. inside
+  // a hard-stalled MFT call) — the caller must then LEAK the session
+  // (move it into the never-destroyed holder; joinAndRelease has
+  // already detached the thread and skipped encoder->stop(), which
+  // would race the stuck worker's encoder use). Never called twice
+  // for the same session.
+  bool joinAndRelease(Session& s);
+  // HI-BOX-WEDGE-ENCODER-FIX (#1): move the map entry for
+  // `window_id` into the never-destroyed leaked_sessions holder
+  // (bounded-leak model). Call AFTER joinAndRelease returned false.
+  void leakSessionEntry(const std::string& window_id);
+
+  // HI-BOX-WEDGE-ENCODER-FIX (#3): mid-stream encoder-stall watchdog,
+  // worker-thread only (sole encoder thread — requestKeyframe is safe
+  // here by the same invariant as the keyframe_pending handling).
+  // Returns true when the recycle bound was exhausted and the session
+  // was ended (the worker must exit).
+  bool checkEncoderStall(Session& s);
+
+  // Ends a session whose encoder stalled past the recycle bound:
+  // state -> Ended, encoder stopped (bounded-leak path), error event
+  // emitted. Worker thread only.
+  void exhaustEncoder(Session& s);
   // HI-BOX-NO-VIDEO-FIX (Fix 7): forward the encoder backend's
   // adoption report (CountingSink -> app sink). No metrics: the
   // adoption is a selection event, not a frame/error count.

@@ -116,6 +116,18 @@ class IEncodedFrameConsumer {
   virtual void onEncoderAdopted(const std::string& window_id,
                                 const std::string& encoder,
                                 const std::string& fallback_detail) {}
+  // HI-BOX-WEDGE-ENCODER-FIX (H-FOUND, #3): the encoder's output
+  // RESUMED after an encoder_stalled report (the manager's mid-stream
+  // watchdog fired, the proactive recycle produced a fresh encoder
+  // generation, and encoded frames are flowing again). The stall
+  // itself rides the established error channel
+  // (onEncoderError reason="encoder_stalled" -> the app layer's WARN
+  // capture.encoded_error); this hook closes the loop for monitoring
+  // (the app layer logs the INFO event capture.encoder_recovered).
+  // Fires at most once per stall episode (re-arms on the next stall
+  // report). A sink without a logging need ignores it (default no-op —
+  // the onEncoderAdopted pattern).
+  virtual void onEncoderRecovered(const std::string& window_id) {}
 };
 
 // Portable video encoder seam — ONE INSTANCE PER CAPTURE SESSION
