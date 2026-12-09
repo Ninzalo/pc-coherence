@@ -10,6 +10,20 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory). Read it before touching the no-video path.
 
+## HI-BOX-WEDGE-ENCODER-FIX (encoder-stall watchdog + bounded capture teardown) — LOCAL / UNMERGED @ 99581aa (2026-12-09)
+
+**LOCAL / UNMERGED** — branch `agent/H-FOUND/HI-BOX-WEDGE-AND-ENCODER-FIX`, base `3bbe0ae` (== origin/main at branch time), head `99581aa`. A separate INTEGRATION child reviews + FF-merges + supersedes this LOCAL marker with the MERGED record. Two intertwined host-side capture-lifecycle defects (the Dec-8/09 live wedge recurrences), both fixed in the PORTABLE capture-session manager — no Win32-layer change, no protocol change, no client-tree change.
+
+**#3 — encoder-stall robustness.** The in-box software H264 MFT hard-stalls mid-stream (input accepted, zero output, no MEError); detection existed ONLY at stop() time (`encoder_wedged_leaked`), so a stalled stream stayed frozen until an EXTERNAL client keyframe request, and every recycle leaked a COM set (bounded-leak model) and fed the #1 churn. Fix: a mid-stream OUTPUT WATCHDOG in the session worker (frames fed but zero encoded output for `encoder_stall_watchdog_ms`, default 10 s == the stop() threshold → PROACTIVE recycle via requestKeyframe — the paced wrapper's full recycle), a recycle BOUND (`encoder_recycle_max` = 3 recycles within `encoder_recycle_window_ms` = 60 s → `encoder_recycle_exhausted` + session end instead of leaking forever), a SourceClosed restart DEBOUNCE (`recreate_coalesce_ms` — a resize churn burst no longer restarts surface+encoder on every error), and `encoder_stalled` / `encoder_recycle_exhausted` / `encoder_recovered` events on the established sink channel (no new protocol payload).
+
+**#1 — scanner-thread wedge.** `unshareWindow`/recreate ran an UNBOUNDED `worker.join()` on the CALLING thread — in production the window scanner/hook thread. A worker stuck inside a hard-stalled MFT call froze the caller forever (Dec-8: no further window events, registry stale, media silent while the process kept serving). Fix: the join is TIME-BOUNDED (`worker_join_timeout_ms`, default 5 s) — on timeout the stuck worker is DETACHED and the session LEAKED (bounded-leak model, the same class as the wedged MFT; destroying it under a live encoder call is the 0xc0000005 / heap-corruption class), plus a `worker_join_timeout_leaked` event marks the wedge. The teardown caller is released within the bound instead of blocking forever.
+
+**RED->GREEN** (simulated stuck/stalled components, `tests/capture_pipeline_test.cpp`): `EncoderStallWatchdogRecyclesProactively`, `EncoderStallRecycleBoundEndsStream`, `SourceClosedRestartCoalescesBurst` (#3) and `StuckWorkerTeardownIsBoundedAndLeaks` (#1). RED verified against the unfixed base `3bbe0ae` with equivalent stable-API-only probes: `Expected: (recycles()) > (base), actual: 1 vs 1` (no mid-stream watchdog) and a bounded 5000 ms wait TIMING OUT on the unbounded join (clean fail, no suite hang). GREEN: Mac host ctest **414/414** (baseline 410 + 4 new).
+
+**Owner scope:** H-FOUND (`core/capture_session_manager.{hpp,cpp}`) + H-MEDIA (`core/capture_encoder.hpp` — additive `IEncodedFrameConsumer::onEncoderRecovered` default-no-op hook). The Win32 layers (WGC / MFT encoder / window scanner) are NOT modified — the bounded join + the worker-thread watchdog fix the wedge class at the manager level regardless of which thread drives teardown.
+
+**Pending (INTEGRATION child):** Windows runner verification at the exact head (`build` + `unit-tests`; sustained-delivery regression via `RWH_SUSTAINED_DELIVERY=1` — the watchdog adds only a few atomic loads + an early-out per worker iteration in a healthy stream, expected zero throughput impact), then the FF-merge + this entry's supersession.
+
 ## V6 NO-VIDEO FIX (host-side delivery starvation) — MERGED (FF) @ b82d7fcedfb64cb70669031dd655f28f0b272e27 (2026-12-08)
 
 **MERGED (FF) to main @ `b82d7fcedfb64cb70669031dd655f28f0b272e27`**
