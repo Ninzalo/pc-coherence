@@ -95,6 +95,10 @@
 // (portable + unit-testable; the call site static_asserts the
 // constants against the SDK macros).
 #include "core/cadence_redraw.hpp"
+// HI-BOX-GEOMETRY-AND-TRAY-FIX (#6): the client-area crop decision
+// (portable + unit-testable — tests/capture_crop_test.cpp pins the
+// arithmetic; this file feeds it the Win32 rect queries).
+#include "core/capture_crop.hpp"
 
 #include <chrono>
 #include <cinttypes>
@@ -221,8 +225,27 @@ static_assert(RDW_UPDATENOW == core::kRdwUpdateNow,
 struct WgcCaptureSource::Surface {
   std::string window_id;
   HWND hwnd = nullptr;
-  uint32_t max_w = 0;  // pool max dimension (request geometry)
+  // HI-BOX-GEOMETRY-AND-TRAY-FIX (#6): pool max dimension — the pool
+  // MUST cover the capture extent (the FULL window), NOT the request
+  // (client) geometry: a pool max below the capture extent makes WGC
+  // clamp every surface to it, anchored at the window's TOP-LEFT (the
+  // 2026-12-09 cropped-image defect). startOnThread recomputes both
+  // from the window rect + DPI (core::computeCapturePoolMax).
+  uint32_t max_w = 0;
   uint32_t max_h = 0;
+  // The delivered frame's contract size = the request (client-area)
+  // geometry (the announced geometry / the encoder's declared size),
+  // and the capture anchor = the client origin within the window rect,
+  // in QUERY space (the frame handler scales it into surface space per
+  // frame — core::scaleAnchorToSurface, self-calibrating across DPI
+  // awareness). win_query_* = the window rect's query-space dimensions
+  // (the anchor scale's denominator).
+  uint32_t client_w = 0;
+  uint32_t client_h = 0;
+  int32_t anchor_x_query = 0;
+  int32_t anchor_y_query = 0;
+  uint32_t win_query_w = 0;
+  uint32_t win_query_h = 0;
   core::IFrameConsumer* consumer = nullptr;
 
   // WGC objects. DECLARATION ORDER IS THE DESTRUCTION CONTRACT
@@ -429,6 +452,41 @@ core::CaptureError WgcCaptureSource::startOnThread(Surface& s) {
     IDirect3DDevice device_view(
         wgc_device_raw, winrt::take_ownership_from_abi);
 
+    // HI-BOX-GEOMETRY-AND-TRAY-FIX (#6): the client-area crop plan.
+    // CreateForWindow captures the FULL window (title bar included)
+    // while the request geometry is the CLIENT area. The pool max MUST
+    // cover the capture extent (else WGC clamps every surface to the
+    // pool max at the window's TOP-LEFT — the 2026-12-09 cropped-image
+    // defect: the delivered frame carried the title bar + the top of
+    // the client area; the client's bottom/right were cropped out),
+    // and each delivered frame is cropped to the CLIENT sub-rect (the
+    // frame handler below) so it matches the announced client-area
+    // geometry, the encoder's declared geometry (the MF encoder DROPS
+    // frames larger than declared — win32/video/h264_encoder_mf.cpp),
+    // and the client-space input mapping. The anchor scales by the
+    // MEASURED surface/window-rect ratio per frame (self-calibrating
+    // across DPI awareness — the host ships no manifest /
+    // SetProcessDpiAwareness* call, so on a scaled display the Win32
+    // rect queries are VIRTUALIZED while WGC surfaces are PHYSICAL).
+    // The arithmetic is pinned by tests/capture_crop_test.cpp.
+    {
+      RECT wr{};
+      const bool have_rect = GetWindowRect(s.hwnd, &wr) != FALSE;
+      POINT client_origin{0, 0};
+      const bool have_origin = ClientToScreen(s.hwnd, &client_origin) != FALSE;
+      const UINT dpi = GetDpiForWindow(s.hwnd);  // 0 -> treated as 96
+      const LONG ww = have_rect ? (wr.right - wr.left) : 0;
+      const LONG wh = have_rect ? (wr.bottom - wr.top) : 0;
+      s.win_query_w = ww > 0 ? static_cast<uint32_t>(ww) : 0;
+      s.win_query_h = wh > 0 ? static_cast<uint32_t>(wh) : 0;
+      s.anchor_x_query =
+          (have_rect && have_origin) ? (client_origin.x - wr.left) : 0;
+      s.anchor_y_query =
+          (have_rect && have_origin) ? (client_origin.y - wr.top) : 0;
+      s.max_w = core::computeCapturePoolMax(s.win_query_w, s.client_w, dpi);
+      s.max_h = core::computeCapturePoolMax(s.win_query_h, s.client_h, dpi);
+    }
+
     // 3. Free-threaded frame pool (Win10 1809+): FrameArrived fires on
     //    the pool's internal worker thread — no message pump needed.
     SizeInt32 maxDim{static_cast<int32_t>(s.max_w),
@@ -488,6 +546,26 @@ core::CaptureError WgcCaptureSource::startOnThread(Surface& s) {
           // The window outgrew the pool max dimension: skip the frame
           // (the registry's geometry update makes the manager
           // recreate the session with the new size).
+          s.size_skips.fetch_add(1);
+          return;
+        }
+        // HI-BOX-GEOMETRY-AND-TRAY-FIX (#6): deliver the CLIENT-area
+        // sub-rect of the captured full-window surface (the plan from
+        // startOnThread + the per-frame self-calibrating anchor), NOT
+        // the surface as-is. The clamp inside core::computeClientCrop
+        // keeps the crop inside the surface across a resize race: the
+        // delivered frame is then <= the encoder's declared (client)
+        // size — the MF encoder pads smaller frames and only DROPS
+        // frames larger than declared. A zero-size crop (degenerate
+        // request geometry) skips the frame like the size gate above.
+        const int32_t anchor_x = core::scaleAnchorToSurface(
+            s.anchor_x_query, static_cast<uint32_t>(w), s.win_query_w);
+        const int32_t anchor_y = core::scaleAnchorToSurface(
+            s.anchor_y_query, static_cast<uint32_t>(h), s.win_query_h);
+        const core::ClientCrop crop = core::computeClientCrop(
+            static_cast<uint32_t>(w), static_cast<uint32_t>(h), s.client_w,
+            s.client_h, anchor_x, anchor_y);
+        if (crop.width == 0 || crop.height == 0) {
           s.size_skips.fetch_add(1);
           return;
         }
@@ -562,12 +640,14 @@ core::CaptureError WgcCaptureSource::startOnThread(Surface& s) {
           s.copy_failures.fetch_add(1);
           return;
         }
-        std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4u);
+        std::vector<uint8_t> pixels(
+            static_cast<size_t>(crop.width) * crop.height * 4u);
         const uint8_t* src = static_cast<const uint8_t*>(mapped.pData);
-        for (int32_t y = 0; y < h; ++y) {
-          std::memcpy(pixels.data() + static_cast<size_t>(y) * w * 4u,
-                      src + static_cast<size_t>(y) * mapped.RowPitch,
-                      static_cast<size_t>(w) * 4u);
+        for (uint32_t y = 0; y < crop.height; ++y) {
+          std::memcpy(pixels.data() + static_cast<size_t>(y) * crop.width * 4u,
+                      src + static_cast<size_t>(crop.y + y) * mapped.RowPitch +
+                          static_cast<size_t>(crop.x) * 4u,
+                      static_cast<size_t>(crop.width) * 4u);
         }
         s.ctx->Unmap(s.staging.get(), 0);
 
@@ -575,8 +655,8 @@ core::CaptureError WgcCaptureSource::startOnThread(Surface& s) {
         cf.window_id = s.window_id;
         cf.seq = s.seq.fetch_add(1);
         cf.timestamp_us = monotonicUs();
-        cf.width = static_cast<uint32_t>(w);
-        cf.height = static_cast<uint32_t>(h);
+        cf.width = crop.width;
+        cf.height = crop.height;
         cf.format = core::CaptureFrameFormat::Bgra8;
         cf.pixels = std::move(pixels);
         s.emitted.fetch_add(1);
@@ -816,6 +896,12 @@ core::CaptureError WgcCaptureSource::startSurface(
   surface->hwnd = hwnd;
   surface->max_w = req.width_px;
   surface->max_h = req.height_px;
+  // HI-BOX-GEOMETRY-AND-TRAY-FIX (#6): the delivered-frame contract
+  // size (the request geometry IS the announced client area). The pool
+  // max above is the FALLBACK floor; startOnThread recomputes it from
+  // the window rect so it covers the FULL-window capture extent.
+  surface->client_w = req.width_px;
+  surface->client_h = req.height_px;
   surface->consumer = &consumer;
   // HI-BOX-VIDEO-FIX (H-MEDIA): the static-content frame-request
   // cadence (the dedicated-thread forced-redraw tick). The live

@@ -10,6 +10,60 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory). Read it before touching the no-video path.
 
+## HI-BOX-GEOMETRY-AND-TRAY-FIX (#6 cropped remote window) — LOCAL / UNMERGED (2026-12-09)
+
+**LOCAL / UNMERGED** — branch `agent/H-WINDOWS/HI-BOX-GEOMETRY-AND-TRAY-FIX`
+(TDD fix child, 2026-12-09; the INTEGRATION child reviews/merges). Owner
+scope: win32/capture + core/ (H-WINDOWS/H-FOUND capture path).
+
+**Symptom (2026-12-09, live restoration, charmap window):** the macOS
+Client showed a CROPPED remote window — the bottom (grid bottom +
+Copy/Close buttons) and the right ~14px cut off. **Root cause (traced):**
+Windows.Graphics.Capture's `CreateForWindow` captures the FULL window
+(466x438, title bar included) while the pipeline's geometry contract is
+the CLIENT area (452x401: the registry record → the encoder declaration
+(core/capture_session_manager.cpp `enc->start`) → the window_announce
+geometry → the client-space input mapping (core/input_router.cpp
+`mapPoint`)). The WGC adapter sized its frame pool with the request
+(client) geometry (win32/capture/WgcCaptureSource.cpp — `SizeInt32
+maxDim{max_w, max_h}` = request geometry), so WGC clamped every
+delivered surface to 452x401 anchored at the window's TOP-LEFT: the
+frame carried the title bar + the top of the client area, cropping the
+client's bottom/right. `size_skip=0` across 117k+ frames — the clamped
+surface never exceeds the pool max (a static geometry mismatch, not a
+resize race). **Fix:** (1) the pool max now COVERS the capture extent
+(the full window, worst-case DPI-de-virtualized + margin —
+core/capture_crop.hpp `computeCapturePoolMax`) so WGC cannot clamp the
+surface; (2) each delivered frame is cropped to the CLIENT sub-rect at
+the client origin within the capture (`computeClientCrop`), the anchor
+scaling by the MEASURED surface/window-rect ratio per frame
+(`scaleAnchorToSurface` — self-calibrating across DPI awareness without
+any awareness API: the host ships no manifest / `SetProcessDpiAwareness*`
+call, so on a scaled display the Win32 rect queries are VIRTUALIZED
+while WGC surfaces are PHYSICAL), clamped inside the surface across a
+resize race — the delivered frame stays <= the encoder's declared size
+(win32/video/h264_encoder_mf.cpp DROPS oversized frames and pads
+smaller ones), so the frame contract (announced client geometry,
+encoder declaration, client-space input) is preserved. Title-bar-
+inclusive capture is preserved at the SOURCE; the delivery is the
+client area (the protocol's contract — NO protocol change). **Known
+limitation:** a DPI-UNAWARE process on a scaled display cannot deliver
+a full-extent PHYSICAL client crop at the (virtualized) declared size
+without a scaler — the delivered frame stays at the declared size,
+anchored at the true client origin (no clipping of the delivered
+extent). **Regression pin (RED→GREEN):** tests/capture_crop_test.cpp
+(portable, house pattern cf. cadence_redraw_test / encoder_geometry_test)
+pins the charmap geometry, a second window size, 150% DPI unaware +
+aware, borderless no-op, resize-race clamp, degenerate guards. RED
+verified against the pre-fix delivery model (top-left clamp, pool max =
+request geometry): 4/7 fail ("pool_w >= 466, actual: 452"; "crop.x
+Which is: 0 ... 7"); GREEN: 7/7, exit 0. Mac full suite at this commit:
+**424/424 passed, exit 0** (baseline 414 + 3 tray + 7 crop; 24.82 s).
+Windows runner: this child runs build+ctest at the branch HEAD once (one
+runner cycle covers both commits of this branch; the PC checkout is
+restored afterwards) — results are recorded in the branch report; the
+INTEGRATION child re-verifies at the exact head.
+
 ## HI-BOX-GEOMETRY-AND-TRAY-FIX (#10 tray status placeholders) — LOCAL / UNMERGED (2026-12-09)
 
 **LOCAL / UNMERGED** — branch `agent/H-WINDOWS/HI-BOX-GEOMETRY-AND-TRAY-FIX`

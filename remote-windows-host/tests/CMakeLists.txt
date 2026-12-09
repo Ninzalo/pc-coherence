@@ -108,7 +108,17 @@ set(RWH_TESTS
   # %1/%2/%3 (wsprintfW has no positional specifiers: the 2026-12-09
   # live tray status rendered the values EMPTY). Reads the .rc as plain
   # text — runs on any host (house pattern cf. protocol_json_test).
-  tray_status_format_test)
+  tray_status_format_test
+  # HI-BOX-GEOMETRY-AND-TRAY-FIX (#6, H-WINDOWS/H-FOUND capture): the
+  # client-area crop decision (core/capture_crop.hpp) — the WGC
+  # adapter's delivered frame must be the CLIENT sub-rect of the
+  # full-window capture at the announced client geometry, never the
+  # top-left clamp that cropped the client's bottom/right (2026-12-09
+  # live). Pure arithmetic — runs on any host; the Win32 crop path is
+  # NOT RUN on macOS by design (the Windows runner is its compile
+  # gate; win32_wgc_capture_test.cpp verifies the live path
+  # interactively).
+  capture_crop_test)
 
 # session_auth_test additionally compiles the portable app-layer session
 # state machine + logger (RW-H-004) so the full handler is testable on
