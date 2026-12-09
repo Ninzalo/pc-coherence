@@ -2443,6 +2443,92 @@ TEST(CapturePipeline, EncoderStallRecycleBoundEndsStream) {
   EXPECT_EQ(mgr.leakedSessionCount(), 0u);
 }
 
+// HI-BOX-REVERT6-AND-LIVELOCK: the recycle bound must be REACHABLE at
+// the PRODUCTION recycle cadence. PROOF (2026-12-09 diagnosis of the
+// deployed 7834dce image): every recycle blocks the worker ~30 s in
+// drainLocked (kRecycleDrainMs, app/PacedMfH264Encoder.hpp), so
+// recycles fire at a ~32 s period; THREE recycles span ~64 s > the
+// 60 s window — the sliding-window bound only ever retains 2
+// timestamps, the bound of 3 is NEVER reached, exhaustEncoder NEVER
+// fired, and the stalled session zombified forever (the live log:
+// encoder_recycle_exhausted=0, encoder_recovered=0, a ~32-34 s
+// stall/recycle cadence = the 30 s drain). This test reproduces the
+// SAME arithmetic at test scale: window 600 ms < 2 x the ~400 ms
+// recycle period (the per-fire cooldown = encoder_stall_watchdog_ms),
+// encoder_recycle_max 3 — against a NEVER-recovering encoder. Pre-fix
+// (sliding-window bound only) exhaustion NEVER fires and the feed loop
+// runs to the deadline — this test TIMES OUT (RED). Post-fix: the
+// consecutive-UNRECOVERED-recycle counter is cadence-independent ->
+// the session ends with encoder_recycle_exhausted after exactly 3
+// recycles (GREEN).
+TEST(CapturePipeline, EncoderStallSlowRecycleCadenceStillExhausts) {
+  FakeSource source;
+  StalledEncoderFactory factory(/*recover_after=*/-1);  // never recovers
+  EncodedSink sink;
+  core::CaptureManagerConfig config;
+  config.encoder_stall_watchdog_ms = 400;  // stall window + per-fire cooldown
+  config.encoder_recycle_max = 3;
+  config.encoder_recycle_window_ms = 600;  // < 2 x period: the sliding
+                                           // window can NEVER hold 3
+  core::CaptureSessionManager mgr(source, factory, sink, config);
+
+  core::WindowRecord rec;
+  rec.window_id = "stall-cadence-1";
+  rec.hwnd = "0xSC";
+  rec.pid = 4245;
+  rec.width_px = 640;
+  rec.height_px = 480;
+  rec.dpi_scale_percent = 100;
+  rec.minimized = false;
+  rec.visible = true;
+  rec.surface_kind = core::WindowSurfaceKind::IndependentTopLevel;
+  rec.app_session_id = "sess";
+  ASSERT_EQ(mgr.shareWindow(rec), core::CaptureError::None);
+  ASSERT_TRUE(waitFor([&] {
+    return mgr.stateOf("stall-cadence-1") ==
+           core::CaptureSessionState::Running;
+  }));
+  // The encoder's recycle counter includes the START IDR request
+  // (requestKeyframe at session start); the watchdog bound counts only
+  // the PROACTIVE recycles, so measure against this baseline.
+  const int base_recycles = factory.current()->recycles();
+
+  // Feed continuously; the encoder NEVER recovers (the production
+  // zombie: packets_delta=0, delivered_fps=0.0 forever). The session
+  // must end with encoder_recycle_exhausted after at most
+  // encoder_recycle_max (3) proactive recycles — REGARDLESS of the
+  // recycle cadence.
+  uint64_t seq = 1;
+  const auto feed_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
+  while (std::chrono::steady_clock::now() < feed_deadline &&
+         !sink.hasError("stall-cadence-1", "encoder_recycle_exhausted")) {
+    const uint64_t s = seq++;
+    source.emit(frame("stall-cadence-1", s, s * 1000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(
+      waitFor([&] {
+        return sink.hasError("stall-cadence-1", "encoder_recycle_exhausted");
+      }, 3000))
+      << "the recycle bound must be REACHABLE at the production cadence: a "
+         "recycle period > window/2 makes the sliding-window bound "
+         "unreachable (3 recycles span > the window), so exhaustion must "
+         "ALSO count CONSECUTIVE unrecovered recycles "
+         "(HI-BOX-REVERT6-AND-LIVELOCK)";
+  EXPECT_EQ(mgr.stateOf("stall-cadence-1"), core::CaptureSessionState::Ended);
+  EXPECT_TRUE(factory.current()->stopped());
+  // Bounded: at most encoder_recycle_max (3) PROACTIVE recycles beyond
+  // the start IDR — never more (the pre-fix zombie recycled forever).
+  EXPECT_LE(factory.current()->recycles(), base_recycles + 3);
+  EXPECT_TRUE(sink.hasError("stall-cadence-1", "encoder_stalled"));
+  // The zombie signature: delivery NEVER recovered.
+  EXPECT_EQ(sink.recoveredCount("stall-cadence-1"), 0);
+  // The ended session is released normally (no leak of the entry).
+  EXPECT_EQ(mgr.unshareWindow("stall-cadence-1"), core::CaptureError::None);
+  EXPECT_EQ(mgr.leakedSessionCount(), 0u);
+}
+
 // HI-BOX-WEDGE-ENCODER-FIX (#3): the SourceClosed restart is DEBOUNCED.
 // A SourceClosed BURST (the resize-churn signature that fed the #1
 // scanner wedge — the Dec-8 evidence ended with a leaked WGC start

@@ -143,10 +143,15 @@ struct CaptureManagerConfig {
   // Recycle-loop bound: each watchdog recycle leaks one COM set under
   // the bounded-leak model (a used MFT can never be safely released
   // again — SEH 0xc0000005 measured 2026-12-01), and each recycle is
-  // exactly the churn that feeds the scanner wedge. After
-  // `encoder_recycle_max` watchdog recycles inside
-  // `encoder_recycle_window_ms`, the session is ended with an
-  // encoder_recycle_exhausted error instead of leaking forever.
+  // exactly the churn that feeds the scanner wedge. The session is
+  // ended with an encoder_recycle_exhausted error instead of leaking
+  // forever when EITHER bound trips: `encoder_recycle_max` watchdog
+  // recycles inside `encoder_recycle_window_ms` (the fast-cadence
+  // leak-rate bound), OR `encoder_recycle_max` CONSECUTIVE recycles
+  // that did NOT restore delivery (HI-BOX-REVERT6-AND-LIVELOCK: the
+  // window bound alone is UNREACHABLE at the production cadence — a
+  // ~30 s drainLocked per recycle makes 3 recycles span > the window,
+  // so exhaustion never fired and the session zombified).
   uint32_t encoder_recycle_max = 3;
   uint32_t encoder_recycle_window_ms = 60000;
   // HI-BOX-WEDGE-ENCODER-FIX (#1) teardown bound: the manager worker

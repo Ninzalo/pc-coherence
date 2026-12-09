@@ -10,6 +10,61 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory). Read it before touching the no-video path.
 
+## HI-BOX-LIVELOCK — encoder-stall recycle bound UNREACHABLE at the production cadence (99581aa #3 watchdog livelock) — LOCAL / UNMERGED (2026-12-09)
+
+**LOCAL / UNMERGED** — branch `agent/H-FOUND/HI-BOX-REVERT6-AND-LIVELOCK`
+(commit 2; base main `7834dce8cc306f2ed51964e85034dd98da2ce7ac`; fix child,
+2026-12-09; the INTEGRATION child reviews/merges). Owner scope: core/
+(H-FOUND). Companion to the HI-BOX-REVERT6 entry below (commit 1, the
+`ba1fbbb` revert).
+
+**THE LIVELOCK (proven 2026-12-09, diagnosis of the deployed `7834dce`
+image):** `99581aa`'s #3 encoder-stall watchdog bounds the recycle loop
+with `stall_recycles.size() >= encoder_recycle_max (3)` inside a sliding
+window of `encoder_recycle_window_ms (60000)`. But EVERY recycle blocks
+the worker ~30 s in `drainLocked` (`kRecycleDrainMs`,
+app/PacedMfH264Encoder.hpp), so recycles fire at a ~32 s period: THREE
+recycles span ~64 s > the 60 s window, the window only ever retains 2
+timestamps, the bound of 3 is NEVER reached, `exhaustEncoder` NEVER
+fires — and a stalled encoder that cannot be recovered zombifies forever
+(session never ends, delivery never resumes). Live-log proof:
+`encoder_recycle_exhausted=0` AND `encoder_recovered=0` across the entire
+log, with a ~32-34 s stall/recycle cadence matching the 30 s drain.
+
+**THE FIX (this commit — core/capture_session_manager.{hpp,cpp}, TDD):**
+a CONSECUTIVE-UNRECOVERED-RECYCLE counter (`Session::unrecovered_recycles`,
+WORKER-THREAD ONLY, reset per encoder generation in startSession). At each
+watchdog fire: if `stall_reported` is NOT set (noteEncoded exchanges it on
+recovery — the delivery-restored signal), the streak resets; otherwise it
+grows. At `encoder_recycle_max` (3) consecutive recycles that did NOT
+restore delivery the session ends with `encoder_recycle_exhausted` (the
+registry-driven recreate path can retry within the existing
+`max_recreate_attempts` bound). The counter is CADENCE-INDEPENDENT — the
+~30 s drain can no longer make the bound unreachable. The sliding-window
+bound is KEPT as the fast-cadence leak-rate bound (3 recycles in 60 s even
+with recoveries between them still exhausts — the original 99581aa
+intent); exhaustion now fires when EITHER bound trips. 99581aa's #1
+bounded teardown (joinAndRelease) and the watchdog itself are UNCHANGED;
+`kRecycleDrainMs` is encoder-side and untouched.
+
+**TDD (RED → GREEN):** new test
+`CapturePipeline.EncoderStallSlowRecycleCadenceStillExhausts`
+(tests/capture_pipeline_test.cpp) reproduces the production arithmetic at
+test scale (window 600 ms < 2 × the ~400 ms recycle period, max 3,
+NEVER-recovering encoder). RED against the unfixed bound — verbatim:
+`capture_pipeline_test.cpp:2513: Failure / Value of: waitFor([&] { return
+sink.hasError("stall-cadence-1", "encoder_recycle_exhausted"); }, 3000) /
+Actual: false / Expected: true` — `[ FAILED ]
+CapturePipeline.EncoderStallSlowRecycleCadenceStillExhausts (6570 ms)`
+(exhaustion NEVER fires at the slow cadence). GREEN after the fix —
+`[       OK ] CapturePipeline.EncoderStallSlowRecycleCadenceStillExhausts
+(2032 ms)`. Full capture_pipeline_test 49/49; Mac host ctest 428/428
+(baseline 434 at 7834dce − 7 crop tests removed by the commit-1 revert +
+1 new test). The existing `EncoderStallRecycleBoundEndsStream` (fast
+cadence, window bound reachable) and `EncoderStallWatchdogRecyclesProactively`
+(recovery path) still pass unchanged — the fix is strictly ADDITIVE to
+exhaustion reachability.
+
 ## HI-BOX-REVERT6 — REVERT of ba1fbbb (#6 geometry: announce-vs-capture race wedged the encoder, P0) — LOCAL / UNMERGED (2026-12-09)
 
 **LOCAL / UNMERGED** — branch `agent/H-FOUND/HI-BOX-REVERT6-AND-LIVELOCK`

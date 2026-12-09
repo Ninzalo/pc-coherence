@@ -84,6 +84,14 @@ struct CaptureSessionManager::Session {
   uint64_t last_feed_us = 0;
   uint64_t last_stall_fire_us = 0;
   std::vector<uint64_t> stall_recycles;  // watchdog-recycle timestamps
+  // HI-BOX-REVERT6-AND-LIVELOCK: consecutive watchdog recycles that did
+  // NOT restore delivery (the sliding window above is UNREACHABLE at the
+  // production cadence — a ~30 s drainLocked per recycle makes 3
+  // recycles span > the 60 s window — so this counter is the bound that
+  // makes encoder_recycle_exhausted reachable; reset when output
+  // resumes: stall_reported is exchanged by noteEncoded on recovery).
+  // WORKER-THREAD ONLY (the watchdog fires on the worker).
+  uint32_t unrecovered_recycles = 0;
   std::atomic<bool> fps_active{false};
   FpsGate fps_gate;  // guarded by worker_mu; the worker is its only user
   uint32_t recreate_attempts = 0;  // guarded by the manager mutex
@@ -556,6 +564,7 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
     s->last_feed_us = 0;
     s->last_stall_fire_us = 0;
     s->stall_recycles.clear();
+    s->unrecovered_recycles = 0;  // HI-BOX-REVERT6-AND-LIVELOCK
   }
 
   bool encoder_ok = false;
@@ -1237,6 +1246,28 @@ bool CaptureSessionManager::checkEncoderStall(Session& s) {
     exhaustEncoder(s);
     return true;
   }
+  // HI-BOX-REVERT6-AND-LIVELOCK: the sliding-window bound ALONE is
+  // UNREACHABLE at the production recycle cadence — every recycle
+  // blocks the worker ~30 s in drainLocked (kRecycleDrainMs,
+  // app/PacedMfH264Encoder.hpp), so recycles fire at a ~32 s period and
+  // THREE span ~64 s > the 60 s window: the window only ever retains 2
+  // timestamps, the bound of 3 is NEVER reached, exhaustEncoder NEVER
+  // fired, and the stalled session zombified forever (proven 2026-12-09:
+  // encoder_recycle_exhausted=0 + encoder_recovered=0 across the whole
+  // log, a ~32-34 s stall/recycle cadence = the 30 s drain). The
+  // consecutive-UNRECOVERED counter below is cadence-INDEPENDENT:
+  // stall_reported is exchanged by noteEncoded when output resumes (the
+  // recovery signal) — false here => delivery recovered since the last
+  // stall report => a fresh streak; still set => the last recycle did
+  // NOT restore delivery => the streak grows. After
+  // encoder_recycle_max consecutive unrecovered recycles the session
+  // ends (the window bound stays as the fast-cadence leak-rate bound).
+  if (!s.stall_reported.load()) s.unrecovered_recycles = 0;
+  if (s.unrecovered_recycles >= impl_->config.encoder_recycle_max) {
+    exhaustEncoder(s);
+    return true;
+  }
+  s.unrecovered_recycles++;
   s.stall_recycles.push_back(now);
   s.last_stall_fire_us = now;
   s.stall_reported.store(true);
