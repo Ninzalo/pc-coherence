@@ -10,7 +10,141 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory). Read it before touching the no-video path.
 
-## HI-BOX-GEOMETRY-AND-TRAY-FIX (#6 cropped remote window) — LOCAL / UNMERGED (2026-12-09)
+## HI-BOX-GEOMETRY-AND-TRAY-FIX (#6 client-area crop of the WGC frame + #10 tray status numbers) — MERGED (FF) @ ba1fbbb999d4bea36e6bc240ca8418db8025834b (2026-12-09)
+
+**MERGED (FF) to main @ `ba1fbbb999d4bea36e6bc240ca8418db8025834b`**
+(HI-BOX-GEOMETRY-AND-TRAY-FIX integration — INTEGRATION, 2026-12-09):
+main fast-forwarded from `a77dd373ee49accf009372c858107c6925db1dbe`
+(== origin/main pre-merge; merge-base == pre-merge main, zero conflicts,
+linear FF) to `ba1fbbb999d4bea36e6bc240ca8418db8025834b` (== branch head
+== origin/agent/H-WINDOWS/HI-BOX-GEOMETRY-AND-TRAY-FIX) — exact: 2 commits
+(`0e67583b918c063ac2ee7f91681e7a27463f792c` fix(app) #10 tray status real
+numbers, `ba1fbbb999d4bea36e6bc240ca8418db8025834b` fix(capture) #6
+client-area crop of the WGC frame), HOST tree only, 7 files +737/−10:
+app/resources/en-US.rc (+7/−1), core/capture_crop.hpp (NEW +142),
+docs/STATUS.md (+91), tests/CMakeLists.txt (+25),
+tests/capture_crop_test.cpp (NEW +164), tests/tray_status_format_test.cpp
+(NEW +216), win32/capture/WgcCaptureSource.cpp (+102/−10) — zero
+client-tree/protocol edits. The two LOCAL entries below are CONVERGED by
+this record: their "LOCAL / UNMERGED" markers are SUPERSEDED; their
+root-cause analyses stand.
+
+**Independent re-verification (integrator, at the exact head `ba1fbbb`).**
+Mac host ctest RE-RUN at the tip: **424/424 passed, exit 0** (25.31 s;
+baseline 414 + 3 tray + 7 crop). All 10 new tests registered and passing
+individually (ctest #392-#401: TrayStatusFormat x3, CaptureCrop x7). The
+final main head after THIS docs-only record differs from the verified head
+`ba1fbbb` only in docs/STATUS.md (no build inputs) — the 424/424 run
+covers the final tree; a post-record re-run at the final head is recorded
+in the integration report. Windows runner at this exact tip was run by the
+fix child (build_ok; "100% tests passed out of 478", ctest_exit=0 —
+baseline 468 + 10) — the integrator did NOT re-run the runner (no specific
+doubt the Mac-side review could not resolve; the Win32 adapter
+WgcCaptureSource.cpp + en-US.rc are compile-gated on the PC and the
+fixer's build_ok at the tip is the compile evidence; the live host+client
+session was left untouched, PC checkout untouched). Protocol contract
+byte-identical: sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f` in BOTH
+trees; `git diff --name-only` confirms no protocol/client paths touched.
+Secret scan of the diff: clean (zero matches). All cited SHAs
+sweep-verified to resolve (`git rev-parse --verify <sha>^{commit}`); the
+fixer's STATUS entries cite no full SHAs (no corruption risk).
+
+**#6 crop-geometry review verdict: MERGE — the crop math and the
+WgcCaptureSource wiring are correct and mutually consistent.**
+Crop math (core/capture_crop.hpp, re-derived by the integrator):
+`computeCapturePoolMax` covers the FULL-window capture extent
+(query x dpi/96, worst-case de-virtualization, +8px margin, floor at the
+client dim; dpi==0 -> 96) so WGC cannot clamp the surface — the pre-fix
+defect (pool max = request/client geometry -> top-left clamp) is
+structurally eliminated; `scaleAnchorToSurface` scales the client-origin
+anchor by the MEASURED surface/window-rect ratio per frame (zero
+denominator/surface passes through — no division by zero);
+`computeClientCrop` delivers the CLIENT sub-rect at the announced client
+size, clamped inside the surface across a resize race (negative anchors
+clamp to 0, zero client dims yield a zero-size crop the handler skips), so
+the delivered frame never exceeds the encoder's declared size
+(win32/video/h264_encoder_mf.cpp DROPS oversized frames, pads smaller
+ones). Wiring (win32/capture/WgcCaptureSource.cpp): the pool max is
+recomputed in startOnThread from GetWindowRect + ClientToScreen +
+GetDpiForWindow BEFORE pool creation (the startSurface assignment is only
+a fallback floor); the frame handler scales the anchor per frame and
+crops with correct row-pitch/column offsets
+(`src + (crop.y+y)*RowPitch + crop.x*4`); the pre-fix size gate is
+retained for degradation; GetDpiForWindow has repo precedent
+(win32/windows/Win32WindowSource.cpp:87). Charmap pin verified:
+window 466x438 / client 452x401 @ (7,31) -> pool 474x446, crop (7,31,
+452,401), 7+452<=466 and 31+401<=438.
+
+**DPI-UNAWARE scaled-display limitation: ACCEPTED as a bounded,
+documented limitation — recorded as follow-up #2, NOT a merge blocker.**
+The host ships no manifest and no SetProcessDpiAwareness* call, so on a
+scaled display the Win32 rect queries are VIRTUALIZED while WGC surfaces
+are PHYSICAL. The self-calibrating measured-ratio anchor handles this:
+the delivered frame stays at the announced (declared) size anchored at
+the true client origin — no clipping of the delivered extent, encoder-safe
+by construction. At 100% DPI (the verified LIVE config) query space ==
+surface space and the crop is EXACT. A full-extent PHYSICAL client crop on
+a scaled display would need a scaler or a future DPI-awareness manifest
+change; the current behavior degrades gracefully (correct origin,
+declared-size frame), never crashes and never oversizes.
+
+**RED-via-stub faithfulness: ACCEPTED — the RED is genuine.** The pre-fix
+WgcCaptureSource delivery decision is Win32-inline and not
+macOS-compilable, so the #6 RED was verified against a stub modeling the
+pre-fix decision (pool max = request geometry; surface delivered as-is =
+top-left clamp). The stub is faithful to the pre-fix semantics — the diff
+shows the pre-fix pool was `SizeInt32 maxDim{req.width_px, req.height_px}`
+and the frame was delivered unmodified — and the RED fails for the RIGHT
+reasons: "pool_w >= 466, actual: 452" (pool below the capture extent) and
+crop.x/crop.y offsets 0 vs 7/31 (top-left clamp). The portable extraction
+(core/capture_crop.hpp) is the house-pattern testable surface (cf.
+cadence_redraw.hpp, encoder_geometry.hpp); the Win32 adapter's compile
+evidence is the runner build_ok at the tip.
+
+**Pool-max estimate: ACCEPTED as bounded degradation — recorded as
+follow-up #3.** The pool max is a worst-case estimate (de-virtualization +
+8px margin); an over-shoot only bounds allocation (WGC allocates surfaces
+at their natural size). Should the capture extent ever exceed the
+estimate, WGC would clamp again — degrading to the current behavior, never
+a crash: the retained size gate skips oversized surfaces and the crop
+clamp keeps every delivery <= the encoder's declared size.
+
+**#10 tray-status review verdict: MERGE.** The committed en-US.rc blob was
+verified by the integrator directly: IDS_STATUS_FORMAT is
+"Windows Host running on port %u (connections: %u, pairing sessions: %u)"
+(the transient doubled-path patch failure the fixer reported was a
+redundant late edit — the %u fix IS in the commit). TrayController.cpp:96
+passes exactly three (UINT) args — arity confirmed by reading the call
+site. tests/tray_status_format_test.cpp reads the REAL en-US.rc as plain
+text and pins (a) no positional %N, (b) exactly three wsprintf conversions
+all %u, (c) the rendered numbers ("...port 47987 (connections: 1, pairing
+sessions: 2)"). Sibling check RE-RUN by the integrator: repo-wide
+wsprintf/wprintf scan finds EXACTLY two call sites — TrayController.cpp:96
+(fixed) and :112 (IDS_PAIRING_CODE_FORMAT, `%s`, correct); no other
+positional `%N` string is consumed by a wsprintf-family formatter. Clean.
+
+**Follow-ups recorded (explicit):**
+1. LIVE PIXEL-LEVEL CONFIRMATION of the #6 crop (POST-DEPLOY E2E): the
+   session-0 runner cannot grant WGC consent (win32_wgc_capture_test skips
+   honestly) and the live host+client session was deliberately NOT
+   disturbed during integration — the end-user visual check that the
+   remote window is no longer cropped (charmap: grid bottom + Copy/Close
+   visible, right edge intact) is a post-deploy step on the next host
+   restart from the PC console.
+2. DPI-UNAWARE scaled-display full-PHYSICAL client crop: the current fix
+   delivers the correct client origin at the declared size on any DPI
+   (exact at 100% DPI — the live config); a full-extent physical crop on a
+   scaled display needs a DPI-awareness manifest change (process becomes
+   DPI-aware -> queries physical -> ratio 1) or a scaler stage. Bounded
+   limitation, recorded per the verdict above.
+3. Pool-max estimate bounded degradation: if a future capture extent ever
+   exceeds the worst-case estimate (query x dpi/96 + 8px), WGC clamps
+   again (degrades to pre-fix behavior, never a crash; size gate + crop
+   clamp keep delivery encoder-safe). Revisit the margin/de-virtualization
+   estimate only if size_skip counters appear under real resizes.
+
+## HI-BOX-GEOMETRY-AND-TRAY-FIX (#6 cropped remote window) — LOCAL / UNMERGED (2026-12-09) — SUPERSEDED by the MERGED record above
 
 **LOCAL / UNMERGED** — branch `agent/H-WINDOWS/HI-BOX-GEOMETRY-AND-TRAY-FIX`
 (TDD fix child, 2026-12-09; the INTEGRATION child reviews/merges). Owner
@@ -64,7 +198,7 @@ runner cycle covers both commits of this branch; the PC checkout is
 restored afterwards) — results are recorded in the branch report; the
 INTEGRATION child re-verifies at the exact head.
 
-## HI-BOX-GEOMETRY-AND-TRAY-FIX (#10 tray status placeholders) — LOCAL / UNMERGED (2026-12-09)
+## HI-BOX-GEOMETRY-AND-TRAY-FIX (#10 tray status placeholders) — LOCAL / UNMERGED (2026-12-09) — SUPERSEDED by the MERGED record above
 
 **LOCAL / UNMERGED** — branch `agent/H-WINDOWS/HI-BOX-GEOMETRY-AND-TRAY-FIX`
 (TDD fix child, 2026-12-09; the INTEGRATION child reviews/merges). Owner
