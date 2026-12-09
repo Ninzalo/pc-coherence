@@ -1,5 +1,119 @@
 # macOS Client — STATUS
 
+## HI-BOX-INPUT-AND-FPS-FIX (#7/#8 letterbox input mapping + #2 fps recovery gate) — MERGED (FF) (2026-12-09)
+
+Branch `agent/C-INPUT/HI-BOX-INPUT-AND-FPS-FIX` (2 commits on base
+main `bc17e468d29f1fbc90337563825c1c30bb6a576e`: `32a8c024f76178e02c534a6049acbd5cdcf80d2a`
+"fix(client): inverse-map mouse input through the letterbox fit rect"
++ `93a74c97f13d9bf99b43cdca3b7c579039710b52` "fix(client): gate
+frame-rate recovery on achieved flow + measured-rate ceiling") —
+**MERGED (FF)** (INTEGRATION, 2026-12-09): main fast-forwarded from
+`bc17e468d29f1fbc90337563825c1c30bb6a576e` to
+`93a74c97f13d9bf99b43cdca3b7c579039710b52` (merge-base == pre-merge
+main; zero conflicts; 7 files, +532/−32, ALL client-tree; zero
+host-tree / protocol edits — protocol sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+verified byte-identical on both trees). This merge record is a
+docs-only commit on top; its own SHA follows this line (house
+pattern).
+
+**Fix 1 — issues #7/#8 (mouse/click coordinates land in the letterbox
+bars).** `RemoteInputMapper.clientAreaPoint` gained an optional
+`InputRenderGeometry` (the renderer's CURRENT aspect-fit letterbox
+`ContentFit` + last frame size + the window's `dpiScalePercent`,
+supplied per event from `VideoSurfaceView` via
+`RemoteInputCaptureView.inputGeometryProvider`). WITH render state the
+captured point is inverse-mapped through the SAME fit rect the frame
+is drawn into (`(point − fitRect.min)/scaleFactor` → frame physical px
+→ wire LOGICAL client coordinates, y-flipped); points in a bar
+extrapolate outside the client area — preserved, NOT clamped (the
+existing no-clamp contract). WITHOUT render state (nothing presented
+yet, or a degenerate fit/frame size) the legacy full-bounds y-flip is
+returned VERBATIM — bit-identical. `VideoSurfaceView` retains
+`lastContentFit` on every successful render and clears it on teardown;
+`AppController` keeps `dpiScalePercent` in sync at creation and on
+`window.update`. TDD per the fixer: RED 18 verbatim failures vs the
+unfixed mapping; GREEN 0 (7 new cases in `InputRoutingSuite`).
+
+**Fix 2 — issue #2 (frame-rate target ran away against a dead or
+damage-limited stream).** `FrameRateControlModel.applyMetrics`
+recovery now requires ACTUAL FLOW (`decodeFps > 0` OR
+`hostMeasuredFps > 0`; a static window's retained stale-low latency
+sample is treated as no-data — the recover streak restarts), and each
+raise is clamped to `min(autoCapFps, target + raiseStepFps,
+max(decodeFps, hostMeasuredFps) * recoverMeasuredMarginFactor (1.2)
++ recoverMeasuredMarginFps (10))` — the new constants live in
+`FrameRateConstants`. At/below the clamp the raise is a no-op (same
+bound semantics as the cap: no repeated sends, the streak persists).
+TDD per the fixer: RED 17 verbatim failures; GREEN 0 (2 new cases in
+`FrameRateControlSuite`: static-window-never-ramps incl. hostMeasured
+0, and the damage-limited 45 fps clamp to 64 with exactly ONE request).
+
+**Flagged deviations — INTEGRATOR verdicts (both ACCEPT, verified
+against the actual code, not the fixer's paraphrase):**
+- **(a) DPI factor added to Fix 1:** ACCEPT. The originally-suggested
+  formula `(view_point − fitRect.min)/scaleFactor` omits the DPI
+  division and WOULD regress the no-bars case at DPI ≠ 100%: the wire
+  carries LOGICAL client coordinates — the host multiplies by
+  `dpi/100` (`remote-windows-host/core/input_router.cpp` `mapPoint`,
+  lines 50–55: "physical offset = logical * dpi / 100") — so the
+  client inverse map must divide the frame's PHYSICAL px by the DPI
+  ratio to yield logical wire coordinates. The added
+  `dpiRatio = dpiScalePercent/100` (0 = unknown → 1.0) is correct and
+  necessary. Pinned by tests: `mapperClientAreaPointNoBarsNativeScaleUnchanged`
+  asserts mapped == legacy at BOTH 100% AND 200% DPI (the factor
+  cancels when the content view is sized to the frame's logical size),
+  and `mapperClientAreaPointInverseLetterboxHighDpiWithBars` pins
+  bars + 200% (center → logical 1280x720/2). The no-render-state
+  fallback is the legacy expression returned verbatim (verified in the
+  diff) and pinned by
+  `mapperClientAreaPointWithoutRenderStateFallsBackToFullBounds`
+  (nil geometry / nil fit / zero frame size — all three flavors).
+- **(b) Fix 2 clamp substituting for the literal "only raise when
+  decodeFps < target*0.9" headroom clause:** ACCEPT. The literal
+  clause would break the pre-existing `policyRaisesOnSustainedRecover`
+  (target 30, `good` sample decodeFps 59 must raise to 35 — 59 is not
+  < 27). The achieved-rate clamp delivers the same runaway prevention
+  (a damage-limited 45 fps host clamps the target to 64 instead of
+  walking to the 240 cap — pinned by
+  `policyRecoverClampsTargetToAchievedRateDamageLimitedHost`, which
+  also asserts exactly ONE `frame_rate_request`), and
+  `policyRaisesOnSustainedRecover` still passes under the clamp
+  (ceiling 59*1.2+10 = 80.8 > 35). ALL pre-existing frame-rate tests
+  pass at the tip (full suite green — evidence below), including
+  degrade/hysteresis/bounds/pause.
+
+**Ownership scope — ACCEPT.** The fix spans C-INPUT/C-WINDOWS
+(`RemoteInputMapper.swift`, `VideoSurfaceView.swift`,
+`RemoteInputCaptureView.swift`, `AppController.swift` — issues #7/#8)
+and C-PERF (`FrameRateControl.swift` — issue #2), plus the two test
+suites. All edits are confined to `remote-windows-client/` (verified
+`git diff --name-only` — zero host-tree paths, zero protocol paths).
+This is a sanctioned fix campaign (the user authorized fixing all 13
+hi-box issues), so the cross-owner client edits are in scope; the
+integrator records this acceptance here. AGENTS.md was NOT edited.
+No secrets in the diff (grep clean).
+
+**INTEGRATION re-verification (separate reviewer, 2026-12-09, macOS
+27.2 CLT, Apple M5 Pro — AUTHORITATIVE; supersedes the fixer's
+pre-merge gate lines where they differ):**
+- Clean rebuild at the EXACT branch tip `93a74c97f13d9bf99b43cdca3b7c579039710b52`
+  (`rm -rf .build`, not the fixer's incremental artifacts):
+  `swift build` → Build complete! (33.40 sec), exit 0.
+  `swift build -c release` → Build complete! (28.05 sec), exit 0.
+  `swift run RemoteWindowsAppTests` →
+  **`TOTAL: 2768 checks across 26 suites, 0 failure(s)`**, exit 0
+  (the fixer's reported 2532 → 2768 reproduced independently at the
+  tip; the runner's "26 suites" label is the known stale hardcoded
+  string — pre-existing, cosmetic).
+- Win32 host targets: **NOT RUN** on macOS by design. Host tree
+  untouched by this diff — no Windows runner re-run required (no
+  host drift: `git diff --name-only bc17e468..93a74c9 -- remote-windows-host`
+  is empty).
+- Live session untouched: the running host+client session (Windows
+  Host PID 10428, macOS Client PID 82987) was NOT restarted or
+  disturbed; this merge does not redeploy the client binary.
+
 ## V7 NO-VIDEO FIX (client video presentation) — MERGED (FF) (2026-12-08)
 
 Branch `agent/C-WINDOWS/HI-BOX-NO-VIDEO-FIX-V7` (code head
