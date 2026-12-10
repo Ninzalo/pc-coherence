@@ -251,19 +251,28 @@ announced within ~1–2 s WITHOUT host restart + re-share flows. **Scanner
 liveness at the DISPATCH layer is the invariant (zero window events after a
 close = automatic FAIL).**
 
-### Verification
+### Verification (at head `00fef07`)
 
 - **Mac portable ctest: 439/439 PASS** (baseline 432 + 7 new
   `dispatch_queue_test` cases — FIFO event order, overflow drop-oldest + count,
   scan coalescing (newest wins), coalesce keeps event order, coalesce under a
   full queue, stop wakes a blocked popper, push-after-stop safe). TDD: the
   test was written RED first (missing `core/dispatch_queue.hpp` → compile
-  fail), then GREEN. Win32-only targets (AppController.cpp,
-  Win32WindowSource.cpp, PacedMfH264Encoder.hpp) are NOT RUN on macOS by
-  design — the Windows runner is their compile gate.
-- **PC runner build + unit-tests at head:** recorded in the evidence commit
-  below (build tree `C:\rwh\build`, runner `C:\rwh\rwh-runner.ps1`, baseline
-  492).
+  fail), then GREEN. Re-verified at `00fef07` after the title-read revert (the
+  revert touches only the Win32-only `Win32WindowSource.cpp` + this doc — no
+  Mac effect). Win32-only targets (AppController.cpp, Win32WindowSource.cpp,
+  PacedMfH264Encoder.hpp) are NOT RUN on macOS by design — the Windows runner
+  is their compile gate.
+- **PC runner build + unit-tests at head `00fef07`:** build `build_ok`; full
+  suite unit-tests **499/499 `tests_ok`** on the clean rerun (baseline 492 + 7
+  dispatch_queue). The FIRST full run was 498/499:
+  `MediaServerTest.ContinuousFeedMonotonicSeqDeliversEveryFrame` (#350) flaked
+  under load → passed in isolation on rerun AND the full rerun was clean →
+  classified a RECORDED FLAKE per the KNOWN FLAKE RULE. The bounded-title-read
+  regression test #459
+  `Win32WindowsRegistryTest.AnnouncesOwnTopLevelWithUuidIdentityAndGeometry`
+  PASSES in isolation after the revert (it FAILED at `1dc8802` — the cause of
+  the revert). (Build tree `C:\rwh\build`, runner `C:\rwh\rwh-runner.ps1`.)
 
 ## HI-BOX-CLOSE-FREEZE-PHASE2 — close-phase freeze PHASE 2: deferred capture teardown off the dispatch thread (scanner-liveness invariant) + chain-localizing instrumentation — MERGED (FF) @ 3173afe8e45eeed0dbc88ba56b572d2b86a86e57 (2026-12-10)
 
