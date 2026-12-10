@@ -10,7 +10,193 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
-## HI-BOX-CLOSE-FREEZE-PHASE2 — close-phase freeze PHASE 2: deferred capture teardown off the dispatch thread (scanner-liveness invariant) + chain-localizing instrumentation — LOCAL / UNMERGED (2026-12-10)
+## HI-BOX-CLOSE-FREEZE-PHASE2 — close-phase freeze PHASE 2: deferred capture teardown off the dispatch thread (scanner-liveness invariant) + chain-localizing instrumentation — MERGED (FF) @ 3173afe8e45eeed0dbc88ba56b572d2b86a86e57 (2026-12-10)
+
+**MERGED (FF) to main @ `3173afe8e45eeed0dbc88ba56b572d2b86a86e57`**
+(base `448931828a0f647f3d1acf09761becbaca46ec42`, exactly 2 commits —
+`2c0d61b815581d7652c7eb45f7e2395de8df3911` (code) +
+`3173afe8e45eeed0dbc88ba56b572d2b86a86e57` (docs evidence); true
+fast-forward, merge-base verified before merge; the branch ref
+`agent/H-FOUND/HI-BOX-CLOSE-FREEZE-PHASE2` is KEPT). The child entry below
+keeps its historical content; its "LOCAL / UNMERGED" marker is SUPERSEDED by
+this record.
+
+**Independent code review (INTEGRATOR — every claim re-read against the CODE
+at `2c0d61b`/`3173afe`, not the child's self-report):**
+
+- **(a) Queue design — CONFIRMED.** Dedicated mutex: `Impl` declares
+  `teardown_queue_mu` SEPARATELY from `mu`/`teardown_mu`
+  (`capture_session_manager.cpp:191-201`, comment: "Locked SEPARATELY …
+  the queue push must NEVER wait on a lock a wedged teardown holds").
+  `requestUnshare` (`:549-556`) takes `teardown_queue_mu` ONLY for the
+  push + `notify_one` — no adapter/encoder/worker calls, no `teardown_mu`
+  under it → can never block on a wedged teardown. `drainTeardownQueue`
+  (`:565-585`) pops front + erases under the queue mutex (`:573-576`) and
+  runs `unshareWindow` OUTSIDE it (`:582`) → the queue mutex is NEVER held
+  during teardown execution. Each queued id is popped exactly once (single
+  consumer, erase-at-pop).
+- **(b) Teardown-thread lifecycle — CONFIRMED (claim: same dtor exposure
+  as pre-deferral).** Ctor-spawned eagerly (`:220`, "so the FIRST queued
+  teardown never races thread creation"); dtor sets the stop flag under
+  the queue mutex (`:233`), notifies, and JOINS (`:236`) BEFORE the
+  all-session sweep (`:252`) — the sweep is a superset (pending queue
+  entries are covered; `unshareWindow` idempotent). Exposure check: a
+  PERMANENTLY wedged in-flight `unshareWindow` (OS-internal step before
+  any bounded join) blocks the dtor join — but pre-deferral the sweep
+  itself called `unshareWindow` inline on the dtor thread (`:252`), so a
+  wedge there hung the destructor identically: NO new exposure, NO bound
+  added. Minor note: the dtor comment's "every wait inside unshareWindow
+  is bounded" is true for the manager-side joins (`joinAndRelease`
+  `:327-329`, `worker_join_timeout_ms`) but the adapter's `stopSurface`
+  OS-internal steps are NOT manager-bounded — that is exactly the
+  documented residual (teardown thread can wedge; scanner + client
+  unaffected), not a behavioral concern.
+- **(c) Both dispatch entry points defer; stop_streaming stays
+  synchronous; no double-teardown race — CONFIRMED.** Remove branch:
+  `requestUnshare(n.window_id)` (`capture_session_manager.cpp:1038`, was
+  inline `unshareWindow`); vanished-session loop:
+  `requestUnshare(rec.window_id)` + `capture.unshare_queued
+  trigger=session_gone` (`app/AppController.cpp:543-547`);
+  `stop_streaming` KEEPS the synchronous `unshareWindow` through
+  `CaptureSessionStopperAdapter::stop` (`AppController.cpp:1010` — the
+  service expects a sync result; the signaling thread is not the scanner).
+  Race analysis: all paths converge on `unshareWindow`, serialized by
+  `teardown_mu` (`:479`); a second caller for the same id finds no session
+  → `None` (idempotent, `:483-484`); window ids are fresh UUIDs
+  (`window_registry.cpp:237` makeUuid — no id reuse/ABA) and a destroyed
+  window produces no further notifications → a queued unshare can never
+  race a re-share. Duplicates idempotent.
+- **(d) Instrumentation — CONFIRMED (rule-9 clean + matrix derivable).**
+  host.log: `capture.unshare_queued {window, trigger=registry_remove}`
+  (`AppController.cpp:417`), `{trigger=session_gone}` (`:543`), and
+  `capture.window_released {window}` via the encoded sink's
+  `onWindowReleased` (`:856`). stderr: `stop_enter` logged at
+  `stopSurface` entry BEFORE the `impl_->mu` acquisition
+  (`WgcCaptureSource.cpp:1096` vs the lock at `:1099` — verified by
+  reading the code order); `worker_parked` at the worker's idle-wait
+  ENTRY before `stop_cv.wait` (`:850`); `teardown_stage=<stage>` ×6
+  (`:871/875/881/891/901/938` — cadence_join/frame_wait/event_detach/
+  session_close/pool_close/couninitialize), surfaced independently of
+  `join_timeout`. Tokens carry window id + stage + timestamp only — no
+  window contents/typed text/secrets (rule 9). Every matrix cell is
+  derivable from the emitted lines: clean → queued → released +
+  `[wgc] stop`; queued-without-released ⇒ wedge inside `unshareWindow`;
+  `stop_enter` ABSENT (with queued present) ⇒ block between manager queue
+  and adapter; `stop_enter` present, no worker line ⇒ requestStop/join;
+  `worker_parked` without `teardown_stage` ⇒ requestStop never arrived;
+  `teardown_stage=X` without `[wgc] stop` ⇒ worker wedged at stage X.
+- **(e) Phase-1 bounded joins intact (second layer) — CONFIRMED.** The
+  entire diff's deletions in `capture_session_manager.cpp` are the ctor
+  body line and the inline `unshareWindow` call in the Remove branch
+  (numstat 91+/2-); `joinAndRelease` (`:327`, bounded by
+  `worker_join_timeout_ms` `:329`), `leakSessionEntry`, and the worker-exit
+  handshake are byte-unchanged; the `WgcCaptureSource.cpp` diff is purely
+  ADDITIVE instrumentation (36+/0-) — `joinWorkerBounded`/`join_timeout`/
+  `worker_exited` untouched.
+- **(f) Safeguards unchanged — CONFIRMED.** The 6-file diffstat contains
+  only the reviewed hunks; no watchdog, b80c7c2 exhaustion, 89b3c85
+  teardown-semantics, 7bc84ca WI2-queue, or 0bbeffe wedge-fix code is
+  touched or weakened (24 `stall_watchdog|exhaust|worker_join_timeout`
+  sites present at head; the wedge-fix re-verification PASSED pre-close in
+  the same live run — `0bbeffe` holds).
+- **(g) The TWO updated tests — CONFIRMED legitimate, NOT weakened.**
+  `ParentRetentionDialogDestroyStopsOnlyDialog`: synchronous
+  `EXPECT_FALSE(fx.mgr->isShared(idd))` replaced by
+  `ASSERT_TRUE(waitFor([&] { return !fx.mgr->isShared(idd); }))` with the
+  stateOf/stopCount assertions PRESERVED — release is still REQUIRED, now
+  bounded (the house bounded-wait idiom: persistent fact, 2 ms poll, 5 s
+  cap, final `pred()` re-check — not a fixed sleep, not a removed
+  assertion). `SourceClosedExhaustsBoundedAttempts`: same substitution for
+  "Remove still cleans up". Both encoded the OLD inline contract (the
+  teardown is now asynchronous BY DESIGN — the intended behavior change).
+- **(h) The THREE new tests — CONFIRMED genuine.** `WedgingStopSource::
+  stopSurface` enters (`entered_` flag) then sleeps 1 h forever — the
+  wedged OS-internal step, the close-phase wedge class. Test 1 runs
+  `requestUnshare` on a separate thread + `waitFor(..., 3000)`; on block
+  it detaches + leaks and FAILs with the EXACT production symptom
+  ("dispatch-thread dead-stop"); Test 2 drives the REAL production entry
+  point `onRegistryNotification(Remove)`; both then assert
+  `entered()` within 3000 ms (the deferred teardown RUNS — the queue does
+  not drop it). Timing: healthy path observed 13-18 ms vs the 3000 ms
+  bound (>100× margin); the failure path is deterministic (permanent
+  wedge), not racy; the bounded-leak model (never destroy the manager)
+  avoids the dtor-join hang by design. `DeferredUnshareExecutesFull
+  Teardown` exercises the FULL healthy deferred teardown (adapter
+  `stopCount>=1` + `!isShared` + state != Running). All five fix-touched
+  tests pass in the integrator's clean runs.
+- **Proto/client integrity — PASS.** `git diff 4489318..3173afe --
+  remote-windows-host/protocol remote-windows-client` EMPTY; proto sha256
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  identical in host canonical + client pinned snapshot.
+
+**Independent RED reproduction (INTEGRATOR — scratch worktree at
+`2c0d61b`, both seams flipped to pre-deferral inline semantics
+(`requestUnshare` → `unshareWindow`; Remove branch → `unshareWindow`),
+fresh build, both wedge tests):**
+
+```
+[  FAILED  ] CapturePipeline.RequestUnshareNeverBlocksDispatchThreadOnWedgedAdapter (3003 ms)
+requestUnshare blocked on a wedged adapter teardown — the dispatch-thread dead-stop (HI-BOX-CLOSE-FREEZE-PHASE2)
+[  FAILED  ] CapturePipeline.RemoveNotificationDefersTeardownOffDispatchThread (3012 ms)
+onRegistryNotification(Remove) blocked on a wedged adapter teardown — the dispatch-thread dead-stop (HI-BOX-CLOSE-FREEZE-PHASE2)
+[==========] 2 tests from 1 test suite ran. (6016 ms total)
+[  PASSED  ] 0 tests.  [  FAILED  ] 2 tests
+```
+
+Matches the child's RED (3011/3003 ms) — the tests genuinely pin the
+pre-fix dispatch-thread dead-stop.
+
+**Integration verification (INTEGRATOR, Mac):**
+
+- CLEAN rebuild at branch head `3173afe`: build dir wiped, fresh configure
+  (RelWithDebInfo), `cmake --build -j8` exit 0 (zero compile errors; only
+  pre-existing gtest char8_t/duplicate-library warnings), FULL portable
+  ctest: **432/432 passed, exit 0, 27.78 s**. Post-merge re-run at main
+  head `3173afe`: **432/432 passed, exit 0, 28.05 s**. NEW BASELINE:
+  Mac 432 (was 429) / PC 492 (was 489). This merge-record commit is
+  docs-only — test-equivalent per house rule. Win32-only targets NOT RUN
+  on macOS by design (root AGENTS.md).
+- Windows-side evidence at `2c0d61b` is CHILD-REPORTED (PC runner
+  build_ok with compile gates for all three changed Win32 files; unit
+  tests "100% tests passed out of 492", ctest_exit=0, log
+  `C:\rwh\diag\ut-2c0d61b815581d7652c7eb45f7e2395de8df3911.log`; the
+  5 fix-touched tests all Passed; flake rule NOT triggered). The integrator
+  re-ran no PC commands (scope: Mac rebuild + merge only); the DEPLOY child
+  re-runs the PC runner at the merged head. The DECISIVE acceptance is the
+  live E2E gate below.
+
+**FOLLOW-UPS (recorded at merge):**
+
+1. **DEPLOY the merged head + LIVE E2E close-phase gate = the DECISIVE
+   acceptance for this hardening.** Next children: close_app → (i)
+   `[wgc] stop` OR a residual-wedge marker per the localization matrix,
+   (ii) `window_remove` emitted + client video window tears down,
+   (iii) `streams→0`, (iv) a subsequent launch announced within ~1-2 s
+   WITHOUT host restart + re-share flows. Scanner liveness is an
+   INVARIANT: zero window events after a close = automatic FAIL.
+2. If a residual wedge occurs, the instrumentation NAMES the exact step
+   (matrix in the child entry above): queued-without-released ⇒ inside
+   `unshareWindow`; `stop_enter` absent ⇒ between manager queue and
+   adapter; `worker_parked` without `teardown_stage` ⇒ requestStop never
+   arrived; `teardown_stage=X` without `[wgc] stop` ⇒ worker wedged at X —
+   that names the next narrower fix target.
+3. Test-count baseline update: **Mac 432 / PC 492** (baseline +3 per tree).
+4. Teardown-thread exposure: a PERMANENTLY wedged in-flight `unshareWindow`
+   blocks the dedicated teardown thread (the stream may leak; scanner +
+   client unaffected — the invariant holds); the dtor join exposure equals
+   the pre-deferral code (the sweep called `unshareWindow` inline).
+5. Transient delivery bursts RECURRED at higher frequency in the
+   2026-12-10 run (~7 in 2.5 min, self-recovering 2-10 s, keyframe-resend
+   terminated — the V6-class gap-cascade signature): delivery-cadence
+   TRIAGE item, NOT fixed here.
+6. #6 clipping re-fix still OPEN (announced 465x538 vs capture 452x401).
+7. `onEncoderRecovered` production-override monitoring gap still OPEN
+   (wedge-residual review pattern item 3).
+8. The wedged-live host PID 12124 (2026-12-10 evidence) recovers via the
+   deploy's in-place restart (sanctioned pattern) — the live session was
+   untouched by this integration.
+
+## HI-BOX-CLOSE-FREEZE-PHASE2 — close-phase freeze PHASE 2: deferred capture teardown off the dispatch thread (scanner-liveness invariant) + chain-localizing instrumentation — LOCAL / UNMERGED (2026-12-10) — SUPERSEDED by the MERGED record above
 
 **Branch:** `agent/H-FOUND/HI-BOX-CLOSE-FREEZE-PHASE2` (base main
 `448931828a0f647f3d1acf09761becbaca46ec42` = the Phase-1 integration merge).
