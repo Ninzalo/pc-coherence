@@ -383,16 +383,16 @@ TEST_F(Win32WindowsRegistryTest, AnnouncesOwnTopLevelWithUuidIdentityAndGeometry
   EXPECT_EQ(rec.title, title);
   const std::string class_ascii(class_name_.begin(), class_name_.end());
   EXPECT_EQ(rec.window_class, class_ascii);
-  // Client-area geometry (the WGC capture surface), same process =>
-  // same DPI context as the adapter thread.
-  RECT rc{};
-  ASSERT_TRUE(GetClientRect(main, &rc));
-  POINT origin{rc.left, rc.top};
-  ASSERT_TRUE(ClientToScreen(main, &origin));
-  EXPECT_EQ(rec.x, origin.x);
-  EXPECT_EQ(rec.y, origin.y);
-  EXPECT_EQ(rec.width_px, static_cast<uint32_t>(rc.right - rc.left));
-  EXPECT_EQ(rec.height_px, static_cast<uint32_t>(rc.bottom - rc.top));
+  // Streamed geometry (HI-BOX-DELIVERED-FRAME-GEOMETRY, #6/#7): the
+  // WINDOW rect — the WGC CreateForWindow capture region — NOT the
+  // client rect. Same process => same DPI context as the adapter
+  // thread.
+  RECT wr{};
+  ASSERT_TRUE(GetWindowRect(main, &wr));
+  EXPECT_EQ(rec.x, wr.left);
+  EXPECT_EQ(rec.y, wr.top);
+  EXPECT_EQ(rec.width_px, static_cast<uint32_t>(wr.right - wr.left));
+  EXPECT_EQ(rec.height_px, static_cast<uint32_t>(wr.bottom - wr.top));
   EXPECT_GE(rec.dpi_scale_percent, 25u);
   EXPECT_LE(rec.dpi_scale_percent, 400u);
   EXPECT_EQ(rec.visible, visible_ctx_);
@@ -407,6 +407,45 @@ TEST_F(Win32WindowsRegistryTest, AnnouncesOwnTopLevelWithUuidIdentityAndGeometry
     EXPECT_EQ(rec.z_order_rank, -1);
   }
   EXPECT_EQ(rec.surface_kind, core::WindowSurfaceKind::IndependentTopLevel);
+}
+
+// HI-BOX-DELIVERED-FRAME-GEOMETRY (#6, the regression test that would
+// have caught the clipping): the registry record's geometry IS the WGC
+// CreateForWindow capture region — the WINDOW rect, NOT the client
+// rect. The WGC item captures the FULL window (title bar + borders),
+// and the capture frame pool is sized from the record; a client-rect
+// record makes the pool SMALLER than the capture region, so WGC clamps
+// every delivered surface to the pool max anchored at the window
+// top-left — the frame is the window's top-left region with the client
+// right/bottom sliced off (live: window 466x438, client 452x401, the
+// delivered frame missing ~14px right + ~37px bottom). Pre-fix the
+// record carried GetClientRect, which is NOT the capture region for a
+// caption window — this test asserts the record IS the window rect.
+TEST_F(Win32WindowsRegistryTest, RecordGeometryIsTheWgcCaptureRegion) {
+  StartSource();
+  // A caption window (WS_OVERLAPPEDWINDOW): client rect < window rect.
+  HWND w = CreateTopLevel(L"RWH-Test-CaptureRegion", WS_VISIBLE, nullptr,
+                          120, 120, 466, 438);
+  const core::WindowRecord rec = AwaitTracked(w);
+  // The capture region (WGC CreateForWindow) is the WINDOW rect.
+  RECT wr{};
+  ASSERT_TRUE(GetWindowRect(w, &wr));
+  const uint32_t win_w = static_cast<uint32_t>(wr.right - wr.left);
+  const uint32_t win_h = static_cast<uint32_t>(wr.bottom - wr.top);
+  // Sanity: a caption window's client rect is strictly smaller than its
+  // window rect (otherwise this proves nothing about the crop).
+  RECT cr{};
+  ASSERT_TRUE(GetClientRect(w, &cr));
+  const uint32_t cli_w = static_cast<uint32_t>(cr.right - cr.left);
+  const uint32_t cli_h = static_cast<uint32_t>(cr.bottom - cr.top);
+  ASSERT_LT(cli_w, win_w);
+  ASSERT_LT(cli_h, win_h);
+  // The record geometry IS the window rect (the capture region) — the
+  // pool sized from it covers the full-window capture (no clamp crop).
+  EXPECT_EQ(rec.x, wr.left);
+  EXPECT_EQ(rec.y, wr.top);
+  EXPECT_EQ(rec.width_px, win_w);
+  EXPECT_EQ(rec.height_px, win_h);
 }
 
 // HI-BOX-SCANNER-WEDGE-PHASE4 (H-FOUND): wedge-class regression — a window
@@ -679,12 +718,13 @@ TEST_F(Win32WindowsRegistryTest, ProgrammaticResizeUpdatesRegistryGeometry) {
 
   // The registry must pick up the new geometry (bounded; the hook is
   // the low-latency path, the 500 ms scan is the backstop). The
-  // registry stores CLIENT-area geometry — compute the expected value
-  // the same way the adapter does (GetClientRect).
-  RECT rc{};
-  ASSERT_TRUE(GetClientRect(w, &rc));
-  const uint32_t exp_w = static_cast<uint32_t>(rc.right - rc.left);
-  const uint32_t exp_h = static_cast<uint32_t>(rc.bottom - rc.top);
+  // registry stores the WINDOW rect (the WGC capture region —
+  // HI-BOX-DELIVERED-FRAME-GEOMETRY) — compute the expected value the
+  // same way the adapter does (GetWindowRect).
+  RECT wr{};
+  ASSERT_TRUE(GetWindowRect(w, &wr));
+  const uint32_t exp_w = static_cast<uint32_t>(wr.right - wr.left);
+  const uint32_t exp_h = static_cast<uint32_t>(wr.bottom - wr.top);
   ASSERT_TRUE(WaitUntil([&] {
     auto r = registry_.findByHwnd(key);
     return r && r->width_px == exp_w && r->height_px == exp_h;
@@ -694,7 +734,7 @@ TEST_F(Win32WindowsRegistryTest, ProgrammaticResizeUpdatesRegistryGeometry) {
   const auto r = registry_.findByHwnd(key).value();
   EXPECT_EQ(r.width_px, exp_w);
   EXPECT_EQ(r.height_px, exp_h);
-  // SWP_NOMOVE: the (client-area) position is unchanged.
+  // SWP_NOMOVE: the position is unchanged.
   EXPECT_EQ(r.x, base.x);
   EXPECT_EQ(r.y, base.y);
 

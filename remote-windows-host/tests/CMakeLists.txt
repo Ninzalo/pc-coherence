@@ -98,6 +98,17 @@ set(RWH_TESTS
   # MF_E_INVALIDMEDIATYPE). Pure arithmetic — runs on any host; the
   # win32 encoder .cpp is NOT RUN on macOS by design.
   encoder_geometry_test
+  # HI-BOX-DELIVERED-FRAME-GEOMETRY (issues #6/#7): portable unit tests
+  # for the streamed-geometry contract (core/stream_geometry.hpp — the
+  # WINDOW rect / WGC capture region, NOT the client rect) and the
+  # input-mapping round-trip through the REAL InputRouter. Issue #6: the
+  # record carried the client rect while WGC CreateForWindow captures
+  # the full window, so the pool clamp cropped the delivered frame
+  # (right/bottom sliced). Issue #7 (shared root cause): the client-rect
+  # mapping origin offset every click by the non-client delta. Pure
+  # geometry + routing arithmetic — runs on any host; the WGC live path
+  # is pinned by win32_windows_registry_test (RecordGeometryIsTheWgcCaptureRegion).
+  stream_geometry_test
   # HI-BOX-NO-VIDEO-FIX-V4 (Fix 1): portable unit tests for the WGC
   # cadence redraw-flag policy (core/cadence_redraw.hpp — async
   # RDW_INVALIDATE|RDW_ALLCHILDREN). The live DIAG (2026-12-07) had the
