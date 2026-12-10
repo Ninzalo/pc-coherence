@@ -10,6 +10,238 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
+## HI-BOX-DELIVERED-FRAME-GEOMETRY — #6 delivered-frame clipping + #7 cursor-mapping offset: the STREAMED geometry IS the WGC capture region (the WINDOW rect), not the client rect — branch `agent/H-FOUND/HI-BOX-DELIVERED-FRAME-GEOMETRY` (base `09e5567d69f4965cd0ed1412744fca313522ed85` == origin/main pre-branch), PUSHED UNMERGED — awaiting INTEGRATION review + FF merge (2026-12-10)
+
+**Status: FIX child — branch pushed UNMERGED.** Two commits on the branch:
+`92ea71a` (test(core): the RED contract seam + tests) and the fix commit
+`fix(win32): stream the WINDOW rect (the WGC capture region) — fixes #6
+clipping + #7 input offset`. The integration child reviews the diff,
+FF-merges to `main`, and re-verifies at the MERGED head. This entry is
+the FIX child's record (symptom / measured geometry / root cause / fix /
+regression test / verification + the post-deploy note). Fulfils the
+REVERT6-AND-LIVELOCK follow-up (#a): "Issue #6 is REOPENED ... a
+dedicated re-fix task is REQUIRED ... Do NOT re-land the ba1fbbb crop
+shape."
+
+### Symptom (live E2E, image `09e5567`, Character Map window)
+
+- **#6 clipping:** the streamed remote window shows the window's
+  TOP-LEFT region with the client right (~14 px) + bottom (~37 px)
+  SLICED off — glyphs cut mid-character; the bottom "Characters to
+  copy" / Copy / Close controls (present in the real client area) are
+  ABSENT. The frame's aspect ratio matches the announced size, so it is
+  not an aspect distortion — it is a WRONG-REGION crop.
+- **#7 cursor mapping:** clicks in the streamed window do NOT map to the
+  same logical point as on the real PC (a background click produced no
+  glyph selection; an escalated foreground click also produced none).
+
+### Measured geometry (the ground truth)
+
+| rect | origin (x,y) | size (w×h) |
+|---|---|---|
+| WINDOW (`GetWindowRect` — the WGC capture region) | window origin | **466×438** |
+| CLIENT (`GetClientRect` + `ClientToScreen`) | +7, +31 | **452×401** |
+| ANNOUNCED (the window record) | client origin | 452×401 |
+
+The non-client delta is **(7, 31)**. The announced size IS the client
+rect; WGC captures the FULL window.
+
+### Root cause (file:line — ONE inconsistent geometry; #7 shares it)
+
+The pipeline agreed on nothing: the record/announce said CLIENT, the
+capture/pool/frame said WINDOW.
+
+1. **Announce/record = CLIENT rect.** `win32/windows/Win32WindowSource.cpp`
+   `MakeFullInfo` (pre-fix :158-171) reported `GetClientRect` +
+   `ClientToScreen` (client size + client origin) as the record
+   geometry. The registry copies it into `WindowRecord`;
+   `app/window_emitter.cpp` `buildAnnounce` puts it on the wire (the
+   proto documents "Source client-area geometry").
+2. **Capture = FULL window.** `win32/capture/WgcCaptureSource.cpp:435`
+   creates the WGC item with `IGraphicsCaptureItemInterop::
+   CreateForWindow(hwnd)` — the FULL window rect (466×438), title bar +
+   borders included.
+3. **Pool = the record (client).** `WgcCaptureSource.cpp:981-982` sets
+   the pool max from `req.width_px/height_px`; `:490-493` sizes the
+   free-threaded frame pool `maxDim` from it.
+   `core/capture_session_manager.cpp:992-993` builds the request from
+   the record. So the pool (452×401) is SMALLER than the capture region
+   (466×438).
+4. **The clamp crop (#6).** WGC clamps every delivered surface to the
+   pool max dimension, anchored at the window TOP-LEFT — the delivered
+   frame is the window's top-left region (title bar + top of client);
+   the client right/bottom is sliced. The size-skip gate
+   (`WgcCaptureSource.cpp:542-548`) NEVER fires (the clamped surface
+   never EXCEEDS the pool — `size_skip=0` across 117k+ live frames), so
+   the stream "flowed" carrying the wrong region. The encoder is
+   declared at the record geometry (`capture_session_manager.cpp:752`)
+   and the clamped frame fits it (pad-never-crop), so nothing errored.
+5. **The mapping offset (#7).** `core/input_router.cpp:47-63`
+   `mapPoint`: `screen = record origin + logical*dpi/100`, record
+   origin = the CLIENT origin. But the DELIVERED frame's (0,0) is the
+   WINDOW's top-left (the client mapper `RemoteInputMapper.
+   clientAreaPoint` inverse-maps through the frame). Every mapped click
+   is therefore offset by the non-client delta (7,31) — clicks land at
+   the wrong remote point. **#7 SHARES the #6 root cause:** one geometry
+   (the record) disagreed with the frame it was mapping onto.
+
+### Why ba1fbbb was reverted (the constraint honored)
+
+The previous #6 fix (`ba1fbbb`, REVERTED by `9d9c0e9` / merged record
+`b80c7c2`) cropped the frame to a client sub-rect, with the crop anchor
+scaled by a FRESH `GetWindowRect` read at capture START — ~20 s AFTER
+the announce's `GetClientRect` read at window CREATION. A window resize
+in between mismatched the announce geometry vs the pool-derived capture
+geometry (announced client 465×538 vs pool-derived winrect 466×438 — a
+client area CANNOT be taller than its window rect) → the encoder was
+fed frames whose geometry mismatched the declared size → the MF H.264
+encoder WEDGED ~5-9 s in (P0; frozen at `frames_stored=92/
+packets_sent=91` or `272/271`; delivery never recovered). It also never
+fixed #6 (the delivered frame was STILL clipped). **This fix does NOT
+re-land that crop shape:** no per-frame crop, the pool stays the
+request geometry, `win32/capture/WgcCaptureSource.cpp` is UNTOUCHED
+(verified — the branch diff has no win32/capture edit). The fix is a
+CONSISTENT geometry (one window-state read), not a crop.
+
+### The fix (the minimal geometry-consistency fix)
+
+Make the whole contract the WINDOW rect (= the WGC capture region),
+from ONE window-state read:
+
+- **New portable seam `core/stream_geometry.hpp`:** `WindowRects` (the
+  window + client rects as read together) + `streamedGeometry()` — the
+  DECISION (the streamed geometry IS the window rect). House pattern
+  cf. `core/encoder_geometry.hpp` (the decision factored out of the
+  Win32-only adapter, unit-testable on macOS).
+- **`win32/windows/Win32WindowSource.cpp` `MakeFullInfo`:** read
+  `GetWindowRect` + `GetClientRect` TOGETHER (one window-state update —
+  the announce-vs-capture consistency requirement), fill `WindowRects`,
+  and take the record geometry from `streamedGeometry()` (the window
+  rect). The record now IS the capture region.
+- **Everything downstream derives from the record** (no further edits
+  needed): the announce carries the window rect; the capture pool (sized
+  from the record) now COVERS the full-window capture region (no clamp
+  crop — #6 fixed); the encoder is declared at the record; the
+  input-mapping origin (record x/y) is the frame's own top-left (no
+  click offset — #7 fixed). They agree BY CONSTRUCTION.
+- **Intended behavior confirmed:** the delivered frame is the FULL
+  window (title bar included) — the user sees/moves the whole window,
+  and the client-side input mapping (which inverse-maps through the
+  delivered frame) is consistent with it. The client tree is UNCHANGED
+  (its mapper/geometry/resize consumers work off the announced +
+  delivered geometry; verified no client edit is required — the resize
+  controller derives its requested size from the local drag + DPI, not
+  the announced w/h).
+- **Phase 1-4 invariants preserved:** the wedge cure (bounded title
+  read, scanner liveness), the leak fix (encoder exhaustion bound), the
+  teardown chain, and the bounded-leak philosophy are UNTOUCHED (the
+  diff touches no capture_session_manager / WgcCaptureSource / encoder
+  logic). No protocol change (the wire schema is identical; the
+  x/y/width/height SEMANTICS shift from client to window rect —
+  wire-compatible, the client works unchanged). No new deps.
+
+### Regression tests (TDD RED-first)
+
+- **Portable `tests/stream_geometry_test.cpp` (NEW, 3 cases):** the
+  streamed geometry IS the window rect (not the client rect); it covers
+  the capture region (the #6 clamp rationale); and a frame point
+  round-trips to its OWN screen position through the REAL `InputRouter`
+  (the #7 fix).
+  - **RED (Mac, pre-fix seam wired to the client rect — verbatim):**
+    `StreamedGeometry.IsTheWindowRectNotTheClientRect` — `g.x Which is:
+    107 / kWinX Which is: 100`, `g.width_px Which is: 452 / kWinW Which
+    is: 466`; `StreamedGeometry.StreamedGeometryCoversTheCaptureRegion`
+    + `StreamedGeometryInputRoundTrip.FramePointMapsToItsOwnScreenPosition`
+    FAILED (the norm offset by the non-client delta). **3/3 FAILED.**
+  - **GREEN (post-fix):** **3/3 PASSED.**
+- **Win32 `tests/win32_windows_registry_test.cpp`:** the focused
+  `RecordGeometryIsTheWgcCaptureRegion` (the record geometry IS
+  `GetWindowRect` — the capture region; pre-fix it carried
+  `GetClientRect`, which is NOT the capture region for a caption window
+  — RED on the Windows runner pre-fix, GREEN post-fix) + the two
+  existing geometry assertions updated to the window-rect contract
+  (`AnnouncesOwnTopLevelWithUuidIdentityAndGeometry`,
+  `ProgrammaticResizeUpdatesRegistryGeometry`). The Windows runner is
+  the compile gate for the Win32 targets (NOT RUN on macOS per
+  AGENTS.md).
+
+### Verification
+
+- **Mac ctest (FULL clean rebuild — build dir wiped, fresh configure +
+  full build):** **446/446 passed, exit 0** (22.17 s) — baseline 443 +
+  the 3 new `stream_geometry_test` cases (#403-#405, all GREEN). Win32
+  app targets NOT RUN on macOS (compile gate only).
+- **PC runner (Windows) full suite at the branch head, via the standard
+  detached runner:** the runner checks out the PUSHED branch; its count
+  (baseline 504 + the 3 new portable cases; the 6 desktop-dependent
+  session-0 skips expected; the #353
+  `MediaServerTest.ContinuousFeedMonotonicSeqDeliversEveryFrame` known
+  load-flake isolated+full-rerun rule) + the Win32 contract-test verdict
+  are recorded in the follow-up docs-only verification commit + the FIX
+  report (no build inputs change between the verified head and that
+  commit). The Windows runner is the compile gate for the Win32 targets.
+- **RED reproduction for the integration child:** flipping
+  `streamedGeometry()` back to the client rect (or `MakeFullInfo` back
+  to `GetClientRect`) re-fails the contract tests — the tests are
+  genuine regression guards.
+
+### Post-deploy live verification (`09e5567`, the confounded-issue re-verification)
+
+The P0 memory-leak fix (`HI-BOX-HOST-MEM-LEAK`, merged @ `5ce2257`) is
+verified **CURED_UNDER_LOAD**: two ~15.5-min sampled windows under
+induced load showed host private commit +941 MB ENTIRELY in discrete
+~92-108 MB steps correlating 1:1 with 10 `encoder_recycled` events, FLAT
+between steps, no time-based climb; `encoder_recycle_exhausted=0`;
+`scanner_liveness` continuous. The same re-verification on the healthy
+host found the REAL (non-memory) defects this work addresses + the
+separate follow-ups: **#5** `close_app` close_refused (the Calculator
+window released 4 s after announce before close), **#7** cursor-mapping
+offset (SHARED with this #6 geometry — fixed here), **#9** Notepad
+windowless launch reproduces on a healthy host (the Win11 packaged-
+Notepad launch path), **#11** only 1 of 3 launched apps streams (a
+consequence of #9 + the Calculator window-release). **This work addresses
+#6 (+ #7).** #5/#9/#11 are SEPARATE follow-ups.
+
+### Interface-change requests (cross-owner — NOT edited here, single-writer rule)
+
+The fix changes the SEMANTICS of the announced geometry (client rect →
+window rect); the wire schema is unchanged. These cross-owner comments
+are now stale and should be updated by their owners (no functional
+impact; the client works unchanged):
+
+- `protocol/remote_windows.proto` (CONTRACT): the `WindowAnnounce`
+  x/y/width_px/height_px comment says "Source client-area geometry" —
+  now the WINDOW rect (the capture region). (No wire change.)
+- `core/input_router.cpp:50-52` (H-INPUT): the `mapPoint` comment says
+  the record carries the "client-area origin" — now the window-rect
+  origin (= the frame's top-left). The CODE is correct unchanged
+  (`screen = origin + logical*dpi`); only the comment is stale.
+- `app/window_emitter.cpp` (app owner): the `buildAnnounce` comment says
+  "Client-area geometry in physical pixels (the WGC capture surface)" —
+  now the window rect (= the WGC capture surface).
+- `core/capture_source.hpp:76` (H-MEDIA): the
+  `CaptureSurfaceRequest.width_px/height_px` comment says "expected
+  client-area size" — now the window-rect (capture-region) size.
+- Client tree (C-WINDOWS/C-CONTRACT): `RemoteInputMapper.swift` /
+  `RemoteWindowGeometry.swift` / `ProtocolTypes.swift` comments reference
+  "client-area" / the client rect — now the window rect. (Minor
+  follow-up: `RemoteWindowResizeController` derives the requested client
+  size from the local content size, which under the window-rect frame is
+  the window display size — a border-sized inaccuracy in the secondary
+  resize flow.)
+
+### Follow-ups
+
+- (a) The integration child reviews the diff + FF-merges + verifies at
+  the merged head (re-run the Mac ctest + the PC suite at the merged
+  revision).
+- (b) Live E2E confirmation (a separate child): the delivered frame is
+  the full window (no right/bottom slice) + clicks map to the correct
+  remote point (the #6/#7 live gate). NOT run here (the live host PID
+  66732 / client 35614 / cua-driver 37106 were left untouched).
+- (c) The interface-change requests above (stale cross-owner comments).
+- (d) #5/#9/#11 (separate defects from the confounded re-verification).
+
 ## HI-BOX-HOST-MEM-LEAK — P0 Windows Host memory leak: keyframe-driven encoder recycles bypassed the exhaustion bound -> unbounded MFT COM-set leak under sustained streaming — MERGED (FF) @ 5ce2257c4a7701d6156bb18919d047676281113b (2026-12-10)
 
 **MERGED (FF) to main @ `5ce2257c4a7701d6156bb18919d047676281113b`**

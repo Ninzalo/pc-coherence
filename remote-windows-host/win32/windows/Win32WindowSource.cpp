@@ -8,6 +8,7 @@
 // their guards protect them from win*.h macro collisions
 // (Win32Env.hpp list). Win32WindowSource.hpp already includes the
 // core header; keep that order stable.
+#include "core/stream_geometry.hpp"
 #include "app/Win32Env.hpp"
 
 #include <chrono>
@@ -155,19 +156,45 @@ NativeWindowInfo MakeFullInfo(HWND hwnd) {
   info.title = ToUtf8(ReadWindowText(hwnd, 511));
   info.has_class = true;
   info.window_class = ToUtf8(ReadWindowClass(hwnd));
-  // Client-area geometry (the WGC capture surface): client size plus
-  // its on-screen origin.
+  // Streamed geometry (HI-BOX-DELIVERED-FRAME-GEOMETRY, #6/#7): the
+  // WINDOW rect — the WGC CreateForWindow capture region — NOT the
+  // client rect. The window rect and the client rect are read together
+  // (ONE window-state update): the record geometry (the announce) and
+  // the capture region (WGC) must agree, or the frame pool clamp crops
+  // the delivered frame (#6: a pool smaller than the capture region ->
+  // WGC clamps every surface to the pool max anchored at the window
+  // top-left, slicing the client right/bottom) and the input-mapping
+  // origin is offset from the frame's top-left by the non-client delta
+  // (#7: every click lands at the wrong remote point). The contract
+  // seam (core/stream_geometry.hpp) selects the window rect from this
+  // one window-state read. (`style` is read once — reused below for
+  // is_popup_style.)
   const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-  RECT rc{};
-  if (GetClientRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
-    POINT origin{rc.left, rc.top};
-    if (ClientToScreen(hwnd, &origin)) {
-      info.has_geometry = true;
-      info.x = origin.x;
-      info.y = origin.y;
-      info.width_px = rc.right - rc.left;
-      info.height_px = rc.bottom - rc.top;
+  RECT wr{};
+  RECT cr{};
+  const bool has_window_rect =
+      GetWindowRect(hwnd, &wr) && wr.right > wr.left && wr.bottom > wr.top;
+  core::WindowRects rects;
+  rects.x = wr.left;
+  rects.y = wr.top;
+  rects.width_px = static_cast<uint32_t>(wr.right - wr.left);
+  rects.height_px = static_cast<uint32_t>(wr.bottom - wr.top);
+  if (GetClientRect(hwnd, &cr) && cr.right > cr.left && cr.bottom > cr.top) {
+    POINT client_origin{cr.left, cr.top};
+    if (ClientToScreen(hwnd, &client_origin)) {
+      rects.client_x = client_origin.x;
+      rects.client_y = client_origin.y;
+      rects.client_width_px = static_cast<uint32_t>(cr.right - cr.left);
+      rects.client_height_px = static_cast<uint32_t>(cr.bottom - cr.top);
     }
+  }
+  if (has_window_rect) {
+    const core::StreamedGeometry sg = core::streamedGeometry(rects);
+    info.has_geometry = true;
+    info.x = sg.x;
+    info.y = sg.y;
+    info.width_px = sg.width_px;
+    info.height_px = sg.height_px;
   }
   info.dpi_scale_percent = DpiScalePercent(hwnd);
   info.has_visibility = true;

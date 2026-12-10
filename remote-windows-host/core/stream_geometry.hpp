@@ -89,14 +89,18 @@ struct StreamedGeometry {
 // THE STREAMED-GEOMETRY DECISION: which rect the record/announce/pool/
 // encoder/mapping all use.
 //
-// PRE-FIX (the #6/#7 root cause — reproduced here as the seam's initial
-// behavior so the contract test fails RED before the fix): the CLIENT
-// rect. It is smaller than the WGC full-window capture region, so the
-// pool clamp crops the delivered frame (#6) and the mapping origin
-// offsets every click (#7).
+// THE WINDOW rect — the WGC CreateForWindow capture region. Every
+// downstream stage (the window record/announce, the capture frame pool,
+// the encoder declaration, the input-mapping origin) derives from this
+// ONE window-state read, so they agree by construction: the pool covers
+// the full-window capture region (no clamp crop, #6 fixed) and the
+// mapping origin is the frame's own top-left (no click offset, #7
+// fixed). The client rect is deliberately NOT used: it is smaller than
+// the capture region (the pool clamp cropped the frame) and its origin
+// is offset from the frame's top-left by the non-client delta (the
+// mapping missed) — that mismatch WAS the #6/#7 root cause.
 inline StreamedGeometry streamedGeometry(const WindowRects& r) {
-  return StreamedGeometry{r.client_x, r.client_y, r.client_width_px,
-                          r.client_height_px};
+  return StreamedGeometry{r.x, r.y, r.width_px, r.height_px};
 }
 
 }  // namespace remotewindows::core
