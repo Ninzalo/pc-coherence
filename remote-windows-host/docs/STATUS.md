@@ -10,7 +10,7 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
-## HI-BOX-CLOSE-FREEZE-PHASE3 — close-phase freeze PHASE 3: dispatch-layer hardening (hook thread NEVER runs the pipeline) + bounded window-text reads + encoder lifecycle observability — LOCAL / UNMERGED (2026-12-10)
+## HI-BOX-CLOSE-FREEZE-PHASE3 — close-phase freeze PHASE 3: dispatch-layer hardening (hook thread NEVER runs the pipeline) + encoder lifecycle observability — LOCAL / UNMERGED (2026-12-10)
 
 **Branch:** `agent/H-FOUND/HI-BOX-CLOSE-FREEZE-PHASE3` (base main
 `83023832482f62890721995847e779dc52a9b34a` — the Phase-2 integration head).
@@ -105,8 +105,11 @@ Candidates tested against the timeline:
   was some OTHER desktop window, plausibly one of the four 0x0 windows that
   appeared at 07:39:28 or a system window). **The exact stuck step is NOT
   provable from code + logs alone (no dumps permitted on the wedged-live
-  host)** — so this change is the CLASS-IMMUNE hardening, sound as an invariant
-  regardless of which of the surviving candidates is real.
+  host).** The bounded-title-read mitigation for THIS candidate was attempted
+  and REVERTED (regression — see fix item 2); it remains a residual
+  unmitigated candidate. The dispatch hand-off (item 1) is the class-immune
+  hardening for the PIPELINE class, sound as an invariant regardless of which
+  surviving candidate is real.
 
 ### The fix — scanner liveness becomes a DISPATCH-LAYER invariant
 
@@ -132,23 +135,36 @@ anything that can wedge.**
    right after `window_source.stop()` (producer stopped) and BEFORE the
    signaling emitter / capture manager / registry are destroyed by scope
    teardown (the worker processes items that call `emitter->...`).
-2. **Bounded window-text reads (`Win32WindowSource.cpp ReadWindowText`).**
-   `GetWindowTextLengthW`/`GetWindowTextW` replaced with `SendMessageTimeoutW`
-   (250 ms) for `WM_GETTEXTLENGTH`/`WM_GETTEXT` — the only message-sending
-   window APIs on the hook path. A timed-out title is EMPTY (display-only
-   degradation; the registry + scan converge next cycle) and reported ONCE per
-   hwnd to stderr (`[wsource] title_timeout`). The hook thread can no longer
-   be dead-stopped by a non-pumping window owner. (The remaining window APIs —
+2. **Bounded window-text reads — ATTEMPTED, THEN REVERTED (regression).**
+   A `SendMessageTimeoutW`-based bounded `ReadWindowText` (250 ms for
+   `WM_GETTEXTLENGTH`/`WM_GETTEXT`) was implemented but caused a CONFIRMED
+   regression: PC test #459
+   `Win32WindowsRegistryTest.AnnouncesOwnTopLevelWithUuidIdentityAndGeometry`
+   deterministically truncated the announced title to 1 char (`rec.title`
+   `=="R"` vs `"RWH-Test-Main-<pid>"`; fails in isolation too, not a load
+   flake). Raw `WM_GETTEXT` via `SendMessageTimeoutW` is NOT equivalent to the
+   proven `GetWindowTextLengthW`/`GetWindowTextW` path, and the exact mechanism
+   is NOT confirmable without a debugger (prohibited on the wedged-live host).
+   Per the STOP rule it was REVERTED to the proven baseline; `ReadWindowText`
+   is back to `GetWindowTextLengthW`/`GetWindowTextW`. **Residual (unmitigated)
+   candidate:** the hook-thread title read remains the one message-SENDING
+   window API on the hook path — for a cross-thread window whose owner is
+   alive-but-not-pumping it can still block. Mitigating context: charmap (the
+   wedge-era window) is a separate PROCESS, and `GetWindowText*` against
+   other-process windows uses an internal send timeout, so this candidate is
+   weaker than it first appears. (The remaining window APIs —
    `IsWindowVisible`, `GetWindowRect`, `GetClientRect`, `GetClassNameW`,
    `GetWindowLongPtrW(GWL_STYLE)`, `EnumWindows`, `ClientToScreen`,
    `GetForegroundWindow` — are local structure reads, no cross-thread send.)
-3. **Guarantee vs. unproven.** GUARANTEED: a hook thread that never blocks on
-   wedgeable work cannot be dead-stopped by it — the event path and scan path
-   stay alive regardless of which step wedged (a wedged dispatch WORKER no
-   longer kills the hook thread; a hung window owner no longer blocks the
-   title read). UNPROVEN (needs the live E2E): which specific step wedged the
-   Phase-2-era hook thread — the hardening is class-immune, not a confirmed
-   single-mechanism cure. The instrumentation below localizes ANY residual
+3. **Guarantee vs. unproven.** GUARANTEED: the dispatch WORKER (registry apply
+   + syncLaunchSessions + drainTerminatedStreams + the notification/emitter
+   loop + capture manager) no longer runs on the hook thread — a wedge in ANY
+   of those steps can no longer dead-stop the event/scan path (the hook thread
+   only enqueues and keeps pumping). UNPROVEN (needs the live E2E): which
+   specific step wedged the Phase-2-era hook thread — the hardening is
+   class-immune for the PIPELINE class, not a confirmed single-mechanism cure;
+   and the hook-thread title read (item 2, reverted) remains a residual
+   unmitigated candidate. The instrumentation below localizes ANY residual
    block on the next run.
 
 ### Instrumentation — the next live E2E localizes ANY residual block
@@ -166,9 +182,6 @@ anything that can wedge.**
   `{kind, ms}` — if a slow item eventually RETURNS, this localizes the slow
   step; a WEDGED item never returns (the heartbeat's growing `queued` covers
   that case).
-- **`[wsource] title_timeout` (stderr, once per hwnd):** a hung window owner
-  whose title read was bounded — "hung window owner, title degraded" vs
-  "healthy scan".
 - The Phase-2 teardown-chain markers (`capture.unshare_queued` →
   `capture.window_released` → `[wgc] teardown_stage` → `[wgc] join_timeout`)
   are UNCHANGED and now sit BEHIND the dispatch hand-off (a destroy that never
