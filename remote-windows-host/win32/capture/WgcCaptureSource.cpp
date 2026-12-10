@@ -840,6 +840,14 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
         }
       });
     }
+    // HI-BOX-CLOSE-FREEZE-PHASE2: the worker's idle-wait ENTRY — the
+    // worker is now parked on stop_cv, waiting for requestStop.
+    // Surfaced INDEPENDENTLY of join_timeout (which only fires when a
+    // joiner reaches the bounded join): if the next live run shows
+    // start + worker_parked and NO teardown_stage line, requestStop
+    // NEVER arrived — the block is upstream of requestStop (the
+    // manager/dispatch side), NOT in the worker teardown.
+    diagLog("worker_parked", s.window_id.c_str(), "", monotonicUs());
     std::unique_lock<std::mutex> lk(s.stop_mu);
     s.stop_cv.wait(lk, [&s] { return s.stopping.load(); });
   }
@@ -852,13 +860,26 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
   // HI-BOX-CLOSE-SCAN-FREEZE-FIX: stage markers — surfaced ONLY in
   // the join_timeout line (one per wedge event); they localize a
   // wedged teardown step without adding per-stop log lines.
+  // HI-BOX-CLOSE-FREEZE-PHASE2: ALSO surfaced per transition as a
+  // [wgc] teardown_stage line (~6 lines per capture session —
+  // bounded): the phase-1 markers only surfaced in the join_timeout
+  // line, which NEVER fired in the 2026-12-10 wedge (no joiner
+  // reached the bounded join) — the worker's parked/wedged step was
+  // then invisible. The stage line now localizes ANY wedge step
+  // independently of the join path.
   s.teardown_stage.store("cadence_join");
+  diagLog("teardown_stage", s.window_id.c_str(), "cadence_join",
+          monotonicUs());
   if (s.cadence.joinable()) s.cadence.join();
   s.teardown_stage.store("frame_wait");
+  diagLog("teardown_stage", s.window_id.c_str(), "frame_wait",
+          monotonicUs());
   {
     std::lock_guard<std::mutex> lk(s.frame_mu);
   }
   s.teardown_stage.store("event_detach");
+  diagLog("teardown_stage", s.window_id.c_str(), "event_detach",
+          monotonicUs());
   if (s.frame_token) {
     try {
       s.pool.FrameArrived(s.frame_token);  // token overload = detach
@@ -867,6 +888,8 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
     s.frame_token = {};
   }
   s.teardown_stage.store("session_close");
+  diagLog("teardown_stage", s.window_id.c_str(), "session_close",
+          monotonicUs());
   if (s.session) {
     try {
       s.session.Close();
@@ -875,6 +898,8 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
     s.session = nullptr;
   }
   s.teardown_stage.store("pool_close");
+  diagLog("teardown_stage", s.window_id.c_str(), "pool_close",
+          monotonicUs());
   if (s.pool) {
     try {
       s.pool.Close();
@@ -910,6 +935,8 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
     diagLog("stop", s.window_id.c_str(), line, monotonicUs());
   }
   s.teardown_stage.store("couninitialize");
+  diagLog("teardown_stage", s.window_id.c_str(), "couninitialize",
+          monotonicUs());
   ::CoUninitialize();
   // HI-BOX-CLOSE-SCAN-FREEZE-FIX: the worker's LAST act — the exit
   // handshake joinWorkerBounded waits on (mirrors
@@ -1058,6 +1085,15 @@ core::CaptureError WgcCaptureSource::startSurface(
 
 core::CaptureError WgcCaptureSource::stopSurface(
     const std::string& window_id) {
+  // HI-BOX-CLOSE-FREEZE-PHASE2: entry marker — proves the teardown
+  // caller reached the adapter (the 2026-12-10 wedge NEVER got here:
+  // the block was UPSTREAM, so no [wgc] line at all was written).
+  // Logged BEFORE the impl_->mu acquisition: this line present with no
+  // follow-up localizes a block on the map mutex / requestStop / the
+  // bounded join; its ABSENCE (with the manager's
+  // capture.unshare_queued present in host.log) localizes the block
+  // between the manager queue and the adapter.
+  diagLog("stop_enter", window_id.c_str(), "", monotonicUs());
   std::unique_ptr<Surface> victim;
   {
     std::lock_guard<std::mutex> mu(impl_->mu);

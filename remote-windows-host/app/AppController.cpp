@@ -407,6 +407,16 @@ class ProductionWindowSink : public win32::WindowSourceSink {
   // capturing in the batch that anchors it.
   void processNotification(const core::RegistryNotification& n) {
     capture_mgr->onRegistryNotification(n);
+    // HI-BOX-CLOSE-FREEZE-PHASE2: chain marker — the dispatch thread
+    // SAW the destroy news and queued the teardown (Remove is deferred
+    // to the manager's teardown thread; the completion marker is
+    // capture.window_released via the encoded sink). queued-
+    // without-released localizes a teardown thread wedged inside
+    // unshareWindow; the [wgc] stderr markers localize the wedge step.
+    if (n.kind == core::RegistryNotificationKind::Remove && log) {
+      log->write(app::LogLevel::Info, "capture.unshare_queued",
+                 {{"window", n.window_id}, {"trigger", "registry_remove"}});
+    }
     // RW-H-017: emit the window lifecycle to paired clients (the
     // capture path above is unchanged).
     // HI-BOX-NO-VIDEO-FIX (Fix 4): the emitter returns true ONLY for
@@ -519,11 +529,23 @@ class ProductionWindowSink : public win32::WindowSourceSink {
     // Sessions that disappeared (process exited): unshare their
     // windows so their capture/encoder/transport resources release
     // (FR-04: only those — other streams keep running).
+    // HI-BOX-CLOSE-FREEZE-PHASE2: DEFERRED teardown — this runs on the
+    // dispatch (window-source hook) thread, which must NEVER execute
+    // the capture teardown inline (a wedged adapter/COM step, or a
+    // lock a wedged teardown holds, would dead-stop the scanner —
+    // 2026-12-10 live evidence). Queue + marker; the manager's
+    // teardown thread runs the bounded unshareWindow.
     for (const std::string& gone : live_sessions) {
       if (now.count(gone) == 0) {
         for (const core::WindowRecord& rec : registry->all()) {
-          if (rec.app_session_id == gone)
-            capture_mgr->unshareWindow(rec.window_id);
+          if (rec.app_session_id == gone) {
+            if (log) {
+              log->write(app::LogLevel::Info, "capture.unshare_queued",
+                         {{"window", rec.window_id},
+                          {"trigger", "session_gone"}});
+            }
+            capture_mgr->requestUnshare(rec.window_id);
+          }
         }
       }
     }
@@ -825,6 +847,15 @@ int AppController::runGui(const Options& opts) {
       inner->onEncoderError(window_id, reason);
     }
     void onWindowReleased(const std::string& window_id) override {
+      // HI-BOX-CLOSE-FREEZE-PHASE2: chain marker — the window's capture
+      // session is FULLY released (the deferred teardown completed).
+      // Pairs with capture.unshare_queued: queued-without-released
+      // localizes a teardown thread wedged inside unshareWindow. INFO;
+      // window identity only.
+      if (log) {
+        log->write(app::LogLevel::Info, "capture.window_released",
+                   {{"window", window_id}});
+      }
       inner->onWindowReleased(window_id);
     }
     void onSurfaceResumeFailed(const std::string& window_id,

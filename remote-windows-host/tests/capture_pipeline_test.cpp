@@ -844,9 +844,16 @@ TEST(CapturePipeline, ParentRetentionDialogDestroyStopsOnlyDialog) {
   EXPECT_EQ(fx.mgr->runningSurfaceCount(), 2u);
 
   // The dialog closes on Windows: ONLY its session is released.
+  // HI-BOX-CLOSE-FREEZE-PHASE2: the destroy teardown is DEFERRED to
+  // the manager's teardown thread (the dispatch thread must never run
+  // it inline — a wedged adapter step would dead-stop the scanner),
+  // so the release completes ASYNCHRONOUSLY within ms: bounded-wait
+  // instead of synchronous checks. (!isShared implies the whole
+  // teardown ran: stopSurface + join + erase.)
   destroyWin(fx.reg, *fx.mgr, "0xD");
+  ASSERT_TRUE(waitFor([&] { return !fx.mgr->isShared(idd); }))
+      << "the dialog's session must be released (deferred teardown)";
   EXPECT_EQ(fx.mgr->stateOf(idd), core::CaptureSessionState::Inactive);
-  EXPECT_FALSE(fx.mgr->isShared(idd));
   EXPECT_EQ(fx.source.stopCount(idd), 1);
   EXPECT_EQ(fx.source.stopCount(idm), 0);           // parent NOT stopped
   EXPECT_EQ(fx.mgr->stateOf(idm), core::CaptureSessionState::Running);
@@ -1243,9 +1250,13 @@ TEST(CapturePipeline, SourceClosedExhaustsBoundedAttempts) {
                                           std::move(k)}));
   EXPECT_EQ(fx.mgr->stateOf(id), core::CaptureSessionState::Ended);
   EXPECT_EQ(fx.source.startCount(id), 3);  // no further attempts
-  // Remove still cleans up.
+  // Remove still cleans up. HI-BOX-CLOSE-FREEZE-PHASE2: the destroy
+  // teardown is DEFERRED to the manager's teardown thread, so the
+  // release is asynchronous — bounded-wait instead of a synchronous
+  // check (the dispatch thread must never block on teardown).
   destroyWin(fx.reg, *fx.mgr, "0x1");
-  EXPECT_FALSE(fx.mgr->isShared(id));
+  ASSERT_TRUE(waitFor([&] { return !fx.mgr->isShared(id); }))
+      << "Remove must still clean up (deferred teardown)";
 }
 
 // ------------------------------------------------- HI-BOX-VIDEO-FIX
@@ -2790,4 +2801,243 @@ TEST(CapturePipeline, StuckWorkerTeardownIsBoundedAndLeaks) {
   // it (it is not in the map).
   EXPECT_EQ(mgr->unshareWindow("healthy-1"), core::CaptureError::None);
   mgr.reset();
+}
+
+
+// ===================================================================
+// HI-BOX-CLOSE-FREEZE-PHASE2: window-destroy teardown must NEVER
+// execute on the dispatch (window-source hook) thread. The 2026-12-10
+// decisive live E2E proved the phase-1 bounded joins were never
+// reached: after ONE clean close_app the scanner dead-stopped (zero
+// window events ever again; a second launch was never announced) and
+// the stream stayed byte-frozen — the destroy path blocked UPSTREAM
+// of the join site (a lock acquisition or an OS-internal adapter/COM
+// step inside the inline teardown). These tests encode the invariant:
+// the dispatch entry points (requestUnshare / onRegistryNotification
+// Remove) return IMMEDIATELY even when the adapter teardown wedges
+// forever; the deferred teardown thread executes the full unshare.
+// ===================================================================
+
+// Models a WGC adapter whose stopSurface wedges inside an OS-internal
+// COM call on a destroyed-window session (the close-phase freeze
+// class): the call is entered and NEVER returns. Like StuckEncoder it
+// never wakes — in the wedge tests the manager + source + the wedged
+// teardown thread are LEAKED (never destroyed): destroying the manager
+// would join the wedged teardown thread forever (bounded-leak model —
+// the same class as the wedged OS call itself).
+class WedgingStopSource : public core::ICaptureSurfaceSource {
+ public:
+  explicit WedgingStopSource(std::string wedged_id)
+      : wedged_id_(std::move(wedged_id)) {}
+
+  core::CaptureError startSurface(const core::CaptureSurfaceRequest& req,
+                                  core::IFrameConsumer& consumer) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    running_[req.window_id] = true;
+    consumers_[req.window_id] = &consumer;
+    return core::CaptureError::None;
+  }
+  core::CaptureError stopSurface(const std::string& window_id) override {
+    if (window_id == wedged_id_) {
+      entered_.store(true);
+      for (;;)  // block forever — the wedged OS-internal COM call
+        std::this_thread::sleep_for(std::chrono::hours(1));
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    running_[window_id] = false;
+    return core::CaptureError::None;
+  }
+  bool isRunning(const std::string& window_id) const override {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = running_.find(window_id);
+    return it != running_.end() && it->second;
+  }
+  // The deferred teardown reached the wedged stopSurface (the teardown
+  // was executed, not silently dropped).
+  bool entered() const { return entered_.load(); }
+
+ private:
+  std::string wedged_id_;
+  std::atomic<bool> entered_{false};
+  mutable std::mutex mu_;
+  std::map<std::string, bool> running_;
+  std::map<std::string, core::IFrameConsumer*> consumers_;
+};
+
+namespace {
+core::WindowRecord makeRec(const std::string& id, const std::string& hwnd,
+                           uint32_t pid) {
+  core::WindowRecord rec;
+  rec.window_id = id;
+  rec.hwnd = hwnd;
+  rec.pid = pid;
+  rec.width_px = 640;
+  rec.height_px = 480;
+  rec.dpi_scale_percent = 100;
+  rec.minimized = false;
+  rec.visible = true;
+  rec.surface_kind = core::WindowSurfaceKind::IndependentTopLevel;
+  rec.app_session_id = "sess";
+  return rec;
+}
+}  // namespace
+
+// requestUnshare (the dispatch-thread entry point) must return
+// IMMEDIATELY even when the adapter teardown wedges forever — the
+// queued teardown runs on the dedicated thread and reaches stopSurface
+// (proven by the entered flag). Pre-fix (inline teardown) the caller
+// blocks forever on the wedged stopSurface: this test TIMES OUT pre-fix
+// (RED) and passes post-fix (GREEN).
+TEST(CapturePipeline, RequestUnshareNeverBlocksDispatchThreadOnWedgedAdapter) {
+  // Everything is heap-allocated and LEAKED (never destroyed): the
+  // wedged teardown thread references the source + session forever;
+  // destroying the manager would join it (hang). Bounded-leak model.
+  auto source = std::make_unique<WedgingStopSource>("wedged-1");
+  auto factory = std::make_unique<FakeEncoderFactory>();
+  auto sink = std::make_unique<EncodedSink>();
+  auto config = std::make_unique<core::CaptureManagerConfig>();
+  auto mgr = std::make_unique<core::CaptureSessionManager>(
+      *source, *factory, *sink, *config);
+
+  ASSERT_EQ(mgr->shareWindow(makeRec("wedged-1", "0xW1", 4301)),
+            core::CaptureError::None);
+  ASSERT_TRUE(waitFor([&] {
+    return mgr->stateOf("wedged-1") == core::CaptureSessionState::Running;
+  }));
+
+  // The dispatch-thread call under test (in production: the window-
+  // source hook thread). It must return while the adapter is wedged.
+  std::atomic<bool> done{false};
+  std::thread dispatch([&] {
+    mgr->requestUnshare("wedged-1");
+    done.store(true);
+  });
+  const bool finished = waitFor([&] { return done.load(); }, 3000);
+  if (!finished) {
+    // RED (pre-fix): the teardown ran INLINE on the caller — the
+    // wedged stopSurface froze the dispatch thread (the scanner
+    // dead-stop class). Fail cleanly: detach + leak everything.
+    dispatch.detach();
+    source.release();
+    factory.release();
+    sink.release();
+    config.release();
+    mgr.release();
+    FAIL() << "requestUnshare blocked on a wedged adapter teardown — the "
+              "dispatch-thread dead-stop (HI-BOX-CLOSE-FREEZE-PHASE2)";
+  }
+  dispatch.join();
+
+  // GREEN: the deferred teardown EXECUTED (reached the wedged
+  // stopSurface) instead of being dropped.
+  ASSERT_TRUE(waitFor([&] { return source->entered(); }, 3000))
+      << "the deferred teardown must run on its own thread (reaching "
+         "stopSurface) — the queue must not drop the teardown";
+
+  // Leak ALWAYS (both paths): the wedged teardown thread + session +
+  // manager stay alive until process exit (bounded-leak model). NO
+  // destruction — the manager destructor would join the wedged
+  // teardown thread forever (the wedge is permanent by design).
+  source.release();
+  factory.release();
+  sink.release();
+  config.release();
+  mgr.release();
+}
+
+// The PRODUCTION dispatch entry point — onRegistryNotification(Remove)
+// (registry destroy news -> the window-source hook thread) — must
+// return immediately even with a wedged adapter; the teardown is
+// deferred to the manager's dedicated thread. Pre-fix the Remove
+// branch ran unshareWindow INLINE (the exact production path of the
+// 2026-12-10 dead-stop): RED pre-fix, GREEN post-fix.
+TEST(CapturePipeline, RemoveNotificationDefersTeardownOffDispatchThread) {
+  auto source = std::make_unique<WedgingStopSource>("wedged-2");
+  auto factory = std::make_unique<FakeEncoderFactory>();
+  auto sink = std::make_unique<EncodedSink>();
+  auto config = std::make_unique<core::CaptureManagerConfig>();
+  auto mgr = std::make_unique<core::CaptureSessionManager>(
+      *source, *factory, *sink, *config);
+
+  ASSERT_EQ(mgr->shareWindow(makeRec("wedged-2", "0xW2", 4302)),
+            core::CaptureError::None);
+  ASSERT_TRUE(waitFor([&] {
+    return mgr->stateOf("wedged-2") == core::CaptureSessionState::Running;
+  }));
+
+  core::RegistryNotification n;
+  n.kind = core::RegistryNotificationKind::Remove;
+  n.window_id = "wedged-2";
+  n.remove_reason = "window_destroyed";
+
+  std::atomic<bool> done{false};
+  std::thread dispatch([&] {
+    mgr->onRegistryNotification(n);
+    done.store(true);
+  });
+  const bool finished = waitFor([&] { return done.load(); }, 3000);
+  if (!finished) {
+    dispatch.detach();
+    source.release();
+    factory.release();
+    sink.release();
+    config.release();
+    mgr.release();
+    FAIL() << "onRegistryNotification(Remove) blocked on a wedged adapter "
+              "teardown — the dispatch-thread dead-stop "
+              "(HI-BOX-CLOSE-FREEZE-PHASE2)";
+  }
+  dispatch.join();
+
+  ASSERT_TRUE(waitFor([&] { return source->entered(); }, 3000))
+      << "the deferred teardown must run on its own thread";
+
+  // Leak ALWAYS (both paths — see the previous test): no destruction;
+  // the manager destructor would join the wedged teardown thread.
+  source.release();
+  factory.release();
+  sink.release();
+  config.release();
+  mgr.release();
+}
+
+// Semantics preservation: with a HEALTHY adapter the deferred path
+// still executes the FULL teardown — the adapter stopSurface runs, the
+// session leaves the map (isShared false / streams accounting), and
+// the window_release hook fires. The Remove call itself returns.
+TEST(CapturePipeline, DeferredUnshareExecutesFullTeardown) {
+  FakeSource source;
+  FakeEncoderFactory factory;
+  EncodedSink sink;
+  core::CaptureSessionManager mgr(source, factory, sink);
+
+  ASSERT_EQ(mgr.shareWindow(makeRec("defer-1", "0xD1", 4303)),
+            core::CaptureError::None);
+  ASSERT_TRUE(waitFor([&] {
+    return mgr.stateOf("defer-1") == core::CaptureSessionState::Running;
+  }));
+
+  core::RegistryNotification n;
+  n.kind = core::RegistryNotificationKind::Remove;
+  n.window_id = "defer-1";
+  n.remove_reason = "window_destroyed";
+  std::atomic<bool> done{false};
+  std::thread dispatch([&] {
+    mgr.onRegistryNotification(n);
+    done.store(true);
+  });
+  ASSERT_TRUE(waitFor([&] { return done.load(); }, 3000))
+      << "the Remove notification must be applied (queued) promptly";
+  dispatch.join();
+
+  // The deferred teardown completes the FULL unshare (bounded wait —
+  // the teardown thread runs it asynchronously).
+  ASSERT_TRUE(waitFor([&] { return source.stopCount("defer-1") >= 1; }, 5000))
+      << "the deferred teardown must call the adapter stopSurface";
+  ASSERT_TRUE(waitFor([&] { return !mgr.isShared("defer-1"); }, 5000))
+      << "the deferred teardown must release the session (streams -> 0)";
+  // Erased from the map (stateOf reports Inactive for unknown ids) —
+  // the session is no longer Running.
+  EXPECT_NE(mgr.stateOf("defer-1"), core::CaptureSessionState::Running);
+  // The manager destructor joins the (now idle) teardown thread.
 }

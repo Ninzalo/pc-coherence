@@ -10,6 +10,212 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
+## HI-BOX-CLOSE-FREEZE-PHASE2 — close-phase freeze PHASE 2: deferred capture teardown off the dispatch thread (scanner-liveness invariant) + chain-localizing instrumentation — LOCAL / UNMERGED (2026-12-10)
+
+**Branch:** `agent/H-FOUND/HI-BOX-CLOSE-FREEZE-PHASE2` (base main
+`448931828a0f647f3d1acf09761becbaca46ec42` = the Phase-1 integration merge).
+**Status: LOCAL / UNMERGED** — a fix child never merges; the INTEGRATION
+child reviews, re-verifies, and FF-merges at the branch head.
+
+### The defect Phase 1 did NOT cover — decisive live evidence (image `4489318`)
+
+Decisive E2E gate (host PID 12124, 2026-12-10): pairing 05:35:33Z, launch +
+`window.announced` same second, `capture.share_ok` 05:37:09Z, video healthy
+4+ min (packets_delta 87-96/2s, fps 43-47, ZERO stall/recycle events — the
+`0bbeffe` wedge fix HOLDS), `close_app state=ok` 05:43:25Z. Then the freeze:
+`media_stats` BYTE-FROZEN 9+ min (`streams=1 packets_delta=0
+delivered_fps=0.0`, identical 05:43:28→05:52:33); second launch 05:50:53Z
+(`session.launch state=started`, charmap.exe count 5→6 verified) → ZERO
+window events in 55+s (first launch announced same-second) → **scanner
+DEAD-STOPPED**; host alive/Responding, heartbeats continued.
+
+**THE DECISIVE FACT:** the ENTIRE `[wgc]` content of the post-close stderr
+(166,996 bytes, 9+ min) is EXACTLY ONE line — `[wgc] start window_id=50979b7e…
+err=none size=452x401` — NO `[wgc] stop` (the worker's last-act line,
+`WgcCaptureSource.cpp:910`) AND NO `[wgc] join_timeout … stage=` (Phase-1's
+instrumentation). `diagLog` fflushes per line and the start line landed in
+the file immediately at share time — the absence is MEANINGFUL: **the
+bounded-join site was NEVER REACHED.** Phase 1 bounded the joins assuming the
+caller reached them; the E2E proves the caller never got there. The block is
+UPSTREAM of `stopSurface`.
+
+### Chain audit — window-destroy → join site (every lock/wait/OS call)
+
+1. **Win32WindowSource hook thread** (`win32/windows/Win32WindowSource.cpp`):
+   out-of-context WinEvent → `PostThreadMessageW` → message pump →
+   `HandleEvent` → `MakeHwndInfo` (format only — no window APIs, no locks) →
+   `sink->onWindowEvent`. `Win32WindowSource::stop` (joins BOTH threads,
+   `:376-390`) runs ONLY from the destructor — never during a close. The
+   dispatch cannot block inside Win32WindowSource itself before the sink.
+2. **ProductionWindowSink** (`app/AppController.cpp:353-368`):
+   `registry->applyEvent` (registry `mu_`; all holders are short critical
+   sections) → `handleNotifications`: `syncLaunchSessions` (LaunchService
+   lock + registry; for vanished sessions — the close_app case — the
+   pre-fix code called `capture_mgr->unshareWindow` INLINE at `:526`) →
+   `drainTerminatedStreams` (`terminated_mu`; emitter broadcast — a
+   blocking `sendEnvelope` on full socket buffers is a secondary candidate)
+   → `processNotification` loop → `capture_mgr->onRegistryNotification`
+   (`:409`) runs BEFORE `emitter->onNotification` (`:418`) — CONFIRMED: a
+   blocked `onRegistryNotification` also suppresses `window_remove` (the
+   client's frozen video window — exactly the live signature).
+3. **CaptureSessionManager::onRegistryNotification**
+   (`core/capture_session_manager.cpp:942+`): the Remove branch
+   (`:946-951`) ran `unshareWindow` INLINE (pre-fix). The non-Remove path
+   takes `teardown_mu` (`:963`) then `mu` (`:964`); `startSession` holds
+   `teardown_mu` across `joinAndRelease` + encoder create/start +
+   `startSurface`, and the FRAME-HANDLER thread reaches `startSession` via
+   `onSourceError → restart` (`:1270`) — the ONLY cross-thread
+   `teardown_mu` holder. A hang inside it pins `teardown_mu` for good → any
+   dispatch-thread Remove blocks at `unshareWindow`'s `teardown_mu`
+   acquisition (`:445`) — upstream of `stopSurface`, matching the evidence.
+4. **unshareWindow** (`:444-506`): `teardown_mu` (`:445`) → `mu` (state=
+   Inactive, stop_worker, gate.discard, notifyWorker under `worker_mu`) →
+   `source.stopSurface` (`:459`) → [WGC: `impl_->mu` → `requestStop`
+   (`stop_mu`) → `joinWorkerBounded` (`stop_mu` wait ≤5s → `join_timeout`
+   line)] → `joinAndRelease` (`worker_mu` ≤5s; on timely worker exit →
+   `encoder->stop()`) → erase-or-leak → `onWindowReleased`.
+5. **WGC worker teardown** (`WgcCaptureSource.cpp:855-926`): `cadence_join`
+   (`s.cadence.join()` `:856` — the worker's OWN cadence-thread join) →
+   `frame_wait` (`frame_mu`) → `event_detach` (`pool.FrameArrived`) →
+   `session_close` (`session.Close()` — COM) → `pool_close` (COM) →
+   `[wgc] stop` line → `couninitialize` (COM) → `worker_exited` handshake
+   (`stop_mu`, the worker's LAST act).
+
+**Evidence-based deduction:** no `[wgc] stop` ⇒ the worker NEVER completed
+teardown — it was parked at `stop_cv.wait` (`:843-844`; `requestStop` never
+arrived). No `[wgc] join_timeout` ⇒ no joiner ever reached
+`joinWorkerBounded` (it would fire within 5s; and a completed worker would
+have logged `[wgc] stop`). The block is strictly upstream of `stopSurface`:
+the prime candidate is the dispatch thread blocking on `teardown_mu` (held
+by a wedged frame-handler-thread `startSession`); secondary candidates are an
+OS call before `stopSurface` (registry/emitter/LaunchService) or a blocking
+`sendEnvelope` in `drainTerminatedStreams`. **The exact step is NOT
+provable from code + stderr alone** (no debugger/dumps permitted on the
+wedged-live host) — hence the class-immune hardening below, sound as an
+invariant regardless of which candidate is real.
+
+### Mechanism — class-immune hardening (dispatch thread NEVER executes teardown)
+
+`CaptureSessionManager::requestUnshare(window_id)` (NEW): queues the window
+id and returns IMMEDIATELY — the queue mutex (`teardown_queue_mu`, separate
+from `teardown_mu`) is taken ONLY for the push; it can never block on a lock
+a wedged teardown holds. A DEDICATED teardown thread (ctor-spawned, dtor-
+joined before the all-session sweep) runs the FULL `unshareWindow` per
+queued id — with the Phase-1 bounded joins as the second layer. Both
+dispatch-thread entry points now defer: `onRegistryNotification`'s Remove
+branch and `syncLaunchSessions`' vanished-session loop. The
+`stop_streaming` window-action path (signaling thread) keeps the
+synchronous `unshareWindow` (the service expects a sync result; the signaling
+thread is not the scanner thread).
+
+**Ordering safety:** window ids are fresh UUIDs (`window_registry.cpp:237
+makeUuid`) and a destroyed window produces no further notifications, so a
+queued unshare can never race a re-share of the same id; duplicate queues
+are idempotent (`unshareWindow` finds no session → no-op); unknown ids are
+no-ops. The destructor's stop-then-join exposes the SAME wedge exposure as
+the pre-deferral code (its sweep called `unshareWindow` inline) — no
+regression.
+
+**What the fix GUARANTEES (regardless of which step wedges):**
+- the dispatch (window-source hook) thread is never inside the capture
+  teardown → scanner liveness is an INVARIANT (zero window events after a
+  close = automatic FAIL — now structurally impossible from a wedged capture
+  teardown);
+- `window_remove` reaches the client even in a wedge scenario (the emitter
+  runs immediately after the queued Remove returns → the client's frozen
+  video window tears down);
+- the dead stream still gets torn down via the bounded path (worker/adapter
+  joins ≤5s each), and `streams→0` within ms (healthy case) / ~10-12s (wedged
+  case — the teardown thread releases within the bounds).
+
+**What remains UNPROVEN until the next E2E:** which exact OS-internal step /
+lock wedged in the 2026-12-10 run. If the wedge is a PERMANENT OS-internal
+hang (not a lock), the teardown thread can wedge too — the dispatch thread,
+scanner, client teardown, and host liveness all stay healthy; only the final
+session erase (streams→0) would be delayed. The new markers below localize
+any residual wedge to a single step.
+
+### Instrumentation added — the next live run is decisive
+
+host.log (structured, secret-free, window identity only):
+- `capture.unshare_queued {window, trigger=session_gone|registry_remove}` —
+  dispatch-thread entry (the teardown was seen + queued).
+- `capture.window_released {window}` — teardown COMPLETED (via the encoded
+  sink's `onWindowReleased`). queued-without-released ⇒ the teardown thread
+  wedged inside `unshareWindow`.
+
+`[wgc]` stderr (per-line flushed):
+- `stop_enter` — `WgcCaptureSource::stopSurface` entry, BEFORE the
+  `impl_->mu` acquisition: present-with-no-follow-up ⇒ block on the map
+  mutex / `requestStop` / the bounded join; ABSENT (with
+  `capture.unshare_queued` present) ⇒ block between the manager queue and
+  the adapter.
+- `worker_parked` — the worker's idle-wait ENTRY (`stop_cv.wait`):
+  start + worker_parked + NO teardown_stage line ⇒ `requestStop` NEVER
+  arrived (the block is upstream of `requestStop` — the manager/dispatch
+  side), NOT the worker teardown.
+- `teardown_stage=<stage>` ×6 per teardown (cadence_join / frame_wait /
+  event_detach / session_close / pool_close / couninitialize) — the
+  worker's position surfaced INDEPENDENTLY of `join_timeout` (the Phase-1
+  markers only surfaced in the join_timeout line, which never fired). The
+  LAST stage line present localizes the wedged step exactly.
+
+Next-E2E reading guide: (a) clean close ⇒ `[wgc] stop` +
+`capture.window_released` + streams→0; (b) worker-join wedge ⇒
+`join_timeout … stage=`; (c) worker teardown wedge ⇒ the last
+`teardown_stage` line; (d) `requestStop` never arrived ⇒ `worker_parked`
+with no `teardown_stage` + `unshare_queued` without `stop_enter`; (e)
+scanner death can no longer originate from a wedged capture teardown — if
+window events still die after a close, the block is in a NON-teardown
+dispatch step (registry / emitter / LaunchService), localized by elimination.
+
+### Acceptance criteria — the NEXT live E2E gate (recorded per rule)
+
+After ONE clean `close_app` on a shared app:
+- (i) evidence appears — `[wgc] stop` (clean) OR `[wgc] join_timeout …
+  stage=` OR a new upstream/stage marker localizing any residual block;
+- (ii) `window_remove` emitted + CLIENT video window tears down;
+- (iii) `streams→0`;
+- (iv) a subsequent launch is announced within ~1-2s WITHOUT host restart
+  and re-shares with video flowing.
+**Scanner liveness is an INVARIANT: zero window events after a close =
+automatic FAIL.**
+
+### Tests — RED→GREEN (portable core)
+
+- NEW `CapturePipeline.RequestUnshareNeverBlocksDispatchThreadOnWedgedAdapter`
+  + `CapturePipeline.RemoveNotificationDefersTeardownOffDispatchThread`
+  (`WedgingStopSource` — `stopSurface` entered and never returns, the
+  close-phase wedge class): both ran RED against the inline seam with the
+  EXACT production symptom (bounded-wait FAIL at 3011ms/3003ms — "blocked on
+  a wedged adapter teardown — the dispatch-thread dead-stop") and GREEN after
+  the flip (queue + dedicated thread; the deferred teardown provably RUNS —
+  `entered` flag). The wedge tests LEAK manager+source by design
+  (bounded-leak model, the `StuckEncoder` idiom): the manager destructor
+  would join the permanently wedged teardown thread.
+- NEW `CapturePipeline.DeferredUnshareExecutesFullTeardown` — semantics
+  preservation: the healthy deferred path runs the FULL unshare (adapter
+  stopSurface + session erase).
+- UPDATED `CapturePipeline.ParentRetentionDialogDestroyStopsOnlyDialog` +
+  `CapturePipeline.SourceClosedExhaustsBoundedAttempts` — their synchronous
+  post-destroy assertions encoded the OLD inline contract; now bounded-wait
+  for the asynchronous release (the intended behavior change).
+- Mac portable ctest at branch head: see the commit record (baseline 429/429;
+  Win32-only targets NOT RUN on macOS). PC runner build + unit-tests at head:
+  see the commit record (baseline 489/489).
+
+### Recorded, NOT fixed here (scope discipline)
+
+- **Transient delivery bursts RECURRED at higher frequency** this run (~7
+  bursts in 2.5 min vs 2 the previous run; each self-recovering 2-10s,
+  terminating with keyframe resends — the V6-class gap-cascade signature;
+  distinct from the wedge, which has none of these recovery dynamics).
+  Delivery-cadence triage item.
+- **The wedge-fix re-verification PASSED again** (`0bbeffe` holds: 4+ min
+  healthy flow, zero stall/recycle events pre-close).
+- **#6 clipping still open** (announced 465x538 vs captured 452x401; grid cut
+  off, Copy/Close not visible).
+
 ## HI-BOX-CLOSE-SCAN-FREEZE-FIX — close-phase pipeline freeze: bounded WGC surface-worker joins + stop_cv lost-wakeup — MERGED (FF) @ 1ae978029f43e2fb6def6ea399472b7d8c6895e6 (2026-12-10)
 
 **MERGED (FF) to main @ `1ae978029f43e2fb6def6ea399472b7d8c6895e6`**

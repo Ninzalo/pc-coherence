@@ -188,6 +188,21 @@ struct CaptureSessionManager::Impl {
   // session worker; no lock-order coupling with mu/teardown_mu).
   std::mutex terminated_mu;
   std::vector<std::string> terminated_windows;
+  // HI-BOX-CLOSE-FREEZE-PHASE2: the deferred-teardown queue. The
+  // dispatch (window-source hook) thread queues window ids
+  // (requestUnshare) and returns immediately; the dedicated teardown
+  // thread runs the FULL unshareWindow for each (the bounded worker/
+  // adapter joins are the second layer). Locked SEPARATELY from
+  // mu/teardown_mu: the queue push must NEVER wait on a lock a wedged
+  // teardown holds (teardown_mu is held for the WHOLE slow unshare —
+  // that is exactly what dead-stopped the dispatch thread on
+  // 2026-12-10). The queue mutex is taken only for the push/pop; the
+  // slow teardown runs without it.
+  std::mutex teardown_queue_mu;
+  std::condition_variable teardown_queue_cv;
+  std::vector<std::string> pending_teardowns;
+  bool teardown_queue_stop = false;  // guarded by teardown_queue_mu
+  std::thread teardown_thread;  // started in the ctor, joined in the dtor
 };
 
 // ------------------------------------------------------------- lifecycle
@@ -197,9 +212,28 @@ CaptureSessionManager::CaptureSessionManager(ICaptureSurfaceSource& source,
                                              IEncodedFrameConsumer& encoded_sink,
                                              CaptureManagerConfig config)
     : impl_(std::unique_ptr<Impl>(new Impl{source, encoder_factory,
-                                           encoded_sink, config})) {}
+                                           encoded_sink, config})) {
+  // HI-BOX-CLOSE-FREEZE-PHASE2: the dedicated teardown thread — the
+  // dispatch thread's queue consumer (drainTeardownQueue). Started
+  // here (not lazily) so the FIRST queued teardown never races thread
+  // creation; joined in the destructor BEFORE the all-session sweep.
+  impl_->teardown_thread = std::thread([this] { drainTeardownQueue(); });
+}
 
 CaptureSessionManager::~CaptureSessionManager() {
+  // HI-BOX-CLOSE-FREEZE-PHASE2: stop the teardown thread FIRST — the
+  // all-session sweep below is its SUPERSET (pending queue entries are
+  // covered by the sweep; unshareWindow is idempotent). An in-flight
+  // entry is bounded: every wait inside unshareWindow is bounded (the
+  // worker/adapter joins). A permanently wedged OS-internal step
+  // exposes the SAME destructor exposure as the pre-deferral code (the
+  // sweep called unshareWindow inline on this thread) — no regression.
+  {
+    std::lock_guard<std::mutex> lk(impl_->teardown_queue_mu);
+    impl_->teardown_queue_stop = true;
+  }
+  impl_->teardown_queue_cv.notify_all();
+  if (impl_->teardown_thread.joinable()) impl_->teardown_thread.join();
   // HI-BOX-ENCODER-FEED-FIX (teardown): collect ALL session ids —
   // INCLUDING Ended ones — directly from the map. sharedWindowIds() now
   // EXCLUDES Ended sessions (so the media provider unregisters a dead
@@ -503,6 +537,50 @@ CaptureError CaptureSessionManager::unshareWindow(const std::string& window_id) 
   // (unlock-before-callback, per the sink contract).
   impl_->encoded_sink.onWindowReleased(window_id);
   return CaptureError::None;
+}
+
+// HI-BOX-CLOSE-FREEZE-PHASE2: the dispatch thread's entry point —
+// queue the teardown and return IMMEDIATELY. The queue mutex is taken
+// ONLY for the push (no adapter/encoder/worker calls under it, no
+// teardown_mu), so this can NEVER block on a lock a wedged teardown
+// holds — the invariant that keeps the window scanner alive regardless
+// of which OS-internal step wedges. The dedicated teardown thread
+// (drainTeardownQueue) runs the full unshareWindow.
+void CaptureSessionManager::requestUnshare(const std::string& window_id) {
+  {
+    std::lock_guard<std::mutex> lk(impl_->teardown_queue_mu);
+    impl_->pending_teardowns.push_back(window_id);
+  }
+  impl_->teardown_queue_cv.notify_one();
+}
+
+// HI-BOX-CLOSE-FREEZE-PHASE2: the dedicated teardown thread's loop.
+// Pops queued window ids and runs the FULL unshareWindow for each —
+// with the bounded worker/adapter joins (HI-BOX-WEDGE-ENCODER-FIX #1
+// + HI-BOX-CLOSE-SCAN-FREEZE-FIX) as the second layer: even a wedged
+// WGC worker / encoder releases this thread within the bounds. Runs
+// WITHOUT the queue mutex held (the slow work must not block the
+// dispatch thread's pushes). Stopped by the destructor (the all-session
+// sweep there covers anything still queued).
+void CaptureSessionManager::drainTeardownQueue() {
+  for (;;) {
+    std::string window_id;
+    {
+      std::unique_lock<std::mutex> lk(impl_->teardown_queue_mu);
+      impl_->teardown_queue_cv.wait(lk, [this] {
+        return impl_->teardown_queue_stop ||
+               !impl_->pending_teardowns.empty();
+      });
+      if (impl_->teardown_queue_stop) return;
+      window_id = std::move(impl_->pending_teardowns.front());
+      impl_->pending_teardowns.erase(impl_->pending_teardowns.begin());
+    }
+    // The typed error is intentionally not routed anywhere: the
+    // session is gone from the map either way (None = released, or the
+    // leak paths already reported via onEncoderError), and the
+    // dispatch thread is long released.
+    unshareWindow(window_id);
+  }
 }
 
 // HI-BOX-NO-VIDEO-FIX-V6 (Fix 2): out-of-band IDR request from the
@@ -946,7 +1024,18 @@ void CaptureSessionManager::onRegistryNotification(const RegistryNotification& n
   if (n.kind == RegistryNotificationKind::Remove) {
     // FR-04: release ONLY this session; the parent and all unrelated
     // streams keep running.
-    unshareWindow(n.window_id);
+    // HI-BOX-CLOSE-FREEZE-PHASE2: DEFERRED — this runs on the dispatch
+    // (window-source hook) thread, which must NEVER execute the capture
+    // teardown inline: a wedged adapter/encoder/COM step (or a lock a
+    // wedged teardown holds) would dead-stop the scanner for good —
+    // 2026-12-10 live evidence: one clean close_app, then ZERO window
+    // events ever again. Queue and return; the manager's teardown
+    // thread runs the full unshareWindow (bounded joins = second
+    // layer). Ordering-safe: window ids are fresh UUIDs
+    // (window_registry makeUuid) and a destroyed window produces no
+    // further notifications, so a queued unshare can never race a
+    // re-share of the same id; duplicates are idempotent.
+    requestUnshare(n.window_id);
     return;
   }
 

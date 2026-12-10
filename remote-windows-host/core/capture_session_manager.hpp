@@ -260,6 +260,21 @@ class CaptureSessionManager : public IFrameConsumer {
   // Stop and release ONLY this session. Typed error (None when the
   // session existed or already stopped).
   CaptureError unshareWindow(const std::string& window_id);
+  // HI-BOX-CLOSE-FREEZE-PHASE2: DEFERRED unshare — the dispatch
+  // (window-source hook) thread's entry point. Queue the teardown
+  // and return IMMEDIATELY: the dedicated teardown thread runs the
+  // full unshareWindow (with the bounded worker/adapter joins as the
+  // second layer). The dispatch thread must NEVER execute the capture
+  // teardown inline: a wedged adapter/encoder/COM step inside it
+  // dead-stops the window scanner for good (2026-12-10 live evidence:
+  // one clean close_app -> zero window events ever again, second
+  // launch never announced, streams=1 byte-frozen 9+ min while the
+  // host stayed alive). Ordering is safe: window ids are fresh UUIDs
+  // (window_registry makeUuid) and a destroyed window produces no
+  // further notifications, so a queued unshare can never race a
+  // re-share of the same id; duplicate queues are idempotent (the
+  // second unshareWindow finds no session). Unknown ids are a no-op.
+  void requestUnshare(const std::string& window_id);
   // HI-BOX-NO-VIDEO-FIX-V6 (Fix 2): out-of-band IDR request for a
   // RUNNING session. The delivery layer (MediaServer push loop) calls
   // this when it drops a frame on a frame_seq gap, so the stream
@@ -338,6 +353,14 @@ class CaptureSessionManager : public IFrameConsumer {
   // impl_->mu -> worker_mu -> gate.mu_ (no path may hold worker_mu
   // while acquiring impl_->mu).
   static void notifyWorker(Session& s);
+  // HI-BOX-CLOSE-FREEZE-PHASE2: the dedicated teardown thread's loop —
+  // pops queued window ids and runs the FULL unshareWindow for each
+  // (bounded joins = the second layer). Owned by the manager: the
+  // constructor starts it, the destructor stops and joins it BEFORE
+  // touching any session (an in-flight entry is bounded — every wait
+  // inside unshareWindow is bounded; the destructor's own all-session
+  // sweep then covers anything still queued).
+  void drainTeardownQueue();
   // True when `rec`'s geometry differs from the session's (size or dpi
   // scale — position is not part of the capture surface).
   static bool geometryChanged(const Session& s, const WindowRecord& rec);
