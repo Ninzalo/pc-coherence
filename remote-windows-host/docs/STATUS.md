@@ -200,9 +200,22 @@ automatic FAIL.**
   `CapturePipeline.SourceClosedExhaustsBoundedAttempts` — their synchronous
   post-destroy assertions encoded the OLD inline contract; now bounded-wait
   for the asynchronous release (the intended behavior change).
-- Mac portable ctest at branch head: see the commit record (baseline 429/429;
-  Win32-only targets NOT RUN on macOS). PC runner build + unit-tests at head:
-  see the commit record (baseline 489/489).
+- Mac portable ctest at the fix commit: **432/432 passed, exit 0** (26.67 s;
+  baseline 429 + the 3 new Phase-2 tests; `capture_pipeline_test` 53/53 in
+  isolation; Win32-only targets NOT RUN on macOS).
+- PC runner (MSVC) at the fix commit `2c0d61b`: **build_ok** — all three
+  changed Win32-only files compiled (`core/capture_session_manager.cpp`,
+  `app/AppController.cpp`, `win32/capture/WgcCaptureSource.cpp`) and
+  `rwh-host.exe` linked; **unit-tests `100% tests passed out of 492`**,
+  `RWH ctest_exit=0` / `RWH status=tests_ok`, `Total Test time (real) =
+  415.48 sec` (baseline 489 + the 3 new Phase-2 tests; the 5 fix-touched
+  CapturePipeline tests all Passed — #118/#128 updated, #150/#151/#152 new;
+  the same 6 desktop-dependent WGC/E2E tests Skipped as baseline;
+  `MediaServerTest.ContinuousFeedMonotonicSeqDeliversEveryFrame` passed, so
+  the known-flake rerun rule was NOT triggered). Evidence log
+  `C:\rwh\diag\ut-2c0d61b815581d7652c7eb45f7e2395de8df3911.log`. (This docs
+  follow-up commit is STATUS.md-only — no code change — so the tested code
+  head and the evidence-log SHA remain `2c0d61b`.)
 
 ### Recorded, NOT fixed here (scope discipline)
 
