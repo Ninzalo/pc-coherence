@@ -10,6 +10,248 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
+## HI-BOX-CLOSE-FREEZE-PHASE3 — close-phase freeze PHASE 3: dispatch-layer hardening (hook thread NEVER runs the pipeline) + bounded window-text reads + encoder lifecycle observability — LOCAL / UNMERGED (2026-12-10)
+
+**Branch:** `agent/H-FOUND/HI-BOX-CLOSE-FREEZE-PHASE3` (base main
+`83023832482f62890721995847e779dc52a9b34a` — the Phase-2 integration head).
+Fix child — NEVER merges; the integration child merges.
+
+**The decisive live E2E (image `8302383`, host PID 7208, 2026-12-10) FAILED
+with the block UPSTREAM of ALL Phase-2 instrumentation.** Phase-2 deferred the
+CAPTURE TEARDOWN off the dispatch thread, but the dispatch thread itself
+dead-stopped BEFORE any Phase-2 marker could fire.
+
+### Dispatch-liveness timeline (from the LIVE wedged host's host.log epoch — read-only SSH greps)
+
+| time (Z) | event | significance |
+|---|---|---|
+| 07:39:08 | `session.launch` charmap + `window.announced d79846bd` (465x538) SAME SECOND + `capture.unshare_queued ab1689cf trigger=registry_remove` (5x5 helper) | marker machinery PROVEN working |
+| 07:39:28 | `capture.encoder_selected` + `capture.share_ok d79846bd` + 4x `gate_rejected` (new 0x0 windows b217e1a6/dfe3b196/588045c7/82f12a79) | **hook thread's LAST log** |
+| 07:39:44–07:41:11 | 11 transient delivery bursts (self-recovering 2–10 s, keyframe-resend-terminated) | encoder churn — INVISIBLE in host.log (the gap this change closes) |
+| 07:43:16 | `session.close_app state=ok` (charmap exited, window destroyed) | **ZERO dispatch output after this** — no `unshare_queued` (neither `registry_remove` NOR `session_gone`), no `window_released`, no `window_remove` |
+| 07:43:17→19 | last flowing tick → frozen tick (`frames_stored=7937 packets_sent=7918 packets_delta=0 delivered_fps=0.0 streams=1`) | byte-identical at 07:51:40 (189+ frozen ticks) |
+| 07:47:56 | second `session.launch state=started` + charmap.exe PID 3744 CONFIRMED created | **ZERO `window.announced`/capture/gate events in 4+ min** (first launch announced same-second) |
+
+stderr `host-stderr-8302383.log` holds EXACTLY TWO `[wgc]` lines, both at
+capture start: `[wgc] start d79846bd ... err=none size=452x401` and
+`[wgc] worker_parked d79846bd ... ts_us=start+29µs` — NO stop, NO
+`stop_enter`, NO close-window `worker_parked`, NO `teardown_stage`, NO
+`join_timeout`. Host alive/Responding/66MB throughout; heartbeats + media_stats
+continued (media/signaling threads healthy). Client video window 9271 never tore
+down (no `window_remove` ever emitted). Crash-watch clean.
+
+**Localization (evidence-derived):** `capture.unshare_queued` ABSENT for the
+close ⇒ the dispatch never reached the queue step ⇒ the block is BEFORE
+`requestUnshare`'s log — in the notification-reception/dispatch layer itself.
+BOTH the destroy path (no `unshare_queued`) AND the announce path (second launch
+unannounced) are dead ⇒ the single hook thread (which handles BOTH events and
+scans) blocked, or the hook delivery itself died. The Phase-2 bounded-teardown
+code was NEVER ENTERED — its markers cannot narrow further from outside. The
+pre-fix #1 wedge signature is fully reproduced (unmatched `[wgc] start`, frozen
+stats, zero window events, dead stream registered).
+
+### Audit of the pre-marker dispatch path (every lock/wait/socket-write, both threads)
+
+The hook thread ran the ENTIRE sink pipeline synchronously per message:
+`PostThreadMessageW → pump → (hook callback → HandleEvent → MakeHwndInfo/
+MakeFullInfo → sink->onWindowEvent)` and `(kScanNowMsg → RunScan → EnumWindows
++ MakeFullInfo per window → sink->onScan)`; the sink then ran
+`registry->applyEvent/reconcile → syncLaunchSessions → drainTerminatedStreams →
+processNotification loop (capture_mgr->onRegistryNotification → emitter->
+onNotification → explicit-share gate → shareWindow/startSession)`.
+
+Candidates tested against the timeline:
+
+- **H2 (Phase-2 teardown thread stuck in ab1689cf's unshareWindow holding
+  `teardown_mu`/`impl_->mu` that the dispatch path needs) — REFUTED as
+  trigger.** All THREE `unshare_queued` events of the epoch (4451ac00 07:26:31,
+  581302a5 + ab1689cf 07:39:08) were NEVER-SHARED windows (gate_rejected /
+  never announced) → `unshareWindow` early-returns at the no-session check
+  (`capture_session_manager.cpp:483`). The teardown thread did 3 no-op unshares
+  and parked; it never entered the slow path, so it held no lock the dispatch
+  path needed.
+- **H3 (emitter `sendEnvelope` blocking on a full socket buffer — flagged by
+  the Phase-2 audit, never addressed) — REFUTED.** The signaling worker stayed
+  healthy through 07:47:56: it processed `close_app` (07:43:16) and the second
+  `launch` (07:47:56) WITH replies, and logged inbound heartbeats every ~5 s
+  through 07:56. Every reply rides the SAME per-connection `send_mutex_` the
+  emitter's `broadcastToPaired` uses — a dispatch-thread block inside
+  `sendAll`/`send_mutex_` would have stalled the worker's next reply send and
+  frozen inbound processing. It did not.
+- **Registry lock (`window_registry.cpp` single `mu_`) — cleared.** All
+  operations are short critical sections with NO outward calls under the mutex
+  (no sink/callback/`std::function` member in the registry) — it cannot be
+  held indefinitely.
+- **LaunchService lock (`catalog_service.cpp` `mu_`) — cleared.** `sessions()`
+  is a map-copy snapshot; `sweep()` (called from the signaling thread's
+  heartbeat path, `SessionAuth.cpp:508`) holds the mutex only across
+  `GetExitCodeProcess`-class liveness checks (non-blocking). No indefinite
+  holder.
+- **Manager locks — cleared as permanent holders.** `teardown_mu` is held by
+  `startSession` on the HOOK thread itself (self-deadlock impossible) and by
+  the (idle — see H2) teardown thread; `impl_->mu` is short everywhere; the
+  encoder worker's recycle paths are drain-budget-capped and the 11 bursts
+  self-recovered by 07:41:11. `startSurface` is BOUNDED (`WgcCaptureSource.cpp
+  :1025` `start_cv.wait_for` + `joinWorkerBounded("start_timeout")` at :1031).
+- **The ONLY message-SENDING window API on the hook path — `GetWindowTextLengthW`/
+  `GetWindowTextW` (`Win32WindowSource.cpp ReadWindowText`, called from
+  `MakeFullInfo` and the NAMECHANGE event path) — the surviving unbounded
+  wait.** For a cross-thread window these send `WM_GETTEXTLENGTH`/`WM_GETTEXT`
+  to the OWNING thread; a window whose owner thread is ALIVE BUT NOT PUMPING
+  blocks them FOREVER. The scan reads every top-level window's title every ~2 s;
+  one such window dead-stops the hook thread — and with it BOTH the event path
+  and the scan path (same thread), exactly matching the timeline (charmap was
+  healthy — it was producing 45 fps frames until 07:43:17 — so the hung owner
+  was some OTHER desktop window, plausibly one of the four 0x0 windows that
+  appeared at 07:39:28 or a system window). **The exact stuck step is NOT
+  provable from code + logs alone (no dumps permitted on the wedged-live
+  host)** — so this change is the CLASS-IMMUNE hardening, sound as an invariant
+  regardless of which of the surviving candidates is real.
+
+### The fix — scanner liveness becomes a DISPATCH-LAYER invariant
+
+Phase-2 made the scanner liveness an invariant at the TEARDOWN layer (defer
+capture teardown off the dispatch thread). Phase-3 makes it an invariant at
+the DISPATCH layer itself: **the window-source hook thread NEVER executes
+anything that can wedge.**
+
+1. **Dispatch hand-off (`core/dispatch_queue.hpp` + `ProductionWindowSink`).**
+   The sink now hands every notification to a dedicated DISPATCH WORKER thread
+   through a BOUNDED queue (`core::DispatchQueue`, capacity 256). The hook
+   thread ONLY enqueues (`onWindowEvent`/`onScan` push + return; `push()`
+   never waits on anything that can wedge — the queue mutex is held only for
+   the container operation, no outward calls under it). The worker runs the
+   FULL pipeline unchanged (registry apply/reconcile + syncLaunchSessions +
+   drainTerminatedStreams + the notification loop). Correctness of
+   drop/coalesce: window notifications are LEVEL-TRIGGERED state — the ~2 s
+   reconciliation scan is the convergence backstop, so (a) events keep FIFO
+   order (a Destroy is never reordered after the Create it removes), (b) scans
+   COALESCE (the newest full snapshot supersedes any pending scan — a scan is
+   a snapshot, not a delta), (c) overflow drops the OLDEST item and COUNTS it
+   (`capture.dispatch_overflow`). Teardown ordering: `stopDispatch()` runs
+   right after `window_source.stop()` (producer stopped) and BEFORE the
+   signaling emitter / capture manager / registry are destroyed by scope
+   teardown (the worker processes items that call `emitter->...`).
+2. **Bounded window-text reads (`Win32WindowSource.cpp ReadWindowText`).**
+   `GetWindowTextLengthW`/`GetWindowTextW` replaced with `SendMessageTimeoutW`
+   (250 ms) for `WM_GETTEXTLENGTH`/`WM_GETTEXT` — the only message-sending
+   window APIs on the hook path. A timed-out title is EMPTY (display-only
+   degradation; the registry + scan converge next cycle) and reported ONCE per
+   hwnd to stderr (`[wsource] title_timeout`). The hook thread can no longer
+   be dead-stopped by a non-pumping window owner. (The remaining window APIs —
+   `IsWindowVisible`, `GetWindowRect`, `GetClientRect`, `GetClassNameW`,
+   `GetWindowLongPtrW(GWL_STYLE)`, `EnumWindows`, `ClientToScreen`,
+   `GetForegroundWindow` — are local structure reads, no cross-thread send.)
+3. **Guarantee vs. unproven.** GUARANTEED: a hook thread that never blocks on
+   wedgeable work cannot be dead-stopped by it — the event path and scan path
+   stay alive regardless of which step wedged (a wedged dispatch WORKER no
+   longer kills the hook thread; a hung window owner no longer blocks the
+   title read). UNPROVEN (needs the live E2E): which specific step wedged the
+   Phase-2-era hook thread — the hardening is class-immune, not a confirmed
+   single-mechanism cure. The instrumentation below localizes ANY residual
+   block on the next run.
+
+### Instrumentation — the next live E2E localizes ANY residual block
+
+- **`capture.scanner_liveness` (host.log, hook thread, every 15th scan ≈ 30 s):**
+  `{scan_seq, queued, dropped}`. A heartbeat that STOPS localizes the hook
+  thread (window-API/pump wedge); a heartbeat that CONTINUES with a GROWING
+  `queued` localizes the dispatch worker (a sink-side step wedged); `dropped`
+  > 0 with stable `queued` = the worker keeps up but the desktop outpaced it
+  (overflow drops — level-triggered convergence).
+- **`capture.dispatch_overflow` (host.log, WARN, first drop then every 50th):**
+  `{dropped, queued}` — a growing counter localizes a wedged/slow dispatch
+  worker.
+- **`capture.dispatch_slow` (host.log, WARN, item processing > 2 s):**
+  `{kind, ms}` — if a slow item eventually RETURNS, this localizes the slow
+  step; a WEDGED item never returns (the heartbeat's growing `queued` covers
+  that case).
+- **`[wsource] title_timeout` (stderr, once per hwnd):** a hung window owner
+  whose title read was bounded — "hung window owner, title degraded" vs
+  "healthy scan".
+- The Phase-2 teardown-chain markers (`capture.unshare_queued` →
+  `capture.window_released` → `[wgc] teardown_stage` → `[wgc] join_timeout`)
+  are UNCHANGED and now sit BEHIND the dispatch hand-off (a destroy that never
+  produces `unshare_queued` is a dispatch-layer block; one that produces it
+  without `window_released` is a teardown-layer block).
+
+### `worker_parked` semantics — RESOLVED (per-surface-start, NOT once-gated)
+
+`worker_parked` (`WgcCaptureSource.cpp:850`) is emitted at the surface
+worker's IDLE-WAIT entry — once per surface START. The worker then blocks on
+`stop_cv` until `requestStop` (`:851-852`): it is NOT in a re-park loop, so
+"the worker never re-parked" is NOT a clue — the worker legitimately parks for
+the whole stream (frames flow via the WGC frame-handler callback →
+`onCapturedFrame` → session queue → encode worker; static-content cadence runs
+on the dedicated cadence thread; the surface worker's only jobs are start +
+keep-alive + teardown). ONE line for a ONE-session run is CORRECT and expected.
+The Phase-2 diagnostic worked exactly as designed: `worker_parked` present +
+NO `teardown_stage` ⇒ `requestStop` NEVER arrived ⇒ the block is UPSTREAM of
+`requestStop` (the manager/dispatch side) — which is precisely where Phase-3
+localized it. No emission change needed; the scanner_liveness heartbeat now
+covers worker/pump liveness directly.
+
+### Encoder lifecycle observability — the active blind spot CLOSED
+
+The run's ~20 stderr `[h264-enc] selected=H264 Encoder MFT` + `smoke ok` pairs
+had exactly ONE host.log counterpart (`capture.encoder_selected` — the
+adoption report is gated to once per session, `PacedMfH264Encoder.hpp`
+`adoption_reported_` CAS) and ZERO recycle/recovered events, so the 11
+transient bursts could not be correlated with encoder churn from host.log
+alone (the recorded `onEncoderRecovered` follow-up, now manifesting). Wired:
+
+- **`capture.encoder_recovered` (INFO):** `IEncodedFrameConsumer::
+  onEncoderRecovered` (hook existed, default no-op) now overridden in the
+  production `resume_log_sink` — closes the stall→recycle→recovery loop (the
+  manager fires it at most once per stall episode, `noteEncoded`).
+- **`capture.encoder_recycled` (INFO):** NEW hook
+  `IEncodedFrameConsumer::onEncoderRecycled`, fired at the paced wrapper's
+  `recycle()` CHOKEPOINT (`PacedMfH264Encoder.hpp`) — covers EVERY recycle
+  path (manager proactive stall recycle / client keyframe request, since
+  `requestKeyframe` == full recycle while data is in flight / backend MEError
+  re-establishment). Chain: wrapper → `CountingSink` →
+  `CaptureSessionManager::noteEncoderRecycled` → `encoded_sink` →
+  `resume_log_sink`. Fires on the encoder worker thread (the sink-callback
+  thread contract); structured tokens only (rule 9).
+- **Already wired (unchanged):** stall (`capture.encoded_error
+  reason=encoder_stalled ...`), exhausted (`capture.encoded_error
+  reason=encoder_recycle_exhausted` + `capture.stream_end_notified`), selected
+  (`capture.encoder_selected`).
+
+### Recorded, NOT fixed (scope discipline)
+
+- **Transient bursts:** 11 episodes in the first ~1.5 min (07:39:44–07:41:11),
+  then ~2 min clean; all self-recovering 2–10 s with keyframe-resend
+  termination. The now-wired `encoder_recycled`/`encoder_recovered` events
+  correlate these with encoder churn on the next run.
+- **#6 clipping still OPEN:** announced 465x538 vs `[wgc] start` capture
+  452x401 vs delivered content bottom/right-clipped (Copy/Close not visible);
+  the 137 px height shortfall exceeds title-bar + borders.
+
+### Acceptance criteria (next live E2E gate)
+
+After ONE clean `close_app`: (i) evidence appears — `capture.unshare_queued` +
+`capture.window_released` + `[wgc] stop` (or a residual marker per the
+extended localization matrix); (ii) `window_remove` emitted + client video
+window tears down; (iii) `streams`→0 within ~30–60 s; (iv) a subsequent launch
+announced within ~1–2 s WITHOUT host restart + re-share flows. **Scanner
+liveness at the DISPATCH layer is the invariant (zero window events after a
+close = automatic FAIL).**
+
+### Verification
+
+- **Mac portable ctest: 439/439 PASS** (baseline 432 + 7 new
+  `dispatch_queue_test` cases — FIFO event order, overflow drop-oldest + count,
+  scan coalescing (newest wins), coalesce keeps event order, coalesce under a
+  full queue, stop wakes a blocked popper, push-after-stop safe). TDD: the
+  test was written RED first (missing `core/dispatch_queue.hpp` → compile
+  fail), then GREEN. Win32-only targets (AppController.cpp,
+  Win32WindowSource.cpp, PacedMfH264Encoder.hpp) are NOT RUN on macOS by
+  design — the Windows runner is their compile gate.
+- **PC runner build + unit-tests at head:** recorded in the evidence commit
+  below (build tree `C:\rwh\build`, runner `C:\rwh\rwh-runner.ps1`, baseline
+  492).
+
 ## HI-BOX-CLOSE-FREEZE-PHASE2 — close-phase freeze PHASE 2: deferred capture teardown off the dispatch thread (scanner-liveness invariant) + chain-localizing instrumentation — MERGED (FF) @ 3173afe8e45eeed0dbc88ba56b572d2b86a86e57 (2026-12-10)
 
 **MERGED (FF) to main @ `3173afe8e45eeed0dbc88ba56b572d2b86a86e57`**

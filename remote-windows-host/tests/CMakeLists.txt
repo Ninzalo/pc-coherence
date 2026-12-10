@@ -12,6 +12,13 @@ set(RWH_TESTS
   catalog_service_test
   window_relationships_test
   window_registry_test
+  # HI-BOX-CLOSE-FREEZE-PHASE3: the dispatch hand-off queue
+  # (core/dispatch_queue.hpp) — bounded, scan-coalescing queue that
+  # decouples the window-source hook thread from the sink pipeline
+  # (scanner liveness becomes a dispatch-layer invariant). Pure
+  # portable logic — runs on any host (house pattern cf.
+  # cadence_redraw_test).
+  dispatch_queue_test
   capture_pipeline_test
   input_test
   input_router_test

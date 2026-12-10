@@ -365,6 +365,15 @@ void PacedMfH264Encoder::recycle(uint32_t drain_timeout_ms) {
   batch_count_ = 0;
   delivered_this_session_ = 0;
   if (width_ != 0 && height_ != 0) ensureInner();  // fresh MFT -> fresh IDR
+  // HI-BOX-CLOSE-FREEZE-PHASE3 (H-FOUND): the lifecycle marker for the
+  // recycle itself — ONE structured event per recycle() call, at the
+  // chokepoint every recycle path rides (manager proactive stall
+  // recycle / client keyframe request / backend MEError re-establish).
+  // Fires on the encoder worker thread (the sink-callback thread
+  // contract — same as onEncodedFrame/onEncoderError). Fires even when
+  // ensureInner() failed (the recycle DID happen — the old generation
+  // is gone; the failure rides the established error channel).
+  real_sink_.onEncoderRecycled(window_id_);
 }
 
 bool PacedMfH264Encoder::start(uint32_t width, uint32_t height,

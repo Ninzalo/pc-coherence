@@ -412,6 +412,12 @@ class CaptureSessionManager : public IFrameConsumer {
   void noteEncoderAdopted(const std::string& window_id,
                           const std::string& encoder,
                           const std::string& fallback_detail);
+  // HI-BOX-CLOSE-FREEZE-PHASE3 (H-FOUND): forward the paced wrapper's
+  // full-recycle lifecycle marker (CountingSink -> app sink). No
+  // metrics: the recycle is a generation event (the stall/recovery
+  // accounting rides the existing channels — encoder_stalled /
+  // encoder_recovered / encoder_recycle_exhausted).
+  void noteEncoderRecycled(const std::string& window_id);
   uint64_t nowUs() const;
 };
 

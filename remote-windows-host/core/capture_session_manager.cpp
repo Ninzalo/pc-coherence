@@ -155,6 +155,13 @@ struct CountingSink : public IEncodedFrameConsumer {
                         const std::string& fallback_detail) override {
     mgr.noteEncoderAdopted(window_id, encoder, fallback_detail);
   }
+  // HI-BOX-CLOSE-FREEZE-PHASE3 (H-FOUND): forward the paced wrapper's
+  // full-recycle lifecycle marker to the app-layer sink (no metrics —
+  // the recycle is a generation event; the stall/recovery accounting
+  // rides the existing channels).
+  void onEncoderRecycled(const std::string& window_id) override {
+    mgr.noteEncoderRecycled(window_id);
+  }
 };
 
 struct CaptureSessionManager::Impl {
@@ -1584,6 +1591,17 @@ void CaptureSessionManager::noteEncoderAdopted(
   // HI-BOX-NO-VIDEO-FIX (Fix 7): pure forward — no metrics to update.
   // Outside the lock like the sibling notes (the app sink may log).
   impl_->encoded_sink.onEncoderAdopted(window_id, encoder, fallback_detail);
+}
+
+void CaptureSessionManager::noteEncoderRecycled(
+    const std::string& window_id) {
+  // HI-BOX-CLOSE-FREEZE-PHASE3 (H-FOUND): pure forward — the recycle
+  // is a generation event (no metrics; the stall/recovery accounting
+  // rides encoder_stalled / encoder_recovered /
+  // encoder_recycle_exhausted). Outside the lock like the sibling
+  // notes (the app sink may log). Encoder-worker thread (the sink-
+  // callback thread contract).
+  impl_->encoded_sink.onEncoderRecycled(window_id);
 }
 
 }  // namespace remotewindows::core

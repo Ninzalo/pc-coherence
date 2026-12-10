@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <set>
 
 namespace remotewindows::win32 {
 namespace {
@@ -30,16 +31,84 @@ std::string HwndKeyImpl(HWND hwnd) {
 
 // At most max_chars wchars (511 -> always within the protocol's 512
 // UTF-8 character title cap, since one wchar maps to one code unit).
+//
+// HI-BOX-CLOSE-FREEZE-PHASE3 (H-FOUND): BOUNDED cross-thread title
+// read. GetWindowTextLengthW/GetWindowTextW are the ONLY message-
+// sending window APIs on the hook-thread path: for a cross-thread
+// window they send WM_GETTEXTLENGTH/WM_GETTEXT to the OWNING thread —
+// a window whose owner thread is ALIVE BUT NOT PUMPING blocks them
+// FOREVER. This runs on the window-source hook thread (every ~2 s
+// scan reads every top-level window's title; event paths read it too)
+// — one such block dead-stops BOTH the event path and the scan path
+// at once (the 2026-12-10 wedge class: zero window events after the
+// first destroy, a second launch unannounced 4+ min, media/signaling
+// threads healthy). SendMessageTimeout bounds each send; a timed-out
+// title is EMPTY (display-only degradation — the registry and the
+// ~2 s reconciliation scan converge on the next cycle, and the
+// dispatch hand-off keeps the hook thread pumping regardless). The
+// timeout is reported ONCE per hwnd to stderr (bounded by the number
+// of distinct hung windows — the next live E2E can tell "hung window
+// owner, title degraded" from "healthy scan").
+//
+// Threading: ReadWindowText is called ONLY from MakeFullInfo/
+// HandleEvent — both run exclusively on the hook thread — so the
+// once-per-hwnd set needs no lock (single-threaded access; the
+// dispatch hand-off moved the PIPELINE off this thread, not the
+// window reads — the reads must stay at event time to observe the
+// window while it is alive).
+constexpr DWORD kTitleReadTimeoutMs = 250;
 std::wstring ReadWindowText(HWND hwnd, size_t max_chars) {
-  int len = GetWindowTextLengthW(hwnd);
-  if (len < 0) return std::wstring();
-  if (static_cast<size_t>(len) > max_chars) len = static_cast<int>(max_chars);
   std::wstring out;
-  if (len > 0) {
-    out.resize(static_cast<size_t>(len));
-    const int got = GetWindowTextW(hwnd, out.data(), len + 1);
-    if (got > 0) out.resize(static_cast<size_t>(got));
-    else out.clear();
+  const auto t0 = std::chrono::steady_clock::now();
+  DWORD_PTR len_result = 0;
+  const DWORD_PTR len = SendMessageTimeoutW(hwnd, WM_GETTEXTLENGTH, 0, 0,
+                                            SMTO_NORMAL, kTitleReadTimeoutMs,
+                                            &len_result);
+  // A 0 return is BOTH the timeout value and a legitimate empty title;
+  // the elapsed-time check disambiguates (a real 0 returns in ~0 ms).
+  const bool len_timed_out =
+      len == 0 && len_result == 0 &&
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - t0)
+              .count() >= static_cast<long long>(kTitleReadTimeoutMs);
+  if (len_timed_out) {
+    static std::set<HWND> timeout_logged;  // hook thread only (above)
+    if (timeout_logged.insert(hwnd).second) {
+      std::fprintf(stderr, "[wsource] title_timeout hwnd=%s\n",
+                   HwndKeyImpl(hwnd).c_str());
+    }
+    return out;  // empty title — display-only degradation
+  }
+  int length = static_cast<int>(len);
+  if (length < 0) return out;
+  if (static_cast<size_t>(length) > max_chars)
+    length = static_cast<int>(max_chars);
+  if (length > 0) {
+    out.resize(static_cast<size_t>(length));
+    const auto t1 = std::chrono::steady_clock::now();
+    DWORD_PTR got_result = 0;
+    const DWORD_PTR got =
+        SendMessageTimeoutW(hwnd, WM_GETTEXT,
+                            static_cast<WPARAM>(length + 1),
+                            reinterpret_cast<LPARAM>(out.data()), SMTO_NORMAL,
+                            kTitleReadTimeoutMs, &got_result);
+    const bool got_timed_out =
+        got == 0 && got_result == 0 &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t1)
+                .count() >= static_cast<long long>(kTitleReadTimeoutMs);
+    if (got > 0) {
+      out.resize(static_cast<size_t>(got));
+    } else {
+      out.clear();
+      if (got_timed_out) {
+        static std::set<HWND> text_timeout_logged;  // hook thread only
+        if (text_timeout_logged.insert(hwnd).second) {
+          std::fprintf(stderr, "[wsource] title_timeout hwnd=%s phase=text\n",
+                       HwndKeyImpl(hwnd).c_str());
+        }
+      }
+    }
   }
   return out;
 }

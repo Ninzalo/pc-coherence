@@ -128,6 +128,23 @@ class IEncodedFrameConsumer {
   // report). A sink without a logging need ignores it (default no-op —
   // the onEncoderAdopted pattern).
   virtual void onEncoderRecovered(const std::string& window_id) {}
+  // HI-BOX-CLOSE-FREEZE-PHASE3 (H-FOUND): a FULL encoder recycle
+  // completed (drain + EOS + fresh MFT generation — the paced
+  // wrapper's recycle() chokepoint, which covers EVERY recycle path:
+  // the manager's proactive stall recycle, the client keyframe request
+  // (requestKeyframe == recycle while data is in flight), and the
+  // backend's MEError re-establishment). Before this hook the ~20
+  // per-start "[h264-enc] selected=.../smoke ok" stderr pairs of the
+  // 2026-12-10 run had NO structured host.log counterpart (the
+  // adoption report is gated to once per session — the later batches
+  // re-adopt silently), so encoder churn could not be correlated with
+  // the transient delivery bursts from host.log alone. The app layer
+  // logs the INFO event capture.encoder_recycled (window identity +
+  // short tokens only — never payload or OS text). Fires once per
+  // recycle() call on the encoder worker thread (the sink-callback
+  // thread contract). A sink without a logging need ignores it
+  // (default no-op — the onEncoderRecovered pattern).
+  virtual void onEncoderRecycled(const std::string& window_id) {}
 };
 
 // Portable video encoder seam — ONE INSTANCE PER CAPTURE SESSION

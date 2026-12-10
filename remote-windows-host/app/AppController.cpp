@@ -37,6 +37,7 @@
 #include "app/Win32Env.hpp"
 #include "app/Win32PairingCodePipe.hpp"
 #include "core/capture_session_manager.hpp"
+#include "core/dispatch_queue.hpp"
 #include "core/input_router.hpp"
 #include "core/power_service.hpp"
 #include "core/window_control.hpp"
@@ -350,16 +351,136 @@ class ProductionWindowSink : public win32::WindowSourceSink {
   // becomes minimized — logs the new token once).
   std::set<std::pair<std::string, std::string>> gate_reject_logged_;
 
-  void onWindowEvent(const core::WindowEvent& event) override {
-    handleNotifications(registry->applyEvent(event));
+  // HI-BOX-CLOSE-FREEZE-PHASE3: the dispatch worker starts here. It is
+  // inert until items arrive — items only arrive via onWindowEvent/
+  // onScan, which the window source calls only after every public
+  // pointer below has been assigned AND window_source.start() has run
+  // (AppController wires the sink fields before start()).
+  ProductionWindowSink() {
+    dispatch_worker_ = std::thread([this] { dispatchWorkerLoop(); });
   }
+  // Defensive join. The GUARANTEE is the explicit stopDispatch() in
+  // AppController's teardown (right after window_source.stop(), before
+  // the signaling emitter is destroyed by scope teardown — the worker
+  // processes items that call emitter->...). If stopDispatch() ran,
+  // this is a no-op; if it did NOT (a future refactor removing it),
+  // the destructor join races the emitter's scope destruction — the
+  // teardown-order comment in AppController::run documents the
+  // contract.
+  ~ProductionWindowSink() override { stopDispatch(); }
+
+  // HI-BOX-CLOSE-FREEZE-PHASE3: stop the dispatch worker (bounded
+  // shutdown — pending items are discarded with the queue). Call AFTER
+  // window_source.stop() (the producer is stopped) and BEFORE the
+  // signaling emitter / capture manager / registry are destroyed.
+  void stopDispatch() {
+    dispatch_queue_.stop();
+    if (dispatch_worker_.joinable()) dispatch_worker_.join();
+  }
+
+  void onWindowEvent(const core::WindowEvent& event) override {
+    // HI-BOX-CLOSE-FREEZE-PHASE3: HAND-OFF — the hook thread never
+    // runs the pipeline. Pre-fix it did (registry apply + syncLaunch
+    // Sessions + drainTerminatedStreams + emitter broadcast + capture
+    // manager, all synchronous): one wedgeable step on the hook thread
+    // dead-stopped BOTH the event path and the scan path at once (the
+    // 2026-12-10 wedge: zero window events after the first destroy, a
+    // second launch unannounced 4+ min). The worker applies the event
+    // through the registry; the hook thread only enqueues (bounded,
+    // non-blocking — push() never waits on anything that can wedge).
+    core::DispatchItem item;
+    item.kind = core::DispatchItem::kEvent;
+    item.event = event;
+    pushWithOverflowLog(std::move(item));
+  }
+  // Unchanged: a cheap registry-sequence read (mutex-held, no outward
+  // calls) on the hook thread — the scan item carries the baseline.
   void onScanStarted() override { scan_seq_ = registry->eventSequence(); }
   void onScan(const std::vector<core::NativeWindowInfo>& scan) override {
-    handleNotifications(registry->reconcile(scan, scan_seq_));
+    core::DispatchItem item;
+    item.kind = core::DispatchItem::kScan;
+    item.scan = scan;
+    item.scan_started_at = scan_seq_;
+    pushWithOverflowLog(std::move(item));
+    // HI-BOX-CLOSE-FREEZE-PHASE3: scanner-liveness HEARTBEAT (hook
+    // thread) — every 15th scan (~30 s at the 2 s cadence). The next
+    // live E2E localizes ANY residual block from it: a heartbeat that
+    // STOPS localizes the hook thread (window-API/pump wedge); a
+    // heartbeat that CONTINUES with a GROWING `queued` localizes the
+    // dispatch worker (a sink-side step wedged); `dropped` > 0 with a
+    // stable `queued` means the worker keeps up but the desktop
+    // outpaced it (overflow drops — level-triggered convergence).
+    if (++scan_count_ % 15 == 0 && log) {
+      log->write(app::LogLevel::Info, "capture.scanner_liveness",
+                 {{"scan_seq", std::to_string(scan_seq_)},
+                  {"queued", std::to_string(dispatch_queue_.size())},
+                  {"dropped", std::to_string(dispatch_queue_.dropped_total())}});
+    }
   }
 
  private:
   uint64_t scan_seq_ = 0;
+  // HI-BOX-CLOSE-FREEZE-PHASE3: bounded dispatch hand-off (hook thread
+  // enqueues; the worker runs the pipeline). core/dispatch_queue.hpp
+  // carries the level-triggered convergence argument (drop/coalesce is
+  // safe: the ~2 s reconciliation scan is the convergence backstop).
+  core::DispatchQueue dispatch_queue_;
+  std::thread dispatch_worker_;
+  uint64_t scan_count_ = 0;       // hook thread only (onScan)
+  uint64_t last_overflow_logged_ = 0;  // hook thread only (push path)
+
+  void pushWithOverflowLog(core::DispatchItem item) {
+    dispatch_queue_.push(std::move(item));
+    // Overflow logging: the FIRST drop, then every 50th (bounded — a
+    // sustained worker wedge logs ~once per 50 drops, not per push).
+    const uint64_t dropped = dispatch_queue_.dropped_total();
+    if (dropped > last_overflow_logged_ &&
+        (last_overflow_logged_ == 0 ||
+         dropped - last_overflow_logged_ >= 50)) {
+      if (log) {
+        log->write(app::LogLevel::Warn, "capture.dispatch_overflow",
+                   {{"dropped", std::to_string(dropped)},
+                    {"queued", std::to_string(dispatch_queue_.size())}});
+      }
+      last_overflow_logged_ = dropped;
+    }
+  }
+
+  // The dispatch worker: pops items (blocking) and runs the FULL sink
+  // pipeline on THIS thread — registry apply/reconcile +
+  // syncLaunchSessions + drainTerminatedStreams + the notification
+  // loop (capture manager + emitter). The hook thread is immune to
+  // whatever can wedge in here. Item processing is UNBOUNDED by design
+  // (a wedged item blocks shutdown-join like every existing thread
+  // join in this codebase); the liveness markers above localize it.
+  void dispatchWorkerLoop() {
+    core::DispatchItem item;
+    while (dispatch_queue_.pop(item)) {
+      const auto t0 = std::chrono::steady_clock::now();
+      if (item.kind == core::DispatchItem::kEvent) {
+        handleNotifications(registry->applyEvent(item.event));
+      } else {
+        handleNotifications(
+            registry->reconcile(item.scan, item.scan_started_at));
+      }
+      // Slow-item marker: an item that took > 2 s (the encoder smoke
+      // at ~1-2 s is the normal worst case). If it eventually RETURNS,
+      // this localizes the slow step in host.log; a WEDGED item never
+      // returns — the scanner_liveness heartbeat's growing `queued`
+      // localizes that case instead.
+      const auto ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - t0)
+              .count();
+      if (ms > 2000 && log) {
+        log->write(app::LogLevel::Warn, "capture.dispatch_slow",
+                   {{"kind", item.kind == core::DispatchItem::kEvent
+                                 ? "event"
+                                 : "scan"},
+                    {"ms", std::to_string(ms)}});
+      }
+    }
+  }
 
   void handleNotifications(const std::vector<core::RegistryNotification>& ns) {
     syncLaunchSessions();
@@ -369,9 +490,12 @@ class ProductionWindowSink : public win32::WindowSourceSink {
 
   // HI-BOX-MFT-STALL-FIX (work item 2): drain TERMINALLY ended capture
   // sessions (encoder_recycle_exhausted) and notify paired clients so
-  // the dead video window is torn down. Runs on the window-source
-  // thread — the ONLY thread guaranteed stopped (window_source.stop())
-  // before the signaling emitter is destroyed by scope teardown. The
+  // the dead video window is torn down. HI-BOX-CLOSE-FREEZE-PHASE3:
+  // this runs on the DISPATCH WORKER thread (the sink hands every
+  // notification to the worker; the window-source hook thread only
+  // enqueues) — the worker is the thread guaranteed stopped
+  // (stopDispatch(), called right after window_source.stop()) before
+  // the signaling emitter is destroyed by scope teardown. The
   // exhaustion signal originates on the capture WORKER thread (destroyed
   // LAST), so emitting window_remove directly from there would be a
   // shutdown use-after-free; the manager queues the window instead
@@ -926,6 +1050,34 @@ int AppController::runGui(const Options& opts) {
       }
       inner->onEncoderAdopted(window_id, encoder, fallback_detail);
     }
+    // HI-BOX-CLOSE-FREEZE-PHASE3 (H-FOUND): the two lifecycle events
+    // that closed the 2026-12-10 observability gap. The run's ~20
+    // stderr "[h264-enc] selected=.../smoke ok" pairs had exactly ONE
+    // host.log counterpart (capture.encoder_selected — the adoption
+    // report is gated to once per session) and ZERO recycle/recovered
+    // events, so the 11 transient delivery bursts could not be
+    // correlated with encoder churn from host.log alone (the recorded
+    // onEncoderRecovered follow-up, now manifesting). capture.encoder_
+    // recovered closes the stall->recycle->recovery loop (the manager
+    // fires it at most once per stall episode); capture.encoder_
+    // recycled marks EVERY full recycle (the paced wrapper's
+    // chokepoint — manager proactive recycle / client keyframe request
+    // / backend MEError re-establishment). INFO; window identity +
+    // short tokens only — never payload or OS text (rule 9).
+    void onEncoderRecovered(const std::string& window_id) override {
+      if (log) {
+        log->write(app::LogLevel::Info, "capture.encoder_recovered",
+                   {{"window", window_id}});
+      }
+      inner->onEncoderRecovered(window_id);
+    }
+    void onEncoderRecycled(const std::string& window_id) override {
+      if (log) {
+        log->write(app::LogLevel::Info, "capture.encoder_recycled",
+                   {{"window", window_id}});
+      }
+      inner->onEncoderRecycled(window_id);
+    }
   } resume_log_sink{&frame_store, &log};
   win32::WgcCaptureSource capture_source;
   app::PacedMfH264EncoderFactory encoder_factory;
@@ -1249,12 +1401,18 @@ int AppController::runGui(const Options& opts) {
   // rest stops new code queries during teardown), then the media push
   // workers (they read frame_store / capture_mgr / key_store — all
   // still alive), then the window hook (it drives capture_mgr via
-  // notifications), then the signaling server; the capture manager +
+  // notifications), then the sink's DISPATCH WORKER (HI-BOX-CLOSE-
+  // FREEZE-PHASE3: it processes the queued notifications — registry
+  // apply + capture manager + emitter — so it must be stopped AFTER
+  // the hook thread (no more producers) and BEFORE the signaling
+  // emitter / capture manager / registry are destroyed by scope
+  // teardown), then the signaling server; the capture manager +
   // source tear down last via scope destruction (reverse construction
   // order).
   pairing_pipe.stop();
   media_server.stop();
   window_source.stop();
+  window_sink.stopDispatch();
 #endif
   server.stop();
   drainConnectionWorkers();
