@@ -10,7 +10,143 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
-## HI-BOX-SCANNER-WEDGE-PHASE4 — scanner-wedge PHASE 4: the 1-char title-truncation mechanism RESOLVED (probe-verified) + CORRECT bounded title read + hook-thread death never silent — LOCAL / UNMERGED (branch `agent/H-FOUND/HI-BOX-SCANNER-WEDGE-PHASE4`, base `91e9d95`)
+## HI-BOX-SCANNER-WEDGE-PHASE4 — scanner-wedge PHASE 4: correct bounded title read + hook-thread death never silent + scanner-dead watchdog — MERGED (FF) @ 98fae1c804b3e6d24d88cd5e3b63f703142f63a7 (2026-12-10)
+
+**MERGED (FF) to main @ `98fae1c804b3e6d24d88cd5e3b63f703142f63a7`**
+(base `91e9d954ed31f5d2a482691533a9caa4c498b4b1`, exactly 2 commits —
+`76c9a84911a6695588b0a6435c963a0ef5ce0e2f` (correct bounded title read +
+hook-thread robustness) and `98fae1c804b3e6d24d88cd5e3b63f703142f63a7`
+(scanner-dead watchdog); true fast-forward, merge-base verified before
+merge; the branch ref `agent/H-FOUND/HI-BOX-SCANNER-WEDGE-PHASE4` is KEPT).
+The child entry below keeps its historical content; its "LOCAL / UNMERGED"
+marker is SUPERSEDED by this record.
+
+**Independent code review (INTEGRATOR — every claim re-read against the CODE
+at `98fae1c`, not the child's self-report):**
+
+- **(a) Truncation mechanism — CONFIRMED.** The reverted `1dc8802` hunk read
+  `SendMessageTimeoutW`'s RETURN VALUE as data: `const DWORD_PTR len =
+  SendMessageTimeoutW(hwnd, WM_GETTEXTLENGTH, ...)` then `int length =
+  static_cast<int>(len);` — the return is a success BOOL (1), the real length
+  was in `len_result` and was never read. Probe (`C:\rwh\diag\probe-title-read.cpp`,
+  present on the PC runner, verified read-only: E1–E5 + FIX + danger sections)
+  documents return=1/lpdwResult=18 for an 18-char title. The new read
+  (`Win32WindowSource.cpp:69-93`) takes the result from `copied_result`
+  (`:72,:76,:89` — "the REAL result") and uses the return ONLY as the
+  success flag (`:77 if (ok == 0)`). Matches documented Win32 behavior
+  (SendMessageTimeoutW returns BOOL; message result via lpdwResult).
+- **(b) Correct bounded read — CONFIRMED.** ONE `SendMessageTimeoutW(WM_GETTEXT,
+  SMTO_ABORTIFHUNG, 250ms)` (`:73-76`, `kTitleReadTimeoutMs=250` `:68`);
+  buffer `max_chars+2` wchars with `wParam=max_chars+1` (`:71,:74`) — safe
+  under either wParam reading; final clamp `:90`. Timeout → graceful EMPTY
+  title (`:78-88 return std::wstring()`), once-per-hwnd log via
+  `std::set<HWND> timeout_logged` (`:82-85`, hook-thread-only access
+  documented `:65-66`). A timed-out title is empty, never partial/garbage.
+  UAF safety: probe danger section proves a timed-out WM_GETTEXT is
+  cancelled by the OS (delivered-after-pump=0); plus the hook thread only
+  reads OTHER-process windows (address-space isolation) — second bound.
+- **(c) Hook-thread robustness — CONFIRMED.** All three entry points guarded:
+  WinEvent callback `try/catch` (`:355-366`, counted+logged
+  `window_event_exception`, spam-capped at 20), initial_scan (`:376-381`,
+  `initial_scan_exception`), kScanNowMsg RunScan (`:396-405`, counted+logged
+  `scan_exception`, capped). Pump exit logged UNCONDITIONALLY at `:417-418`
+  with `exit_reason` covering every path: `wm_quit` (`:387`),
+  `getmessage_error` (`:391`), default `hook_failed` (`:336`, SetWinEventHook
+  failure skips the loop). Catch blocks only count/log — no state mutation,
+  the ~2s level-triggered reconcile converges missed events.
+- **(d) Scanner-dead watchdog — CONFIRMED.** Worker switched to timed
+  `pop_for` 2s poll (`AppController.cpp:471-483`); staleness check only on
+  idle timeout (`:486-494`), `capture.scanner_dead` with `last_scan_seq` +
+  `stale_ms` ONCE per episode (`scanner_dead_logged` `:480,:487,:493`), reset
+  on every scan item (`:502-505`). Scan cadence 2000ms default
+  (`Win32WindowSource.hpp:117`) << 60000ms threshold → no false positives in
+  normal operation. Watchdog check is O(1) on the idle path — does not block
+  item processing. `stop()` wakes a blocked `pop_for` promptly
+  (`dispatch_queue.hpp:146-153` notify_all + predicate `:128-129`). 3
+  portable tests (`dispatch_queue_test.cpp:190,205,221`) pin
+  timeout/immediate/stop-wake; existing push/pop/stop/overflow/coalesce
+  tests unchanged and green in the 442-test run.
+- **(e) #459 + wedge test — CONFIRMED (test logic).** #459
+  `AnnouncesOwnTopLevelWithUuidIdentityAndGeometry`
+  (`win32_windows_registry_test.cpp:367`) unchanged; the new read returns the
+  FULL title (probe FIX section proves the exact algorithm). NEW
+  `TitleReadOfNonPumpingOwnerWindowIsBounded` (`:428`) is RED-by-construction:
+  a window on an alive-but-not-pumping thread; the Sink records `SCAN n=`
+  only AFTER a full enumeration incl. the bounded title read of that window
+  (`:166-167` onScan → onEventRecorded; `RunScan` enumerates then emits), so
+  with the old unbounded read the hook thread blocks in the first scan and no
+  further SCAN line appears (wait times out); with the bounded read the scan
+  completes. Not vacuous: the non-pumping window IS enumerated (top-level,
+  `IsTopLevelTrackable` = non-child, `Win32WindowSource.cpp:140-143`) and its
+  title read IS exercised (MakeFullInfo `:155`). PC evidence: #462 [OK]
+  2186ms, #463 [OK] 3212ms (fix-child run; Win32-gated, NOT RUN on Mac).
+- **(f) Hook-path audit — CONFIRMED (spot-check).** The only message-SENDING
+  window APIs on the hook path were GetWindowTextLengthW/GetWindowTextW
+  (cross-thread WM_GETTEXT* sends); now replaced by ONE bounded
+  SendMessageTimeoutW. Spot-checked classifications in MakeFullInfo/HandleEvent
+  (`:147-203`): GetWindowThreadProcessId, GetClientRect, ClientToScreen,
+  GetDpiForWindow, IsWindowVisible/Enabled, IsIconic, IsZoomed,
+  GetForegroundWindow, GetWindow/GetAncestor, GetClassNameW, GetWindowLongPtrW,
+  EnumWindows — all local window-object/desktop reads, no message send to the
+  owning thread.
+- **(g) Rule-9 hygiene — CONFIRMED.** New log tokens carry window-ids/
+  counters/stages/reasons only: `title_timeout hwnd=0x...` (`:84`),
+  `window_event_exception event=%lu n=%llu` (`:363`), `scan_exception
+  n=%llu` (`:402`), `scanner_thread_exited reason=%s` (`:417`),
+  `capture.scanner_dead {last_scan_seq, stale_ms}` (`AppController.cpp:489-491`).
+  No title text or window contents in any new log line.
+- **(h) Phase 1-3 invariants — CONFIRMED.** `WgcCaptureSource.cpp` UNCHANGED
+  (diff file list contains no wgc file); the bounded joins + deferred
+  teardown + dispatch hand-off + encoder observability are untouched.
+  `Win32WindowSource.cpp` IS changed (the fix target — intentional). No
+  synchronous-contract regression: `stop_streaming` not in the diff; the
+  dispatch worker's item processing remains UNBOUNDED by design (documented);
+  stop() still ends the worker promptly.
+- **(i) Pre-existing C4244 — CONFIRMED not branch-introduced.** The
+  `class_ascii` construction line (`win32_windows_registry_test.cpp:384` at
+  head) is byte-identical at base `91e9d95` (verified via git show; the branch
+  only shifts it by the 2 added includes).
+- **(j) STATUS.md rule 4 — CONFIRMED.** Both commits update STATUS.md in the
+  same change (76c9a84 +137 lines, 98fae1c +25). Truncation mechanism
+  recorded, INVARIANT stated ("hook thread's per-message work bounded by
+  construction; any death logged within ~60s"), record-not-fixed items present.
+
+**Verification (INTEGRATOR, Mac):** clean-rebuild ctest at branch head
+`98fae1c`: **442/442 passed** (baseline 439 + 3 new pop_for tests; the 3
+ran green individually). Post-merge head (identical tree, FF): **442/442**.
+Record commit: **442/442**. Win32-gated targets (title read, wedge test,
+watchdog log path) are NOT RUN on macOS — recorded honestly; the fix child's
+PC full-suite run at head (503/503, #459 [OK] #462/#463 [OK]) is the Windows
+evidence and the DEPLOY child re-runs the full suite at the final head.
+Protocol untouched: `remote-windows-client/` + `remote-windows-host/protocol/`
+diff EMPTY; both proto copies sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f` unchanged.
+
+**FOLLOW-UPS (recorded, not fixed here):**
+
+1. **Acceptance remains the LIVE E2E gate.** The wedge fix is verified by
+   unit tests + probe only; the decisive proof is the next live E2E on the PC
+   (launch-burst churn through close, scanner_liveness heartbeat continuing,
+   no `scanner_thread_exited` with a non-wm_quit reason).
+2. **The exact `91e9d95` wedge trigger stays a HYPOTHESIS** until the next
+   live E2E: the bounded title read removes the only unbounded send on the
+   hook path (class-immune), but the 09:55:22Z freeze was localized to the
+   hook thread, not proven to be the title read. The new
+   `scanner_thread_exited` + `capture.scanner_dead` markers will localize any
+   residual death from OUTSIDE without guessing.
+3. **The scanner-dead watchdog is Win32-gated** (ProductionWindowSink is
+   inside `#ifdef _WIN32`, `AppController.cpp:291-888`) — the
+   `capture.scanner_dead` log path is exercised only by live E2E on the PC;
+   only the portable `pop_for` semantics are unit-tested on Mac.
+4. **Record-not-fixed (scope, carried from the child entry):** (a) 20.6s
+   first-launch `capture.dispatch_slow` latency (returned, not a wedge —
+   triage item); (b) `encoder_recycled`-without-`encoder_stalled` semantics
+   (a `reason` field would disambiguate client-keyframe vs stall recycles —
+   deferred); (c) issue #6 clipping (announced 465×538 vs captured 452×401,
+   pre-existing); (e) the wedge is NOT close-phase-specific on this image
+   (scanner died at LAUNCH churn; close exposed it).
+
+## HI-BOX-SCANNER-WEDGE-PHASE4 — scanner-wedge PHASE 4: the 1-char title-truncation mechanism RESOLVED (probe-verified) + CORRECT bounded title read + hook-thread death never silent — LOCAL / UNMERGED (branch `agent/H-FOUND/HI-BOX-SCANNER-WEDGE-PHASE4`, base `91e9d95`) — SUPERSEDED by the MERGED record above
 
 **The decisive live E2E on image `91e9d95` (host PID 14384, wedged-LIVE)
 localized the residual wedge to the window-source HOOK THREAD** (the
