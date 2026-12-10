@@ -94,9 +94,27 @@ full `capture_pipeline_test` 54/54.
 - Mac ctest @ branch head: **443/443** (baseline 442 + 1 new; the fix is
   portable core — the Win32 MFT backend itself is NOT RUN on macOS per
   AGENTS.md).
-- PC runner full suite at head: SEE FOLLOW-UP (the fix child runs it
-  before handoff; baseline 503 + 1 new, 6 desktop-dependent skips
-  expected, #353 known load-flake rerun rule).
+- PC runner full suite at head: **NOT RUN — environment-BLOCKED** (honest
+  non-PASS per rule 2; do NOT read the partial evidence below as a suite
+  pass). The degraded evidence host (PID 8772) consumed the machine's
+  commit: at handoff free system commit was **0.4-1.1 GB of a ~208 GB
+  limit** with the host at **~196 GB private and climbing ~2.6 GB/min**
+  (30k+ threads). The first detached runner attempt at b239d034
+  (C:\rwh\diag\ut-b239d034....log) died mid-build under this pressure
+  (configure 16:44:28 + partial build 16:44:30-32, no RWH status line,
+  no crash event — allocation failure, not a code failure). What IS
+  verified on the PC: **MSVC compiled both changed files cleanly**
+  (capture_session_manager.cpp.obj + capture_pipeline_test.cpp.obj rebuilt
+  16:44:30/31 in C:\rwh\build — the compile gate for this diff passed).
+  The full link + 504-test suite must be re-run AFTER the deploy child
+  restarts the host (frees ~196 GB commit) — recommended at the merged
+  main SHA via the standard runner (baseline 503 + 1 new, 6
+  desktop-dependent skips expected, #353 known load-flake rerun rule).
+  The checkout C:\rwh\pc-coherence is left at branch head b239d034
+  (clean) for the integration child. MACHINE URGENCY: with the leak
+  ongoing and pagefile growth outrun, the PC is approaching total commit
+  exhaustion — sshd/logins may start failing; the deploy child (or the
+  user) should act soon.
 
 **Interface-change request (H-NET, `network/media_server.cpp` — NOT edited
 here per the single-writer rule):** the gap-episode logic requests a
