@@ -183,5 +183,62 @@ TEST(DispatchQueue, PushAfterStopIsSafe) {
   EXPECT_FALSE(q.pop(out));
 }
 
+// HI-BOX-SCANNER-WEDGE-PHASE4: pop_for TIMES OUT on an empty queue
+// (returns false, stopped() stays false) — the dispatch worker's
+// scanner-staleness watchdog polls with this so it can notice a silent
+// hook thread instead of blocking forever in pop().
+TEST(DispatchQueue, PopForTimesOutWhenEmpty) {
+  DispatchQueue q(8);
+  DispatchItem out;
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_FALSE(q.pop_for(out, std::chrono::milliseconds(80)));
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+  EXPECT_GE(elapsed, 60);   // actually waited (bounded by the timeout)
+  EXPECT_LE(elapsed, 2000);  // ...and did not overrun wildly
+  EXPECT_FALSE(q.stopped());  // a timeout is NOT a stop
+}
+
+// pop_for returns an available item immediately (no timeout wait) —
+// the normal flowing path is unchanged.
+TEST(DispatchQueue, PopForReturnsAvailableItemImmediately) {
+  DispatchQueue q(8);
+  EXPECT_TRUE(q.push(MakeScanItem(7, "w1")));
+  DispatchItem out;
+  const auto t0 = std::chrono::steady_clock::now();
+  EXPECT_TRUE(q.pop_for(out, std::chrono::milliseconds(2000)));
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+  EXPECT_EQ(out.kind, DispatchItem::kScan);
+  EXPECT_EQ(out.scan_started_at, 7u);
+  EXPECT_LT(elapsed, 500);  // returned at once, not after the timeout
+}
+
+// stop() wakes a BLOCKED pop_for promptly and stopped() reports the
+// shutdown (the worker distinguishes a clean stop from an idle timeout).
+TEST(DispatchQueue, PopForStopWakesBlockedPopper) {
+  DispatchQueue q(8);
+  std::atomic<bool> popped{true};
+  std::atomic<bool> was_stopped{false};
+  std::thread consumer([&] {
+    DispatchItem out;
+    // Long timeout: only stop() (or an item) can end this wait.
+    popped.store(q.pop_for(out, std::chrono::milliseconds(30000)));
+    was_stopped.store(q.stopped());
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  const auto t0 = std::chrono::steady_clock::now();
+  q.stop();
+  consumer.join();
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+  EXPECT_FALSE(popped.load());   // no item was delivered
+  EXPECT_TRUE(was_stopped.load());
+  EXPECT_LT(elapsed, 5000);      // stop() woke it promptly (<< 30 s timeout)
+}
+
 }  // namespace
 }  // namespace remotewindows::core

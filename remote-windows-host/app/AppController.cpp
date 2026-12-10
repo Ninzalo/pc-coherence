@@ -446,22 +446,65 @@ class ProductionWindowSink : public win32::WindowSourceSink {
     }
   }
 
-  // The dispatch worker: pops items (blocking) and runs the FULL sink
-  // pipeline on THIS thread — registry apply/reconcile +
-  // syncLaunchSessions + drainTerminatedStreams + the notification
-  // loop (capture manager + emitter). The hook thread is immune to
-  // whatever can wedge in here. Item processing is UNBOUNDED by design
-  // (a wedged item blocks shutdown-join like every existing thread
-  // join in this codebase); the liveness markers above localize it.
+  // The dispatch worker: pops items and runs the FULL sink pipeline on
+  // THIS thread — registry apply/reconcile + syncLaunchSessions +
+  // drainTerminatedStreams + the notification loop (capture manager +
+  // emitter). The hook thread is immune to whatever can wedge in here.
+  // Item processing is UNBOUNDED by design (a wedged item blocks
+  // shutdown-join like every existing thread join in this codebase);
+  // the liveness markers above localize it.
+  //
+  // HI-BOX-SCANNER-WEDGE-PHASE4 (H-FOUND): scanner-staleness WATCHDOG.
+  // Scan items are produced ONLY by the window-source hook thread (~2 s
+  // cadence). If the hook thread dies or wedges, scans stop AND the
+  // capture.scanner_liveness heartbeat (which lives ON the hook thread)
+  // goes silent — so from the OUTSIDE a silent heartbeat cannot tell
+  // "hook dead" from "worker dead". This watchdog runs on the worker
+  // (the thread guaranteed alive while the app runs): it wakes every
+  // kWatchdogPollMs while idle and, if NO scan item has arrived for
+  // kScannerStaleMs, logs capture.scanner_dead ONCE (last_scan_seq +
+  // stale_ms) so the next live E2E localizes a dead hook thread from
+  // OUTSIDE without guessing. Worker-thread-local state — no
+  // synchronization. stop() still wakes a blocked pop_for promptly.
   void dispatchWorkerLoop() {
     core::DispatchItem item;
-    while (dispatch_queue_.pop(item)) {
+    constexpr int64_t kWatchdogPollMs = 2000;
+    constexpr int64_t kScannerStaleMs = 60000;
+    const auto now_ms = [] {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::steady_clock::now().time_since_epoch())
+          .count();
+    };
+    int64_t last_scan_ms = now_ms();
+    uint64_t last_scan_seq = 0;
+    bool scanner_dead_logged = false;
+    for (;;) {
+      if (!dispatch_queue_.pop_for(item,
+                                   std::chrono::milliseconds(kWatchdogPollMs))) {
+        if (dispatch_queue_.stopped()) break;  // clean shutdown
+        // Idle timeout — check scanner staleness (hook-thread liveness).
+        const int64_t stale_ms = now_ms() - last_scan_ms;
+        if (stale_ms > kScannerStaleMs && !scanner_dead_logged) {
+          if (log) {
+            log->write(app::LogLevel::Warn, "capture.scanner_dead",
+                       {{"last_scan_seq", std::to_string(last_scan_seq)},
+                        {"stale_ms", std::to_string(stale_ms)}});
+          }
+          scanner_dead_logged = true;
+        }
+        continue;
+      }
       const auto t0 = std::chrono::steady_clock::now();
       if (item.kind == core::DispatchItem::kEvent) {
         handleNotifications(registry->applyEvent(item.event));
       } else {
         handleNotifications(
             registry->reconcile(item.scan, item.scan_started_at));
+        // A scan item arrived => the hook thread is ALIVE. Reset the
+        // watchdog (and allow a fresh scanner_dead if it dies again).
+        last_scan_ms = now_ms();
+        last_scan_seq = item.scan_started_at;
+        scanner_dead_logged = false;
       }
       // Slow-item marker: an item that took > 2 s (the encoder smoke
       // at ~1-2 s is the normal worst case). If it eventually RETURNS,

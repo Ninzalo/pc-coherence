@@ -35,6 +35,7 @@
 #ifndef REMOVEWINDOWS_HOST_CORE_DISPATCH_QUEUE_HPP
 #define REMOVEWINDOWS_HOST_CORE_DISPATCH_QUEUE_HPP
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -112,6 +113,33 @@ class DispatchQueue {
     out = std::move(items_.front());
     items_.pop_front();
     return true;
+  }
+
+  // HI-BOX-SCANNER-WEDGE-PHASE4 (H-FOUND): TIMED pop for the dispatch
+  // worker's scanner-staleness watchdog. Waits up to `timeout` for an
+  // item; returns true iff an item was popped. Returns false on TIMEOUT
+  // (queue still empty, not stopped) OR on stop — call stopped() to tell
+  // the two apart. This lets the worker wake periodically while idle and
+  // notice the window-source hook thread (the ONLY producer of scans) has
+  // gone silent, instead of blocking forever in pop() with no way to see
+  // it. stop() still wakes a blocked pop_for promptly (cv_.notify_all).
+  bool pop_for(DispatchItem& out, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!cv_.wait_for(lk, timeout,
+                      [this] { return stopped_ || !items_.empty(); })) {
+      return false;  // timed out — queue still empty, not stopped
+    }
+    if (stopped_ || items_.empty()) return false;  // stop(): bounded shutdown
+    out = std::move(items_.front());
+    items_.pop_front();
+    return true;
+  }
+
+  // True once stop() has been called (the worker uses this to tell a
+  // clean shutdown from an idle pop_for timeout).
+  bool stopped() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return stopped_;
   }
 
   // Wake the worker and reject later pops. Idempotent.

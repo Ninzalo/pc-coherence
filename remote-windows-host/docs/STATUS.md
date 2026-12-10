@@ -106,6 +106,31 @@ silently kill the scanner; if it dies, host.log says so
 (`[wsource] scanner_thread_exited`), and a hung window degrades ONE title to
 empty (`[wsource] title_timeout`) instead of dead-stopping the scan.
 
+### SCANNER-DEAD WATCHDOG (dispatch worker) — distinguishes hook-dead from worker-dead from OUTSIDE
+
+The `capture.scanner_liveness` heartbeat lives ON the hook thread, so a
+SILENT heartbeat cannot tell "hook dead" from "worker dead" from outside —
+exactly the ambiguity the 2026-12-10 E2E hit. This phase moves a liveness
+detector onto the DISPATCH WORKER (the thread guaranteed alive while the app
+runs):
+
+- `core/dispatch_queue.hpp` (owner: H-FOUND, portable): new **timed
+  `pop_for(out, timeout)`** + `stopped()` — the worker no longer blocks
+  forever in `pop()` with no way to see a silent producer. `stop()` still
+  wakes a blocked `pop_for` promptly (`cv_.notify_all`).
+- `app/AppController.cpp` `dispatchWorkerLoop` (owner: H-* module, Win32-
+  gated): wakes every 2 s while idle; if **no scan item has arrived for
+  60 s**, logs **`capture.scanner_dead`** ONCE per staleness episode with
+  `last_scan_seq` + `stale_ms` (window-id/counter only — never title text).
+  A scan item resets the watchdog. The next live E2E therefore reads
+  `capture.scanner_dead` (hook dead) vs a growing `queued` in the heartbeat
+  (worker wedged) vs a silent host (both dead) WITHOUT guessing.
+
+Portable unit coverage: `pop_for` timeout / immediate-return / stop-wake are
+tested in `tests/dispatch_queue_test.cpp` (Mac-runnable). The full
+`capture.scanner_dead` log fires only on the Windows runner (the worker is
+`#ifdef _WIN32`); it is exercised by the next live E2E.
+
 ### TESTS
 
 - **#459 `AnnouncesOwnTopLevelWithUuidIdentityAndGeometry`** — the regression
