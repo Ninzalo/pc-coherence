@@ -10,7 +10,113 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
-## HI-BOX-HOST-MEM-LEAK — P0 Windows Host memory leak: keyframe-driven encoder recycles bypassed the exhaustion bound -> unbounded MFT COM-set leak under sustained streaming — LOCAL / UNMERGED (branch `agent/H-FOUND/HI-BOX-HOST-MEM-LEAK`, base `bc4b391`)
+## HI-BOX-HOST-MEM-LEAK — P0 Windows Host memory leak: keyframe-driven encoder recycles bypassed the exhaustion bound -> unbounded MFT COM-set leak under sustained streaming — MERGED (FF) @ 5ce2257c4a7701d6156bb18919d047676281113b (2026-12-10)
+
+**MERGED (FF) to main @ `5ce2257c4a7701d6156bb18919d047676281113b`**
+(base `bc4b391c7423e7e119d02846a4a33b53492579ec`, exactly 2 commits —
+`b239d034a69c424eeb6bd38f3ee68f8def1127e4` (fix + regression test + this
+record's child entry) and `5ce2257c4a7701d6156bb18919d047676281113b`
+(verification record); true fast-forward, merge-base verified before
+merge; the branch ref `agent/H-FOUND/HI-BOX-HOST-MEM-LEAK` is KEPT).
+The child entry below keeps its historical content; its "LOCAL /
+UNMERGED" marker is SUPERSEDED by this record.
+
+**Independent integration review (INTEGRATOR — every claim re-read against
+the CODE at `5ce2257`, not the child's self-report):**
+
+- **(a) The fix is real — CONFIRMED.** keyframe_pending handler
+  (`core/capture_session_manager.cpp:851-895`, inside the worker lambda
+  started at `:826`): prunes `stall_recycles` older than
+  `encoder_recycle_window_ms` (`:876-879`), EXHAUSTS via `exhaustEncoder`
+  when `size() >= encoder_recycle_max` (`:880-884`), then pushes its own
+  timestamp (`:885`). SHARED with the watchdog, not duplicated/divergent:
+  `checkEncoderStall` prunes `:1470-1471`, exhausts `:1472-1475`, pushes
+  `:1498` — identical window/bound arithmetic on the SAME vector (`:93`),
+  same config fields. Worker-thread-only: the handler runs in the worker
+  loop; `stall_recycles` is worker-thread-local (`:76-77`, `:870-871`);
+  the producer (`requestKeyframe` `:605-618`) only sets the atomic
+  `keyframe_pending` + notifies — no cross-thread vector access, no race.
+  NOT reset on recycle: `resetStallAccountingForRecycle` (`:134-140`)
+  resets ONLY feed/output accounting; `stall_recycles` survives
+  (comments `:124-125`, `:892-893`). Consecutive-UNRECOVERED bound stays
+  watchdog-only (`unrecovered_recycles` touched ONLY in `checkEncoderStall`
+  `:1492-1497`). Bound-reachability: the leak path's measured cadence
+  (~2.4 s/cycle, 25/min) makes 3-in-60 s REACHABLE (the watchdog's 30 s
+  drain unreachability class does not apply here); the test scales window
+  AND period proportionally (max=2, window=5 s, 25 ms drive).
+- **(b) Regression test sound — CONFIRMED.**
+  `tests/capture_pipeline_test.cpp` `CapturePipeline.KeyframeDrivenRecycleBoundEndsStream`
+  drives `mgr.requestKeyframe` — the PRODUCTION entry point (`:605-618`,
+  the same call `network/media_server.cpp:519-521` keyframe_hook_ makes);
+  not vacuous (5 assertions: exhaustion error, Ended, bounded request
+  count, unshare None, leakedSessionCount 0). Watchdog EXCLUDED from the
+  test (drive <=3 s < the 10 s default `encoder_stall_watchdog_ms`), so
+  exhaustion can only come from the keyframe path. RED-first genuine:
+  pre-fix `requestKeyframe` was unbounded (diff shows the old code had no
+  window accounting) so the exhaustion wait could never fire — reported
+  6,041 ms RED vs 428 ms GREEN; re-measured GREEN 0.47 s at the merge head.
+- **(c) No cross-owner edit — CONFIRMED.** Diff touches exactly 4 files
+  (`git diff --name-only bc4b391..5ce2257`): `core/capture_session_manager.cpp`
+  (+41/-2), `.hpp` (+14/-5), `tests/capture_pipeline_test.cpp` (+80),
+  `docs/STATUS.md` (+138) — `core/` = H-FOUND per AGENTS.md, branch role
+  matches. `network/media_server.cpp` (H-NET) NOT edited (0-byte diff);
+  the interface-change request IS recorded in STATUS.md (drop stale
+  `frame_seq < last_sent` silently + resync only for FORWARD gaps — would
+  HEAL streams instead of bounding the leak by ending them).
+- **(d) Client + protocol untouched — CONFIRMED.**
+  `git diff bc4b391..5ce2257 -- remote-windows-client/ remote-windows-host/protocol/`
+  EMPTY (0 bytes); proto sha256
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  re-hashed unchanged at the merge head.
+- **(e) Bounded-leak philosophy respected — CONFIRMED.** No hard release
+  attempted (the SEH 0xc0000005 constraint stands); the fix makes the leak
+  BOUNDED via the established `exhaustEncoder` backstop — not a band-aid
+  (no commit-limit raise, no periodic restart). No safeguard weakened: the
+  .cpp diff is exactly 2 hunks (`:85` field comment, `:850-896` handler);
+  `checkEncoderStall`'s consecutive-unrecovered bound + cooldown and the
+  Phase 1-4 wedge fixes are byte-unchanged. Residual (documented in the
+  child entry): the MEError re-establish + async-envelope recycle sources
+  remain unbounded in principle — unchanged by this merge.
+- **(f) STATUS.md (rule 4, same commit as the fix `b239d03`) — CONFIRMED.**
+  Symptom (measured PID 8772), allocation/free trace
+  (`win32/video/h264_encoder_mf.cpp:739` wedged_leaked_), root cause, fix,
+  RED-first regression test, verification (Mac 443/443; PC suite NOT RUN
+  environment-BLOCKED, honest per rule 2; MSVC compile gate for the diff
+  PASSED), confounded sweep results (#5/#9/#11 healthy-host re-run; #13
+  screen-level menu-bar automation; #12 add->save not exercised), the H-NET
+  interface-change request, AND the machine-urgency + post-deploy PC-suite
+  re-run instruction. SHA-citation sweep on added lines: no unresolved
+  37-40-hex tokens.
+- **(g) End-in-pathological-loop is by design — CONFIRMED.** `exhaustEncoder`
+  (`:1563-1586`) ends the session (Ended + error_count + gate discard +
+  encoder stop) AND queues `terminated_windows` for the client
+  notification (window_remove/share_stopped) — a client in the loop sees
+  Ended + notification instead of continuing degraded; the true stream-heal
+  is the recorded H-NET request, not silently dropped.
+
+**Verification (integrator — incremental Mac build, no clean rebuild; the
+fix child's full clean-rebuild 443/443 evidence stands):** branch head
+`5ce2257`: clean incremental build, ctest **443/443** (27.38 s);
+`CapturePipeline` 41/41; `KeyframeDrivenRecycleBoundEndsStream` 1/1
+(0.47 s). Post-merge head = `5ce2257` (true FF — main fast-forwarded, no
+merge commit): targeted ctest re-run **1/1** + `CapturePipeline` **41/41**.
+Record commit: targeted ctest re-run after the record commit (docs-only
+diff — test binaries unchanged). PC runner full suite: **NOT RUN —
+environment-BLOCKED** (rule 2): the degraded evidence host PID 8772
+(~196 GB private commit, commit exhaustion) blocks any build/test until
+the DEPLOY child restarts it. **DEPLOY follow-up:** restart the host
+(frees ~196 GB), then re-run the FULL PC suite at the merged main head via
+the standard runner (`prepare -Sha` the merged head; baseline 503 + 1 new
+= 504 expected, 6 desktop-dependent skips, #353 known load-flake rerun
+rule). The PC checkout was left clean at b239d034 per the fix child.
+
+**Follow-ups recorded:** (1) PC suite re-run at the merged head by the
+DEPLOY child after the host restart (above); (2) H-NET interface-change
+request for the true stream-heal (media_server stale-drop + forward-gap-only
+resync) — routes to H-NET, NOT silently dropped; (3) confounded sweep
+#5/#9/#11 healthy-host re-run + #12 add->save + #13 screen-level menu-bar
+automation; (4) residual unbounded recycle sources (MEError re-establish,
+async-envelope per-batch) documented in the child entry.
 
 **Symptom (measured LIVE on the degraded evidence host PID 8772, image
 `bc4b391`, 2026-12-10 ~13:20-13:30Z — read-only sampling, no debugger):**
