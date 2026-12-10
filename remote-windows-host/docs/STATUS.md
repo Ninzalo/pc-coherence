@@ -10,6 +10,90 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
+## HI-BOX-ENCODER-FEED-FIX — P0 video-wedge: dead-stream teardown after encoder_recycle_exhausted + stall observability — LOCAL / UNMERGED (branch `agent/H-FOUND/HI-BOX-ENCODER-FEED-FIX`, base `4ec6927`)
+
+**Scope:** HOST tree only (`remote-windows-host/`), `core/capture_session_manager.cpp`
++ `tests/capture_pipeline_test.cpp` + this STATUS.md. Zero client-tree/protocol
+edits. The 99581aa watchdog + bounded teardown + b80c7c2 exhaustion are KEPT
+(not reverted).
+
+**The wedge (established by the diagnosis, re-verified against the preserved
+PC logs):** on image `4ec6927` (host PID 11892, log
+`hostlog-epoch-11892-preserved.log`) video froze 2 s after `capture.share_ok`
+at `frames_stored=2 packets_sent=1 keyframes_sent=1`; the encoder watchdog then
+recycled 3× (`encoder_stalled` at ~33 s cadence, `encoder_wedged_leaked`) and
+finally fired `encoder_recycle_exhausted` at 22:11:49Z — **but the dead stream
+was NEVER torn down**: `streams=1` persisted with frozen counters for the rest
+of the log and the client kept a frozen video window. `obsolete_drops` climbed
+39→9994 (~30 fps) the whole time: capture kept delivering while the encoder
+side was dead, and the push loop re-dropped the same frozen gap-AU every tick
+(`media_server.cpp` push-loop obsolete-drop does not advance `last_sent`), which
+also explains `packets_sent = frames_stored − 1`. NO HRESULT signatures
+anywhere — a silent software-MFT stall, not the driver-removed/media-type class.
+Freeze-point variance across runs (2/1, 92/91, 272/271) ⇒ a race, not geometry.
+
+**Mechanism — CONFIRMED for the teardown defect (the deliverable fixed here):**
+`exhaustEncoder` (`core/capture_session_manager.cpp`) sets the session `Ended`,
+stops the encoder and errors out, but leaves the session in `impl_->sessions`.
+`sharedWindowIds()` returned ALL session ids INCLUDING `Ended`, and that list is
+the `IMediaSharedProvider` view the media server's `syncStreams` registers
+streams from (`app/AppController.cpp` `SharedWindowsProvider`). `syncStreams`
+(`network/media_server.cpp`) only unregisters a stream when its id is ABSENT
+from the shared set — so an `Ended` session kept its stream registered forever:
+`streamsRegistered()==1`, frozen counters, client holds a frozen window. The
+session-entry is the wedge's user-visible tail; the encoder-side ROOT of the
+initial freeze (why the recycle re-smokes but the stream never re-flowed) is
+NOT fully confirmed headlessly — see Risks / next-step evidence.
+
+**Fix 1 — dead-stream teardown (`fix(capture)`):** `sharedWindowIds()` now
+EXCLUDES `Ended` sessions, so the media server's existing `syncStreams`
+unregisters the dead stream (`streamsRegistered -> 0`) and the client's frozen
+window is torn down through the EXISTING session-end path — **no new wire
+messages**. The session stays in the map (`Ended`) for metrics + the
+registry-driven recreate path. The manager destructor was made to collect ALL
+session ids (INCLUDING `Ended`) directly from the map before `unshareWindow`,
+so every worker thread is still joined (an `Ended` session is worker-EXITED but
+NOT JOINED; destroying a `Session` with a joinable `std::thread` is
+`std::terminate`) — this keeps the bounded-leak / no-wedge invariants intact.
+
+**Fix 2 — stall observability (`chore(capture)`):** the `encoder_stalled`
+event now carries the per-frame watchdog counters
+(`encoder_stalled fed=N del=M pend=K`) so a future stall is NOT silent — fed /
+delivered / pending answer "was the feed active and how much was in flight when
+output stopped", the exact question the 2026-12-09 wedge could not answer.
+Stable `encoder_stalled` prefix kept verbatim (house token convention, cf.
+`encode_failed 0x%08X`); structured tokens only — never payload / window
+contents / secrets (AGENTS rule 9). Tests match the token by prefix via a new
+`EncodedSink::hasErrorPrefix` helper.
+
+**TDD (RED→GREEN, real):** new test
+`CapturePipeline.EncoderStallExhaustedStreamLeavesRegistry` drives a
+`StalledEncoderFactory(recover_after=-1)` to `encoder_recycle_exhausted` and
+asserts the `Ended` session LEAVES `sharedWindowIds()` (the media-provider
+view) + is still cleanly releasable (`unshareWindow` OK, `leakedSessionCount()==0`).
+RED pre-fix (verbatim): `capture_pipeline_test.cpp:2599: Failure — Expected
+equality of these values: std::find(ids.begin(), ids.end(), "stall-registry-1")
+Which is: 8-byte object <60-8E A2-04 01-00 00-00> / ids.end() Which is:
+8-byte object <78-8E A2-04 01-00 00-00>` → `[ FAILED ]` (the Ended session
+stayed in the shared set). GREEN post-fix: `[ OK ] EncoderStallExhausted-
+StreamLeavesRegistry (1077 ms)`. The 3 pre-existing stall tests were updated to
+`hasErrorPrefix` and still pass; full stall suite 4/4 green.
+
+**Verification (measured):** Mac portable ctest at branch head: **429/429
+passed, exit 0** (baseline 428 + 1 new test; `ctest --test-dir
+remote-windows-host/build --output-on-failure`, 28.02 s). PC runner build +
+unit-tests run separately at the same head (see branch report). Win32 app
+targets do NOT compile on macOS — recorded NOT RUN here.
+
+**Next-step evidence needed (encoder-side ROOT of the initial freeze):** the
+teardown fix ends the dead stream, but the encoder-side reason the recycle
+never re-flowed is not headlessly reproducible (real MF-encoder-only). The new
+`fed/del/pend` counters on `encoder_stalled` + a redeploy of this branch are
+the evidence the next live run will produce: if `pend` stays >0 across recycles
+the feed reached the MFT but output never came back (MFT-internal stall); if
+`fed` is frozen the worker stopped feeding (feed-path bug). That distinguishes
+the two remaining hypotheses on the next live session.
+
 ## HI-BOX-REVERT6-AND-LIVELOCK — REVERT of ba1fbbb (#6 geometry: announce-vs-capture race wedged the encoder, P0) + encoder-stall recycle-bound reachability fix — MERGED (FF) @ b80c7c25e39c100b39ffbcc24308b87f002cff96 (2026-12-10)
 
 **MERGED (FF) to main @ `b80c7c25e39c100b39ffbcc24308b87f002cff96`**

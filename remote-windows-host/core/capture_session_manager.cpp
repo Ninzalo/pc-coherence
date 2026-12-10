@@ -155,7 +155,21 @@ CaptureSessionManager::CaptureSessionManager(ICaptureSurfaceSource& source,
                                            encoded_sink, config})) {}
 
 CaptureSessionManager::~CaptureSessionManager() {
-  const std::vector<std::string> ids = sharedWindowIds();
+  // HI-BOX-ENCODER-FEED-FIX (teardown): collect ALL session ids —
+  // INCLUDING Ended ones — directly from the map. sharedWindowIds() now
+  // EXCLUDES Ended sessions (so the media provider unregisters a dead
+  // stream and the client's frozen window is torn down), but teardown
+  // MUST still join every worker thread: destroying a Session whose
+  // `std::thread worker` was never joined is std::terminate. An Ended
+  // session (exhaustEncoder) is worker-EXITED but NOT JOINED — this
+  // destructor is its only join point, so it cannot go through the
+  // Ended-filtered sharedWindowIds().
+  std::vector<std::string> ids;
+  {
+    std::lock_guard<std::mutex> mu(impl_->mu);
+    ids.reserve(impl_->sessions.size());
+    for (const auto& [id, _] : impl_->sessions) ids.push_back(id);
+  }
   for (const std::string& id : ids) unshareWindow(id);
 }
 
@@ -319,7 +333,19 @@ CaptureSessionMetrics CaptureSessionManager::metrics(
 std::vector<std::string> CaptureSessionManager::sharedWindowIds() const {
   std::lock_guard<std::mutex> mu(impl_->mu);
   std::vector<std::string> out;
-  for (const auto& [id, _] : impl_->sessions) out.push_back(id);
+  for (const auto& [id, s] : impl_->sessions)
+    // HI-BOX-ENCODER-FEED-FIX (teardown): an ENDED session — the recycle
+    // bound was exhausted (exhaustEncoder) — is NO LONGER STREAMING.
+    // Excluding it here makes the media server's syncStreams (the
+    // IMediaSharedProvider view, app/AppController.cpp SharedWindows-
+    // Provider) unregister its stream: streamsRegistered -> 0 and the
+    // client's frozen video window is torn down through the EXISTING
+    // session-end path instead of persisting with frozen counters (the
+    // live 4ec6927 wedge signature: streams=1 + frames_stored frozen
+    // forever after encoder_recycle_exhausted). The session STAYS in the
+    // map (Ended) for metrics + the registry-driven recreate path; the
+    // destructor joins its worker directly (it does not use this method).
+    if (s->state != CaptureSessionState::Ended) out.push_back(id);
   return out;
 }
 
@@ -1277,7 +1303,30 @@ bool CaptureSessionManager::checkEncoderStall(Session& s) {
   // channel as encoder_wedged_leaked, so the existing monitoring keeps
   // working). noteEncoderError takes impl_->mu ALONE (no worker_mu is
   // held here — the fixed lock order impl_->mu -> worker_mu holds).
-  noteEncoderError(s.window_id, "encoder_stalled");
+  //
+  // HI-BOX-ENCODER-FEED-FIX (observability): carry the per-frame
+  // watchdog counters on the stall event so a future stall is NOT
+  // silent. fed/delivered/pend answer the wedge-diagnosis question
+  // "was the feed active and how much is in flight when the output
+  // stopped" — the 2026-12-09 wedge (recycle re-smokes the MFT but the
+  // stream never recovers; frames_stored frozen across recycles) could
+  // not be told apart from a dead feed because the event carried no
+  // counters. House token convention (h264_encoder_mf.cpp
+  // "encode_failed 0x%08X"): the stable "encoder_stalled" prefix is
+  // kept verbatim, the space-separated counter suffix is safe (only
+  // "start_failed" is exact-filtered). Structured tokens only — never
+  // payload / window contents / secrets (AGENTS rule 9). `fed` and
+  // `delivered` were loaded at the top of this call (worker thread is
+  // the sole feeder; no concurrent update inside this function).
+  {
+    char buf[96];
+    const uint64_t pend = fed > delivered ? fed - delivered : 0;
+    snprintf(buf, sizeof(buf), "encoder_stalled fed=%llu del=%llu pend=%llu",
+             static_cast<unsigned long long>(fed),
+             static_cast<unsigned long long>(delivered),
+             static_cast<unsigned long long>(pend));
+    noteEncoderError(s.window_id, buf);
+  }
   {
     std::lock_guard<std::mutex> mu(impl_->mu);
     auto it = impl_->sessions.find(s.window_id);

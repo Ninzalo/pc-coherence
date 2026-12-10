@@ -417,6 +417,20 @@ class EncodedSink : public core::IEncodedFrameConsumer {
     return false;
   }
 
+  // HI-BOX-ENCODER-FEED-FIX (observability): match an error token by its
+  // stable PREFIX. The stall event now carries a counter suffix
+  // ("encoder_stalled fed=N del=M pend=K"), so exact matching no longer
+  // works; the prefix is the stable part. Structured tokens only.
+  bool hasErrorPrefix(const std::string& window_id,
+                      const std::string& prefix) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& [id, r] : errors_)
+      if (id == window_id && r.size() >= prefix.size() &&
+          r.compare(0, prefix.size(), prefix) == 0)
+        return true;
+    return false;
+  }
+
  private:
   mutable std::mutex mu_;
   std::vector<core::EncodedFrame> frames_;
@@ -2365,7 +2379,7 @@ TEST(CapturePipeline, EncoderStallWatchdogRecyclesProactively) {
       << "the mid-stream encoder-stall watchdog must recycle the encoder "
          "PROACTIVELY when frames feed but nothing is encoded back "
          "(HI-BOX-WEDGE-ENCODER-FIX #3)";
-  EXPECT_TRUE(sink.hasError("stall-watch-1", "encoder_stalled"));
+  EXPECT_TRUE(sink.hasErrorPrefix("stall-watch-1", "encoder_stalled"));
 
   // Arm recovery at the current recycle count (the fresh-MFT model):
   // the next idle pump delivers the accepted backlog and the recovery
@@ -2437,7 +2451,7 @@ TEST(CapturePipeline, EncoderStallRecycleBoundEndsStream) {
   // The watchdog recycle loop is BOUNDED: at most encoder_recycle_max
   // (2) PROACTIVE recycles beyond the start IDR — never more.
   EXPECT_LE(factory.current()->recycles(), base_recycles + 2);
-  EXPECT_TRUE(sink.hasError("stall-exhaust-1", "encoder_stalled"));
+  EXPECT_TRUE(sink.hasErrorPrefix("stall-exhaust-1", "encoder_stalled"));
   // The ended session is released normally (no leak of the entry).
   EXPECT_EQ(mgr.unshareWindow("stall-exhaust-1"), core::CaptureError::None);
   EXPECT_EQ(mgr.leakedSessionCount(), 0u);
@@ -2521,11 +2535,90 @@ TEST(CapturePipeline, EncoderStallSlowRecycleCadenceStillExhausts) {
   // Bounded: at most encoder_recycle_max (3) PROACTIVE recycles beyond
   // the start IDR — never more (the pre-fix zombie recycled forever).
   EXPECT_LE(factory.current()->recycles(), base_recycles + 3);
-  EXPECT_TRUE(sink.hasError("stall-cadence-1", "encoder_stalled"));
+  EXPECT_TRUE(sink.hasErrorPrefix("stall-cadence-1", "encoder_stalled"));
   // The zombie signature: delivery NEVER recovered.
   EXPECT_EQ(sink.recoveredCount("stall-cadence-1"), 0);
   // The ended session is released normally (no leak of the entry).
   EXPECT_EQ(mgr.unshareWindow("stall-cadence-1"), core::CaptureError::None);
+  EXPECT_EQ(mgr.leakedSessionCount(), 0u);
+}
+
+// HI-BOX-ENCODER-FEED-FIX (teardown): after encoder_recycle_exhausted
+// the DEAD stream must leave the media registry. sharedWindowIds() is
+// the IMediaSharedProvider view the media server's syncStreams registers
+// streams from (app/AppController.cpp SharedWindowsProvider); an ENDED
+// session left in it keeps streamsRegistered()==1 forever with frozen
+// counters and the client holds a frozen video window (the live 4ec6927
+// wedge signature: encoder_recycle_exhausted at 22:11:49Z, then
+// streams=1 + frames_stored=2 frozen for the rest of the log). The fix
+// excludes ENDED sessions from sharedWindowIds() so the stream is
+// unregistered (streams -> 0) through the EXISTING session-end path — no
+// new wire messages. The session stays in the map (Ended) for metrics +
+// the registry recreate path; the destructor joins its worker directly.
+// RED pre-fix (the Ended session stayed in sharedWindowIds), GREEN
+// post-fix.
+TEST(CapturePipeline, EncoderStallExhaustedStreamLeavesRegistry) {
+  FakeSource source;
+  StalledEncoderFactory factory(/*recover_after=*/-1);  // never recovers
+  EncodedSink sink;
+  core::CaptureManagerConfig config;
+  config.encoder_stall_watchdog_ms = 200;
+  config.encoder_recycle_max = 2;
+  config.encoder_recycle_window_ms = 5000;
+  core::CaptureSessionManager mgr(source, factory, sink, config);
+
+  core::WindowRecord rec;
+  rec.window_id = "stall-registry-1";
+  rec.hwnd = "0xSR";
+  rec.pid = 4245;
+  rec.width_px = 640;
+  rec.height_px = 480;
+  rec.dpi_scale_percent = 100;
+  rec.minimized = false;
+  rec.visible = true;
+  rec.surface_kind = core::WindowSurfaceKind::IndependentTopLevel;
+  rec.app_session_id = "sess";
+  ASSERT_EQ(mgr.shareWindow(rec), core::CaptureError::None);
+  ASSERT_TRUE(waitFor([&] {
+    return mgr.stateOf("stall-registry-1") ==
+           core::CaptureSessionState::Running;
+  }));
+  // While streaming, the window IS in the shared set (the media
+  // provider registers its stream).
+  ASSERT_NE(std::find(mgr.sharedWindowIds().begin(),
+                      mgr.sharedWindowIds().end(),
+                      "stall-registry-1"),
+            mgr.sharedWindowIds().end());
+
+  // Drive to exhaustion (the encoder never recovers): the watchdog
+  // recycles, the consecutive-unrecovered bound ends the session.
+  uint64_t seq = 1;
+  const auto feed_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
+  while (std::chrono::steady_clock::now() < feed_deadline &&
+         !sink.hasError("stall-registry-1", "encoder_recycle_exhausted")) {
+    const uint64_t s = seq++;
+    source.emit(frame("stall-registry-1", s, s * 1000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(waitFor([&] {
+    return sink.hasError("stall-registry-1", "encoder_recycle_exhausted");
+  }, 5000));
+  ASSERT_EQ(mgr.stateOf("stall-registry-1"), core::CaptureSessionState::Ended);
+
+  // THE FIX: the dead (Ended) session must NOT remain in the shared set
+  // — the media server unregisters its stream (streamsRegistered -> 0)
+  // and the client's frozen window is torn down via the existing path.
+  const auto ids = mgr.sharedWindowIds();
+  EXPECT_EQ(std::find(ids.begin(), ids.end(), "stall-registry-1"), ids.end())
+      << "an ENDED (exhausted) session must leave sharedWindowIds (the "
+         "media provider) so the dead stream is unregistered (streams->0) "
+         "instead of persisting with frozen counters (HI-BOX-ENCODER-"
+         "FEED-FIX teardown)";
+
+  // The Ended session is still fully releasable (its worker was joined
+  // by unshareWindow — no leak, no std::terminate on the joinable thread).
+  EXPECT_EQ(mgr.unshareWindow("stall-registry-1"), core::CaptureError::None);
   EXPECT_EQ(mgr.leakedSessionCount(), 0u);
 }
 
