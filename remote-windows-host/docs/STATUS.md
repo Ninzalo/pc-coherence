@@ -10,6 +10,98 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
+## HI-BOX-MFT-STALL-FIX — P0 video-wedge: 30 s recycle drain-freeze + stale-state watchdog kill loop — LOCAL / UNMERGED (branch `agent/H-FOUND/HI-BOX-MFT-STALL-FIX`, base `3c5e0ec972bf54c2d056d9f4256231b95884a908`) (2026-12-10)
+
+**Status: LOCAL / UNMERGED** — fix child never merges. Branch pushed for
+preservation; integration is a later child.
+
+**Confirmed mechanism** (live counter evidence, host PID 19196, image
+`3c5e0ec`, 2026-12-10 wedge epoch + code audit of the
+`1814204..99581aa..89b3c85` capture/encode-path changes):
+
+The software H264 Encoder MFT is NOT internally stalled — it delivered its
+lookahead budget (fed=21, del=3, pend=18: exactly the ~18-frame software-MFT
+lookahead). The wedge is the RECYCLE machinery around it:
+
+1. **30 s drain freeze per recycle** — `app/PacedMfH264Encoder.hpp`
+   `drainLocked()` spun the FULL `kRecycleDrainMs` (30 s) per recycle waiting
+   for `pending == 0`, but in CONTINUOUS (sync-MFT) mode the pending outputs
+   are UNREACHABLE without more input (the lookahead must be filled, and
+   filling requires feeding, which requires the drain to finish — same worker
+   thread). The worker (sole encoder thread) froze 30 s per recycle → the
+   measured +1 feed per ~32 s crawl and the structurally unrecoverable fresh
+   MFT (killed long before its ~19-input lookahead could fill).
+2. **Stale-state watchdog kill loop** — `core/capture_session_manager.cpp`
+   `checkEncoderStall()` judged the FRESH encoder generation against the
+   PREVIOUS generation's accounting (enc_fed/enc_delivered/enc_last_output_us
+   persisted across the manager-triggered recycle), so the next check re-fired
+   on the stale state and recycled the fresh MFT before it could produce.
+   del stayed frozen at the initial 3-output burst across 3 recycles →
+   `encoder_recycle_exhausted` (the b80c7c2 consecutive-unrecovered bound,
+   working as designed) → zombie stream (client teardown gap: separate work
+   item).
+
+The "pre-stall restart" anomaly (the `[h264-enc] selected`+`smoke ok` pair
+positioned at 01:05:47, before the first `encoder_stalled` at 01:05:51) is a
+**stdout-buffering artifact**: the Logger's structured timestamps are
+generated at call time, but the `std::printf` stderr mirror is not flushed
+per line, so the pair's POSITION in the stderr snapshot reflects flush time —
+it is recycle #1's `ensureInner` (true time ≈ 01:05:50–51, right after
+`encoder_wedged_leaked` 01:05:50), not a pre-stall restart.
+
+**Fix (two parts, one commit):**
+
+- **Part A** — `app/PacedMfH264Encoder.hpp` `drainLocked()`: in continuous
+  (sync-MFT) mode the drain budget is capped at `kContinuousDrainMs` (250 ms)
+  — pump whatever is READY NOW and move on; the unreachable lookahead outputs
+  die with the old MFT and the fresh MFT's IDR (in-band SPS/PPS) resyncs the
+  client. The async/hardware envelope path keeps the full drain (its pending
+  is bounded by the 8-frame envelope and reachable). Kills the 30 s feed
+  freeze → recycles are fast → a healthy fresh MFT is fed continuously and
+  recovers within its lookahead.
+- **Part B** — `core/capture_session_manager.{hpp,cpp}`:
+  `resetStallAccountingForRecycle()` resets the watchdog feed/output
+  accounting (enc_fed / enc_delivered / enc_last_output_us / enc_first_feed_us
+  / last_feed_us) at BOTH manager-triggered recycle sites (the deferred
+  keyframe hook + the `checkEncoderStall` fire) so the fresh generation gets
+  its own fair window from its first feed. The EXHAUSTION accounting
+  (stall_reported / unrecovered_recycles / stall_recycles /
+  last_stall_fire_us) is deliberately NOT reset — the b80c7c2
+  consecutive-unrecovered bound and the per-fire cooldown are preserved;
+  recovery still fires (noteEncoded exchanges stall_reported on the fresh
+  generation's first output). The 89b3c85 teardown safeguard is untouched.
+
+**Ownership:** `core/capture_session_manager.*` = H-FOUND per the AGENTS.md
+directory table (file history also H-FOUND — no adjudication needed);
+`app/PacedMfH264Encoder.hpp` = the app-layer encoder wrapper (H-* module
+owner; this child adopts that role for the wrapper's drain path — the change
+is scoped to the sync-MFT continuous drain, no envelope/async behavior
+touched).
+
+**TDD honesty:** NO portable RED exists for either part — Part A lives in a
+`#ifdef _WIN32`-only header (does not compile on macOS); Part B's behavioral
+difference (fair window vs stale-state re-fire) is masked headlessly by the
+watchdog's cooldown + feed-recency gates at any non-fragile timing (the
+cooldown and the fair window are both `encoder_stall_watchdog_ms`, so the
+re-fire cadence is identical unless the fresh generation's first feed is
+deliberately delayed past the cooldown — a timing-fragile construction the
+house root-cause-test-flake rule forbids). Fabricating a RED was rejected.
+Verification gate: (1) the FULL portable suite + the four existing
+stall/recycle tests (`EncoderStallWatchdogRecyclesProactively`,
+`EncoderStallRecycleBoundEndsStream`,
+`EncoderStallSlowRecycleCadenceStillExhausts`,
+`EncoderStallExhaustedStreamLeavesRegistry`) — all pass through the new
+reset code and pin the exhaustion/recovery safeguards; (2) the PC runner
+build (compiles the Win32 wrapper) at the branch head; (3) the LIVE E2E
+re-run (redeploy + wedge scenario) is the definitive gate — a later child.
+
+**Build status at commit:** Mac portable build exit 0 (all targets);
+`ctest --test-dir remote-windows-host/build --output-on-failure` →
+**429/429 tests passed, exit 0** (baseline 429/429 at `3c5e0ec` — no
+regressions). Win32 app targets do NOT compile on macOS — NOT RUN (house
+rule); the PC runner build + unit-tests at the branch head are cited in the
+task report.
+
 ## HI-BOX-ENCODER-FEED-FIX — P0 video-wedge: dead-stream teardown after encoder_recycle_exhausted + stall observability — MERGED (FF) @ 89b3c8573c840e51d62df88e337d6d203f4cf8e3 (2026-12-10)
 
 **MERGED (FF) to main @ `89b3c8573c840e51d62df88e337d6d203f4cf8e3`**

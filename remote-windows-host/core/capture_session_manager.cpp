@@ -75,7 +75,9 @@ struct CaptureSessionManager::Session {
   // atomic for seam safety); last_feed_us / last_stall_fire_us /
   // stall_recycles are WORKER-THREAD ONLY (the watchdog fires on the
   // worker — the sole encoder thread). Reset per encoder generation
-  // (startSession), never across a leak.
+  // (startSession) and per manager-triggered recycle
+  // (resetStallAccountingForRecycle — HI-BOX-MFT-STALL-FIX), never
+  // across a leak.
   std::atomic<uint64_t> enc_fed{0};
   std::atomic<uint64_t> enc_delivered{0};
   std::atomic<uint64_t> enc_last_output_us{0};
@@ -98,6 +100,39 @@ struct CaptureSessionManager::Session {
 
   CaptureSessionMetrics metrics;
 };
+
+// HI-BOX-MFT-STALL-FIX (Part 2): a manager-triggered recycle
+// (encoder->requestKeyframe() == full recycle: drain + EOS + fresh
+// MFT) starts a NEW encoder generation. The watchdog's feed/output
+// accounting (enc_fed / enc_delivered / enc_last_output_us /
+// enc_first_feed_us / last_feed_us) described the PREVIOUS generation
+// — carrying it across the re-establish judged the fresh generation
+// against the stale generation's last output (the watchdog's `ref`)
+// and in-flight backlog (fed > del), so the very next
+// checkEncoderStall re-fired on the stale state and recycled the
+// fresh generation before it could reach its first output (the
+// software MFT's ~18-23-frame lookahead). That is the measured
+// 2026-12-10 kill loop: del frozen at the initial 3-output burst
+// across 3 recycles (fed creeping +1/~32 s), encoder_recycle_
+// exhausted, no HRESULTs. Reset the feed/output accounting here so
+// the fresh generation gets its own fair window from its first feed.
+// The EXHAUSTION accounting (stall_reported / unrecovered_recycles /
+// stall_recycles / last_stall_fire_us) is deliberately NOT reset —
+// the consecutive-unrecovered bound (HI-BOX-REVERT6-AND-LIVELOCK)
+// must still end a session whose recycles never recover, and the
+// per-fire cooldown must still gate the re-fire cadence. Recovery
+// still works: noteEncoded exchanges stall_reported on the first
+// output of the fresh generation (the flag is not reset here).
+// WORKER-THREAD ONLY (the sole encoder thread — H3 invariant; both
+// call sites run on the worker, and the sink callbacks that write
+// enc_delivered are worker-thread by contract).
+void CaptureSessionManager::resetStallAccountingForRecycle(Session& s) {
+  s.enc_fed.store(0);
+  s.enc_delivered.store(0);
+  s.enc_last_output_us.store(0);
+  s.enc_first_feed_us.store(0);
+  s.last_feed_us = 0;
+}
 
 // Per-session IEncodedFrameConsumer: updates the session metrics, then
 // forwards to the app-layer sink (the later PROTOCOL §9 channel).
@@ -702,7 +737,16 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
         // Skipped while stopping (the session is ending;
         // joinAndRelease stops the encoder right after the join).
         if (s->keyframe_pending.exchange(false) && !s->stop_worker.load()) {
-          if (s->encoder) s->encoder->requestKeyframe();
+          if (s->encoder) {
+            s->encoder->requestKeyframe();
+            // HI-BOX-MFT-STALL-FIX (Part 2): requestKeyframe == full
+            // recycle (fresh encoder generation) — reset the watchdog
+            // feed/output accounting so the fresh generation gets its
+            // fair window from its first feed instead of being judged
+            // against the stale generation's state (see
+            // resetStallAccountingForRecycle).
+            resetStallAccountingForRecycle(*s);
+          }
         }
         // HI-BOX-WEDGE-ENCODER-FIX (#3): mid-stream encoder-stall
         // watchdog — runs HERE (the worker thread, the sole encoder
@@ -1335,7 +1379,17 @@ bool CaptureSessionManager::checkEncoderStall(Session& s) {
   // Proactive recycle: requestKeyframe on the paced wrapper == full
   // recycle (drain + stop + fresh MFT -> fresh IDR). Worker thread —
   // the sole encoder thread (H3 invariant).
-  if (s.encoder) s.encoder->requestKeyframe();
+  if (s.encoder) {
+    s.encoder->requestKeyframe();
+    // HI-BOX-MFT-STALL-FIX (Part 2): the recycle started a fresh
+    // encoder generation — reset the watchdog feed/output accounting
+    // (the exhaustion bookkeeping above is deliberately KEPT) so the
+    // fresh generation gets its fair window from its first feed
+    // instead of the very next check re-firing on the stale
+    // generation's last-output/backlog state and killing it before
+    // it reaches its first output (the software MFT's lookahead).
+    resetStallAccountingForRecycle(s);
+  }
   return false;
 }
 

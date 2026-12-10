@@ -222,6 +222,11 @@ class PacedMfH264Encoder final : public core::IVideoEncoder {
   static constexpr uint32_t kRecycleDrainMs = 30000;
   // Teardown drain (stop()): best-effort — the session ends anyway.
   static constexpr uint32_t kStopDrainMs = 10000;
+  // HI-BOX-MFT-STALL-FIX: drain budget for the CONTINUOUS (sync-MFT)
+  // path — see drainLocked(). Ready outputs are pumped within the
+  // first pumpUntil(100) slice; the budget only bounds the spin for
+  // outputs that are UNREACHABLE without more input.
+  static constexpr uint32_t kContinuousDrainMs = 250;
 
   std::string window_id_;
   core::IEncodedFrameConsumer& real_sink_;
@@ -314,9 +319,29 @@ bool PacedMfH264Encoder::ensureInner() {
 
 void PacedMfH264Encoder::drainLocked(uint32_t timeout_ms) {
   if (!inner_) return;
+  // HI-BOX-MFT-STALL-FIX: in CONTINUOUS (sync-MFT) mode the pending
+  // outputs are UNREACHABLE without more input — the software MFT
+  // holds a ~18-23-frame lookahead and a fed frame's access unit is
+  // only produced once the lookahead has been filled, which requires
+  // feeding, which requires THIS drain to finish (same worker
+  // thread). The old loop spun the FULL timeout per recycle (30 s —
+  // kRecycleDrainMs), freezing the feed path: measured 2026-12-10
+  // wedge (host PID 19196) — +1 feed per ~32 s, del frozen at the
+  // initial 3-output burst across 3 recycles, encoder_recycle_
+  // exhausted, no HRESULTs. Cap the continuous drain at
+  // kContinuousDrainMs: pump whatever is READY NOW (the first
+  // pumpUntil(100) slice) and move on. The unreachable lookahead
+  // outputs die with the old MFT; recycle's ensureInner creates a
+  // fresh MFT whose first output is a fresh IDR (in-band SPS/PPS)
+  // that resyncs the client. The async/hardware envelope path keeps
+  // the full drain — its pending is bounded by the 8-frame envelope
+  // and reachable (the envelope path never sets continuous_).
+  uint32_t effective_ms = timeout_ms;
+  if (continuous_ && timeout_ms > kContinuousDrainMs)
+    effective_ms = kContinuousDrainMs;
   const auto deadline = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(
-                            static_cast<int64_t>(timeout_ms));
+                            static_cast<int64_t>(effective_ms));
   for (;;) {
     const uint64_t pending =
         static_cast<uint64_t>(batch_count_) -

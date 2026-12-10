@@ -356,6 +356,17 @@ class CaptureSessionManager : public IFrameConsumer {
   // was ended (the worker must exit).
   bool checkEncoderStall(Session& s);
 
+  // HI-BOX-MFT-STALL-FIX (Part 2): reset the stall watchdog's
+  // feed/output accounting (enc_fed / enc_delivered / enc_last_output_us
+  // / enc_first_feed_us / last_feed_us) after a manager-triggered
+  // recycle, so the fresh encoder generation gets its own fair window
+  // from its first feed instead of being judged against the previous
+  // generation's stale state. The exhaustion accounting (stall_reported
+  // / unrecovered_recycles / stall_recycles / last_stall_fire_us) is
+  // deliberately NOT reset. Worker thread only (the sole encoder
+  // thread). Defined in the .cpp next to the Session struct.
+  static void resetStallAccountingForRecycle(Session& s);
+
   // Ends a session whose encoder stalled past the recycle bound:
   // state -> Ended, encoder stopped (bounded-leak path), error event
   // emitted. Worker thread only.
