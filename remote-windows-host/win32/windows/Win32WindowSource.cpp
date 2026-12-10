@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <set>
 
 namespace remotewindows::win32 {
 namespace {
@@ -28,19 +29,66 @@ std::string HwndKeyImpl(HWND hwnd) {
   return std::string(buf);
 }
 
-// At most max_chars wchars (511 -> always within the protocol's 512
-// UTF-8 character title cap, since one wchar maps to one code unit).
+// Bounded cross-thread title read — HI-BOX-SCANNER-WEDGE-PHASE4 (H-FOUND).
+//
+// GetWindowTextLengthW/GetWindowTextW were the ONLY message-SENDING window
+// APIs on the hook-thread path: for a cross-thread window they send
+// WM_GETTEXTLENGTH/WM_GETTEXT to the OWNING thread, and a window whose owner
+// is alive-but-not-pumping (or dying — the launch-burst transient helpers)
+// blocks them indefinitely. That block dead-stopped the window-source hook
+// thread (the 2026-12-10 wedge: the capture.scanner_liveness heartbeat froze
+// 09:55:22Z and zero window events followed for 12.5+ min while the media and
+// signaling threads stayed healthy). This replaces BOTH with ONE bounded
+// SendMessageTimeoutW(WM_GETTEXT) send: SMTO_ABORTIFHUNG skips a window the
+// system already flags not-responding, and the 250 ms cap bounds every read.
+// A timed-out title is EMPTY — a display-only degradation the registry and the
+// ~2 s reconciliation scan converge on the next cycle (window notifications
+// are level-triggered), so a hung owner degrades one title instead of killing
+// the scanner.
+//
+// SEMANTICS THAT MADE THE PHASE-3 ATTEMPT TRUNCATE THE TITLE TO 1 CHAR
+// (probe-verified in-process 2026-12-10, C:\rwh\diag\probe-title-read.cpp —
+// do NOT regress): SendMessageTimeoutW's RETURN VALUE IS A SUCCESS FLAG
+// (1 = sent & processed, 0 = timed-out/failed) — NOT the message result. The
+// actual result (for WM_GETTEXT: the number of characters copied) is written
+// to *lpdwResult. Phase-3 read the RETURN value as the result, so
+// WM_GETTEXTLENGTH "returned 1" -> length=1 -> WM_GETTEXT(wParam=2) copied
+// 1 char -> the announced title truncated to "R" (PC test #459). This version
+// reads *lpdwResult.
+//
+// WM_GETTEXT buffer protocol: wParam is the buffer capacity in characters; the
+// window copies at most that many and reports the count copied via
+// *lpdwResult. A buffer of max_chars + 2 wchars with wParam = max_chars + 1 is
+// safe under either reading of wParam (with or without the null slot), and the
+// final clamp guards the resize.
+//
+// Threading: ReadWindowText is called ONLY from MakeFullInfo/HandleEvent — both
+// run exclusively on the hook thread — so the once-per-hwnd timeout set needs
+// no lock (single-threaded access).
+constexpr DWORD kTitleReadTimeoutMs = 250;
 std::wstring ReadWindowText(HWND hwnd, size_t max_chars) {
-  int len = GetWindowTextLengthW(hwnd);
-  if (len < 0) return std::wstring();
-  if (static_cast<size_t>(len) > max_chars) len = static_cast<int>(max_chars);
-  std::wstring out;
-  if (len > 0) {
-    out.resize(static_cast<size_t>(len));
-    const int got = GetWindowTextW(hwnd, out.data(), len + 1);
-    if (got > 0) out.resize(static_cast<size_t>(got));
-    else out.clear();
+  if (max_chars == 0) return std::wstring();
+  std::wstring out(max_chars + 2, L'\0');  // text + null + 1 wchar margin
+  DWORD_PTR copied_result = 0;
+  const DWORD_PTR ok = SendMessageTimeoutW(
+      hwnd, WM_GETTEXT, static_cast<WPARAM>(max_chars + 1),
+      reinterpret_cast<LPARAM>(out.data()), SMTO_ABORTIFHUNG,
+      kTitleReadTimeoutMs, &copied_result);
+  if (ok == 0) {
+    // Timed out (owner not pumping / hung) or the send failed: graceful
+    // EMPTY-title fallback. Reported ONCE per hwnd to stderr (bounded by the
+    // number of distinct hung windows) so the next live E2E can tell "hung
+    // window owner, title degraded" from "healthy scan".
+    static std::set<HWND> timeout_logged;  // hook thread only (see above)
+    if (timeout_logged.insert(hwnd).second) {
+      std::fprintf(stderr, "[wsource] title_timeout hwnd=%s\n",
+                   HwndKeyImpl(hwnd).c_str());
+    }
+    return std::wstring();
   }
+  size_t copied = static_cast<size_t>(copied_result);  // the REAL result
+  if (copied > max_chars + 1) copied = max_chars + 1;  // buffer-safety clamp
+  out.resize(copied);
   return out;
 }
 
@@ -165,6 +213,11 @@ struct Win32WindowSource::Impl {
   std::atomic<bool> ready{false};
   std::atomic<bool> scan_stop{false};
   std::atomic<DWORD> thread_id{0};
+  // HI-BOX-SCANNER-WEDGE-PHASE4: hook-thread per-message exception counters
+  // (logged once-per-N to bound spam; window id / counter only — never window
+  // contents). Accessed only on the hook thread, so no synchronization.
+  uint64_t hook_exception_count_ = 0;
+  uint64_t scan_exception_count_ = 0;
 
   static constexpr UINT kScanNowMsg = static_cast<UINT>(WM_APP + 0x10);
   static Impl* active;  // at most one instance per process
@@ -277,6 +330,10 @@ struct Win32WindowSource::Impl {
 
   void Run() {
     running = true;
+    // HI-BOX-SCANNER-WEDGE-PHASE4: reason the hook thread leaves its pump
+    // loop — logged unconditionally at exit so a dead scanner is never
+    // silent. Default covers SetWinEventHook failure.
+    const char* exit_reason = "hook_failed";
     // One hook covers CREATE..NAMECHANGE (0x8000..0x800C): DESTROY,
     // SHOW, HIDE, REORDER, FOCUS, STATECHANGE, LOCATIONCHANGE and
     // NAMECHANGE all fall inside. WINEVENT_OUTOFCONTEXT delivers to
@@ -293,7 +350,21 @@ struct Win32WindowSource::Impl {
               !IsTopLevelTrackable(hwnd)) {
             return;
           }
-          self->HandleEvent(event, hwnd);
+          // HI-BOX-SCANNER-WEDGE-PHASE4: a throwing event handler must NOT
+          // kill the hook thread (the thread-DIED wedge reading). Swallow,
+          // count and log (event id / counter only — never window contents);
+          // the ~2 s reconciliation scan converges the missed state.
+          try {
+            self->HandleEvent(event, hwnd);
+          } catch (...) {
+            const uint64_t n = ++self->hook_exception_count_;
+            if (n <= 20) {
+              std::fprintf(stderr,
+                           "[wsource] window_event_exception event=%lu n=%llu\n",
+                           static_cast<unsigned long>(event),
+                           static_cast<unsigned long long>(n));
+            }
+          }
         },
         0, 0, WINEVENT_OUTOFCONTEXT);
     if (hook) {
@@ -302,13 +373,36 @@ struct Win32WindowSource::Impl {
       // thread that posts kScanNowMsg here (a NULL-window SetTimer on
       // this thread never ticks on the runner's Win11 build — probe
       // 2026-11-27, see header).
-      if (opts.initial_scan) RunScan();
+      if (opts.initial_scan) {
+        try {
+          RunScan();
+        } catch (...) {
+          std::fprintf(stderr, "[wsource] initial_scan_exception\n");
+        }
+      }
       MSG msg;
       for (;;) {
         const BOOL got = GetMessageW(&msg, nullptr, 0, 0);
-        if (got <= 0) break;  // WM_QUIT (0) or error (-1)
+        if (got == 0) {  // WM_QUIT — clean stop()
+          exit_reason = "wm_quit";
+          break;
+        }
+        if (got == -1) {  // GetMessageW error — the scanner died on its own
+          exit_reason = "getmessage_error";
+          break;
+        }
         if (msg.message == kScanNowMsg) {
-          RunScan();
+          // HI-BOX-SCANNER-WEDGE-PHASE4: one bad scan must NOT kill the
+          // scanner; the next cadence (level-triggered reconcile) converges.
+          try {
+            RunScan();
+          } catch (...) {
+            const uint64_t n = ++scan_exception_count_;
+            if (n <= 20) {
+              std::fprintf(stderr, "[wsource] scan_exception n=%llu\n",
+                           static_cast<unsigned long long>(n));
+            }
+          }
         } else {
           TranslateMessage(&msg);
           DispatchMessageW(&msg);
@@ -316,6 +410,12 @@ struct Win32WindowSource::Impl {
       }
       UnhookWinEvent(hook);
     }
+    // HI-BOX-SCANNER-WEDGE-PHASE4: NEVER a silent exit (invariant: the hook
+    // thread's work is bounded by construction and any death is logged).
+    // "wm_quit" = clean stop(); anything else = the scanner died on its own —
+    // visible in host.log so the next live E2E localizes it without guessing.
+    std::fprintf(stderr, "[wsource] scanner_thread_exited reason=%s\n",
+                 exit_reason);
     ready = false;
     running = false;
     if (active == this) active = nullptr;

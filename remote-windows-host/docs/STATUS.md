@@ -10,6 +10,143 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
+## HI-BOX-SCANNER-WEDGE-PHASE4 — scanner-wedge PHASE 4: the 1-char title-truncation mechanism RESOLVED (probe-verified) + CORRECT bounded title read + hook-thread death never silent — LOCAL / UNMERGED (branch `agent/H-FOUND/HI-BOX-SCANNER-WEDGE-PHASE4`, base `91e9d95`)
+
+**The decisive live E2E on image `91e9d95` (host PID 14384, wedged-LIVE)
+localized the residual wedge to the window-source HOOK THREAD** (the
+`capture.scanner_liveness` heartbeat — emitted by the hook thread in
+`onScan` every 15th scan — froze at 09:55:22Z and stayed silent 12.5+ min
+through the close AND a second launch; the dispatch worker was demonstrably
+ALIVE through 09:55:50Z, drained a 20.6 s `dispatch_slow` event + a 2.3 s
+scan, both RETURNED, then went idle because the hook thread stopped
+producing). The wedge window (09:55:22–09:55:50Z) was the **LAUNCH-burst
+window churn** (charmap + transient 5×5 helper creates/destroys) — so on this
+image the wedge is **NOT close-phase-specific**; close merely exposed it (the
+destroy notification never reached the queue). The teardown layer
+SELF-PROVED healthy (the first capture session ran the full clean chain
+`stop_enter → 6×teardown_stage → [wgc] stop → couninitialize`).
+
+### ROOT CAUSE of the 1-char title truncation — RESOLVED (probe-verified, not guessed)
+
+The Phase-3 bounded `ReadWindowText` (commit `1dc8802`, reverted in `00fef07`)
+truncated the announced title to `"R"` (PC test #459). The mechanism is
+**code-confirmed** with a standalone in-process Win32 probe
+(`C:\rwh\diag\probe-title-read.cpp`, built + run on the PC runner — no
+debugger, per the wedged-live-host constraint):
+
+- **`SendMessageTimeoutW`'s RETURN VALUE IS A SUCCESS FLAG** (`1` = sent &
+  processed, `0` = timed-out/failed) — **NOT the message result.** The actual
+  result (for `WM_GETTEXT`: the number of characters copied) is written to
+  `*lpdwResult`.
+- Probe evidence (window titled `RWH-Test-Main-7952`, 18 chars, owner thread
+  pumping, read from a second thread):
+  - `SendMessageTimeoutW(WM_GETTEXTLENGTH)` → **return `1`, `lpdwResult` `18`**
+  - `SendMessageTimeoutW(WM_GETTEXT, wParam=2)` → **return `1`, copies 1 char**
+  - plain `SendMessageW(WM_GETTEXT, 64)` → `18` (plain `SendMessageW` DOES
+    return the message result — that is the difference that misled Phase-3)
+  - `GetWindowTextLengthW`/`GetWindowTextW` → `18`
+- **The reverted bug:** `int length = static_cast<int>(len);` read the RETURN
+  value (`1`) as the length → `WM_GETTEXT(wParam=2)` copied 1 char → the
+  announced title truncated to `"R"`. The `len == 0 && len_result == 0`
+  timeout disambiguation was built on the same misreading.
+
+**Any future attempt MUST read `*lpdwResult`, never the `SendMessageTimeoutW`
+return value.** (Recorded here so the mistake is not repeated.)
+
+### THE FIX (this branch) — correct bounded title read + hook-thread robustness
+
+`remote-windows-host/win32/windows/Win32WindowSource.cpp` (owner: H-FOUND):
+
+1. **`ReadWindowText` is now ONE bounded `SendMessageTimeoutW(WM_GETTEXT)`**
+   with `SMTO_ABORTIFHUNG` + a 250 ms cap, reading the REAL result from
+   `*lpdwResult` (probe section G confirms the exact algorithm returns the
+   FULL 18-char title). Buffer protocol: `wParam = max_chars + 1`, a
+   `max_chars + 2`-wchar buffer (safe under either reading of wParam), final
+   clamp on the copied count. On timeout → graceful **EMPTY-title fallback**
+   (display-only degradation; the registry + ~2 s reconcile converge — window
+   notifications are level-triggered), reported once per hwnd to stderr
+   (`[wsource] title_timeout`).
+2. **Hook-thread robustness (covers the thread-DIED reading):** the WinEvent
+   callback and the scan pump are wrapped so a throwing handler/scan can NOT
+   silently kill the hook thread (counted + logged, `[wsource]
+   window_event_exception` / `scan_exception`); the pump loop logs its exit
+   reason unconditionally (`[wsource] scanner_thread_exited reason=wm_quit |
+   getmessage_error | hook_failed`) — **a dead scanner is never silent.**
+
+**Safety verified (probe section F):** a `WM_GETTEXT` sent via
+`SendMessageTimeoutW` that TIMES OUT is **cancelled by the OS — it is NOT
+delivered to the owner thread afterwards** (probe: delivered-after-pump = 0).
+So freeing the title buffer on timeout is safe (no late-write use-after-free).
+The product's hook thread also only reads OTHER-process windows
+(EnumWindows top-levels; the host's own probe windows are message-only), where
+the owner thread cannot write the caller's buffer at all (address-space
+isolation) — a second independent bound on the hazard.
+
+### HOOK-PATH AUDIT (every window API on the hook thread, classified)
+
+`RunScan`/`HandleEvent`/the WinEvent callback touch: `EnumWindows`,
+`IsTopLevelTrackable`→`GetWindowLongPtrW`, `GetWindowThreadProcessId`,
+`GetClientRect`, `ClientToScreen`, `GetDpiForWindow`, `IsWindowVisible`,
+`IsWindowEnabled`, `IsIconic`, `IsZoomed`, `GetForegroundWindow`,
+`GetWindow`/`GetAncestor`, `GetClassNameW` — **all LOCAL window-object /
+desktop reads (no message send to the owning thread)** — and
+`ReadWindowText` (`GetWindowTextLengthW`/`GetWindowTextW` → WM_GETTEXT*),
+**the ONLY message-SENDING window API on the hook path** (a cross-thread
+`SendMessage` to the window's owner thread). Confirmed: the title read is the
+sole sender; it is now bounded. (This matches the Phase-3 audit's surviving
+candidate.)
+
+### INVARIANT (stated per the task)
+
+**The hook thread's per-message work is bounded by construction** — no
+unbounded send (the title read is a 250 ms `SendMessageTimeoutW`), no
+unbounded wait, no unlogged exit (the pump logs its exit reason; a throwing
+handler/scan is caught + counted). A wedged or dead hook thread can no longer
+silently kill the scanner; if it dies, host.log says so
+(`[wsource] scanner_thread_exited`), and a hung window degrades ONE title to
+empty (`[wsource] title_timeout`) instead of dead-stopping the scan.
+
+### TESTS
+
+- **#459 `AnnouncesOwnTopLevelWithUuidIdentityAndGeometry`** — the regression
+  the revert cured; the new read returns the FULL title (probe section G
+  proves the algorithm). MUST pass on the PC runner.
+- **NEW `TitleReadOfNonPumpingOwnerWindowIsBounded`**
+  (`win32_windows_registry_test.cpp`) — the wedge-class regression: a window
+  whose owner thread is alive but NOT pumping. The Sink records a `SCAN n=..`
+  line only AFTER a full enumeration (every per-window title read) returns;
+  the test waits for the scan count to keep advancing after the non-pumping
+  window exists. With the old unbounded read the hook thread blocks inside the
+  first scan and no further SCAN line appears (RED); with the bounded read the
+  scan completes (GREEN).
+
+### RECORDED — NOT FIXED (scope; for triage)
+
+- **(a) First-launch latency:** the 20.6 s `capture.dispatch_slow` event item
+  (launch → `share_ok` ≈ 21 s vs the same-second `window.announced`) is a
+  first-launch latency triage item (the share/start event carries the
+  first-session re-anchor + encoder smoke). It RETURNED (not a wedge).
+- **(b) `encoder_recycled` semantics:** 6 `capture.encoder_recycled` with ZERO
+  `encoder_stalled`/`recovered` lines during the healthy video flow — these
+  are almost certainly CLIENT-KEYFRAME-REQUEST recycles (the chokepoint hook
+  covers `requestKeyframe == full recycle`), NOT stall recycles. A `reason`
+  field (`client_keyframe`/`stall`/`me_error`/`batch`) on
+  `capture.encoder_recycled` would disambiguate (deferred — not trivial here).
+- **(c) Issue #6 clipping:** announced 465×538 vs captured 452×401 with
+  bottom/right-clipped delivery (pre-existing, unchanged).
+- **(d) Transient bursts are now visible** as `encoder_recycled` (the
+  correlation works).
+- **(e) The wedge is NOT close-phase-specific on this image** — the scanner
+  died at LAUNCH churn; close exposed it.
+
+### VERIFICATION
+
+Mac portable ctest baseline 439/439 (the title-read fix + wedge test are
+Win32-only; the portable layer is untouched). PC runner: full suite at head
+(baseline 499 + the new wedge test; #350 known-load-flake isolated+full rerun
+rule; the 6 desktop-dependent skips expected); #459 MUST pass. Win32-only
+targets are NOT RUN on Mac. (Exact numbers in the branch's build log.)
+
 ## HI-BOX-CLOSE-FREEZE-PHASE3 — close-phase freeze PHASE 3: dispatch-layer hardening (hook thread NEVER runs the pipeline) + encoder lifecycle observability — MERGED (FF) @ fea3fe11c3b0e4e3d024366fdf147cc2fa127bfb (2026-12-10)
 
 **MERGED (FF) to main @ `fea3fe11c3b0e4e3d024366fdf147cc2fa127bfb`**

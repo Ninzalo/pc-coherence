@@ -52,11 +52,13 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace remotewindows;
@@ -405,6 +407,73 @@ TEST_F(Win32WindowsRegistryTest, AnnouncesOwnTopLevelWithUuidIdentityAndGeometry
     EXPECT_EQ(rec.z_order_rank, -1);
   }
   EXPECT_EQ(rec.surface_kind, core::WindowSurfaceKind::IndependentTopLevel);
+}
+
+// HI-BOX-SCANNER-WEDGE-PHASE4 (H-FOUND): wedge-class regression — a window
+// whose OWNER thread is alive but NOT pumping must NOT dead-stop the
+// window-source hook thread. The hook path's title read is now ONE bounded
+// SendMessageTimeoutW(WM_GETTEXT) (SMTO_ABORTIFHUNG, 250 ms): against a
+// non-pumping owner it times out and falls back to an EMPTY title, and the
+// scan COMPLETES (the reconciliation cadence keeps delivering). Pre-fix the
+// unbounded GetWindowText* title read blocked the hook thread here forever —
+// the 2026-12-10 live wedge (capture.scanner_liveness heartbeat froze, zero
+// window events for 12.5+ min while media/signaling stayed healthy).
+//
+// Boundedness proof: the Sink records a "SCAN n=.." line only AFTER a full
+// enumeration (every per-window title read, including this window's) returns.
+// We wait for the scan count to keep advancing after the non-pumping window
+// exists. With the old unbounded read this wait times out — the hook thread
+// is stuck inside the first scan that enumerates the window, so no further
+// SCAN line is ever produced.
+TEST_F(Win32WindowsRegistryTest, TitleReadOfNonPumpingOwnerWindowIsBounded) {
+  StartSource();
+  auto scanCount = [&] {
+    size_t c = 0;
+    for (const auto& line : sink_.rawEvents())
+      if (line.rfind("SCAN ", 0) == 0) ++c;
+    return c;
+  };
+  // Wait for the initial scan to be delivered so `base` is a clean baseline.
+  ASSERT_TRUE(WaitUntil([&] { return scanCount() >= 1; }, 5000));
+  const size_t base = scanCount();
+
+  // A window owned by a thread that NEVER pumps its message queue: created
+  // on `owner`, then the owner blocks — the exact wedge scenario.
+  std::atomic<bool> owner_ready{false};
+  std::atomic<bool> owner_stop{false};
+  std::thread owner([&] {
+    HWND w = CreateWindowExW(0, class_name_.c_str(), L"RWH-Test-NonPumping",
+                             WS_OVERLAPPEDWINDOW, 300, 300, 300, 200, nullptr,
+                             nullptr, GetModuleHandleW(nullptr), nullptr);
+    EXPECT_NE(w, nullptr);
+    owner_ready = true;
+    while (!owner_stop.load()) Sleep(50);  // alive, NOT pumping
+    if (w && IsWindow(w)) DestroyWindow(w);  // same-thread destroy: safe
+    MSG m;
+    while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE) > 0) {
+      TranslateMessage(&m);
+      DispatchMessageW(&m);
+    }
+  });
+  // Guarantee owner-thread cleanup on EVERY exit path (incl. ASSERT below).
+  struct OwnerGuard {
+    std::thread* t;
+    std::atomic<bool>* stop;
+    ~OwnerGuard() {
+      stop->store(true);
+      if (t->joinable()) t->join();
+    }
+  } og{&owner, &owner_stop};
+
+  ASSERT_TRUE(WaitUntil([&] { return owner_ready.load(); }, 5000));
+
+  // The hook thread must keep scanning despite the non-pumping window: each
+  // new SCAN line means a full enumeration (incl. the bounded title read of
+  // the non-pumping window) COMPLETED. EXPECT (not ASSERT) so the owner is
+  // always joined before the test returns.
+  EXPECT_TRUE(WaitUntil([&] { return scanCount() >= base + 2; }, 8000))
+      << "hook thread stopped scanning after a non-pumping-owner window "
+         "appeared — its title read is NOT bounded (wedge regression)";
 }
 
 // A8 (hermetic #2): session anchor + owned dialog: owner link, role,
