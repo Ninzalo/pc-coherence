@@ -10,7 +10,154 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
-## HI-BOX-MFT-STALL-FIX — P0 video-wedge: 30 s recycle drain-freeze + stale-state watchdog kill loop — LOCAL / UNMERGED (branch `agent/H-FOUND/HI-BOX-MFT-STALL-FIX`, base `3c5e0ec972bf54c2d056d9f4256231b95884a908`) (2026-12-10)
+## HI-BOX-MFT-STALL-FIX — P0 video-wedge: 30 s recycle drain-freeze + stale-state watchdog kill loop — MERGED (FF) @ 7bc84ca30c6e9925aeb609ee5a01712295415586 (2026-12-10)
+
+**MERGED (FF) to main @ `7bc84ca30c6e9925aeb609ee5a01712295415586`**
+(base `3c5e0ec972bf54c2d056d9f4256231b95884a908`, exactly 2 commits —
+`0bbeffe22fec3e0759a51739374ef5a07aab13b5` (MFT wedge fix: continuous
+drain cap + per-generation stall-accounting reset) and
+`7bc84ca30c6e9925aeb609ee5a01712295415586` (client teardown notification:
+window_remove/share_stopped via manager handoff queue), true fast-forward —
+merge-base verified before merge). The fix branch ref
+`agent/H-FOUND/HI-BOX-MFT-STALL-FIX` is KEPT. The child entry below keeps
+its historical content; its "LOCAL / UNMERGED" marker is SUPERSEDED by this
+record.
+
+**Independent code review (INTEGRATOR — both commits re-read against the
+code, not the child's self-report):**
+
+- **Part A (continuous drain cap) — CONFIRMED.** `kContinuousDrainMs=250`
+  applies ONLY when `continuous_` is set
+  (`app/PacedMfH264Encoder.hpp:340-341`); `continuous_` is set only from
+  `enc->syncBackend()` in ensureInner (`:313`), true only for the sync/
+  software MFT (`win32/video/h264_encoder_mf.hpp:253` `return sync_mft_`).
+  Async/hardware envelope path: `effective_ms = timeout_ms` unchanged and
+  the drain loop is byte-identical (`:343-355`) — behavior-identical. No
+  deadlock/livelock: the loop stays deadline-bounded with `pumpUntil(100)`
+  slices; the cap only shortens the spin. Watchdog safeguards untouched:
+  `exhaustEncoder` not modified by 0bbeffe; the b80c7c2
+  consecutive-unrecovered bound, the per-fire cooldown, and the 89b3c85
+  teardown safeguard all keep their state (Part B does not reset it).
+- **Part B (per-generation stall accounting reset) — CONFIRMED.**
+  `resetStallAccountingForRecycle`
+  (`core/capture_session_manager.cpp:129-135`) resets EXACTLY
+  `enc_fed`/`enc_delivered`/`enc_last_output_us`/`enc_first_feed_us`/
+  `last_feed_us` and NOT `stall_reported`/`unrecovered_recycles`/
+  `stall_recycles`/`last_stall_fire_us`. Called at BOTH manager-triggered
+  recycle sites: deferred keyframe hook (`:763-770`) and stall fire
+  (`:1405-1413`). The `startSession` `requestKeyframe` (`:727`) is the
+  FIRST generation's initial keyframe (counters already zero from
+  startSession) — correctly not reset, so "both sites" is exact. The
+  watchdog still fires identically on never-recovering sessions: the
+  exhaustion checks run BEFORE the reset; the post-reset `ref==0` gate
+  gives the fresh generation its fair window from its first feed; cooldown
+  and both bounds (sliding-window + consecutive-unrecovered) preserved;
+  `noteEncoded` still exchanges `stall_reported` on recovery (`:1455+`).
+  Thread-safety: worker-thread only (H3 invariant — both call sites run on
+  the worker; `enc_*` are atomics; `last_feed_us` is worker-only per the
+  existing Session contract).
+- **WI2 (client teardown notification) lifetime + safety — CONFIRMED.**
+  Destruction order verified in code: `capture_mgr` declared at
+  `app/AppController.cpp:919` (BEFORE `window_source` `:1033` and
+  `window_emitter` ~`:1060`) → destroyed LAST under reverse construction
+  order; `window_emitter` constructed after handler/server → destroyed
+  FIRST. Teardown (`:1224-1228`) runs `window_source.stop()` explicitly
+  BEFORE `server.stop()` and before any scope destruction;
+  `Win32WindowSource::stop` joins BOTH the event thread and the scan thread
+  (`win32/windows/Win32WindowSource.cpp:363-367`, `:380-387`) — the only
+  caller of `drainTerminatedStreams` (handleNotifications ←
+  onWindowEvent/onScan) cannot outlive the emitter. During real shutdown
+  the client learns via signaling connection close. Notify-exactly-once:
+  `drainTerminatedWindows` is returns-AND-clears under a dedicated
+  `terminated_mu` (`capture_session_manager.cpp:420-429`). No double-notify
+  with the existing window_remove paths: the emitter erases the window from
+  `announced_` BEFORE broadcast (`app/window_emitter.cpp:84-96`), so a
+  later natural Remove is a no-op for it. No deadlock in `exhaustEncoder`
+  queueing: `terminated_mu` is acquired AFTER the `impl_->mu` scope has
+  released (`:1439-1450`) — a leaf lock with no coupling to
+  mu/teardown_mu/worker_mu; the drainer releases `terminated_mu` before
+  calling the emitter. Reason path: the synthesized Remove carries
+  `remove_reason="share_stopped"` → `windowRemovalReasonFromName` → the
+  ALREADY-DEFINED `WindowRemovalReason::SHARE_STOPPED=4`
+  (`core/protocol_types.hpp:46`, name at `core/protocol_types.cpp:45` —
+  defined-never-emitted until now); client `handleWindowRemove` →
+  `teardownPresentation` ignores the reason
+  (`remote-windows-client/Sources/RemoteWindowsApp/App/AppController.swift:2240-2242`)
+  — NO client change, NO new wire surface.
+- **Scope — CONFIRMED.** Diff 3c5e0ec..7bc84ca = exactly 6 files, +343/-4,
+  all in `remote-windows-host/`; `git diff --stat 3c5e0ec..7bc84ca --
+  remote-windows-client remote-windows-host/protocol` is EMPTY.
+
+**Integration re-verification (INTEGRATOR, independent of the child's run):**
+
+- **Mac CLEAN rebuild + full ctest at branch head `7bc84ca`** (build dir
+  wiped, fresh configure): build exit 0; `ctest --test-dir
+  remote-windows-host/build --output-on-failure` → **429/429 tests passed,
+  exit 0** (26.92 s). Win32 app targets do NOT compile on macOS — NOT RUN
+  (house rule). The child's PC-runner evidence at the same head (build_ok +
+  unit-tests 489/489, ctest_exit=0) is child-reported; runner re-verification
+  rides with the live E2E child (no SSH for this integration).
+- **INDEPENDENT RED reproduction (WI2)** — probe-verified: at head `7bc84ca`
+  with ONLY the `exhaustEncoder` queueing block reverted (declaration +
+  drain + test kept — applying ONLY the test diff to base cannot compile
+  because `drainTerminatedWindows` does not exist at base):
+  `CapturePipeline.EncoderStallExhaustedStreamLeavesRegistry` genuinely
+  FAILS, verbatim:
+  `capture_pipeline_test.cpp:2629: Failure — Expected:
+  (std::find(ended.begin(), ended.end(), "stall-registry-1")) !=
+  (ended.end()), actual: 8-byte object <00-00 00-00 00-00 00-00> vs 8-byte
+  object <00-00 00-00 00-00 00-00>` + "encoder_recycle_exhausted must queue
+  the window for client notification (drainTerminatedWindows) so the dead
+  video window is torn down (HI-BOX-MFT-STALL-FIX work item 2)" →
+  `[ FAILED ] ... (1127 ms)`, `0% tests passed, 1 tests failed out of 1`.
+  Working tree restored + verified clean afterwards. WI1 honestly has NO
+  portable RED (Part A is `#ifdef _WIN32`-only; Part B's behavioral delta
+  is timing-fragile headlessly — rejected per the house flake rule); the
+  four existing stall/recycle tests pass through the new reset code. The
+  DEFINITIVE WI1 gate is the live E2E re-run below.
+- **Protocol contract untouched:** both proto copies re-hashed at the merged
+  head — `remote-windows-host/protocol/remote_windows.proto` ==
+  `remote-windows-client/Protocol/Contract/remote_windows.proto` ==
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  (the standing contract hash).
+- **Post-merge re-verify at the final code head `7bc84ca`** (this record
+  commit is docs-only, test-equivalent): incremental build exit 0 + full
+  ctest → **429/429 tests passed, exit 0** (27.16 s).
+
+**STATUS HONESTY (reviewed):** the child's entries are honest — WI1 is
+explicitly gated on the live E2E re-run (does NOT claim the P0 root is
+resolved), WI2's ~2 s notify latency is flagged unmeasured-live, and the
+WI1 no-portable-RED admission is accurate. All SHAs cited in this record
+(`3c5e0ec`, `0bbeffe`, `7bc84ca`, `b80c7c2`, `89b3c85`) resolve via
+`git rev-parse --verify`.
+
+**Follow-ups (recorded, NOT fixed here):**
+
+- **(a) LIVE E2E re-run = the DEFINITIVE WI1 gate.** Redeploy the merged
+  image + re-run the wedge scenario (recycle under continuous feed). Part
+  A/B behavioral claims (drain cap frees the feed path; the fresh
+  generation survives its lookahead window; the client receives
+  window_remove/share_stopped on exhaustion) are verified by unit tests +
+  code review ONLY until that run lands. Next children after integration.
+- **(b) `MediaServerTest.ContinuousFeedMonotonicSeqDeliversEveryFrame`
+  transient flake** under full-suite load (child's first PC runner run;
+  UNTOUCHED MediaServer code; passes isolated rerun + full rerun). NOT a
+  regression — recorded per the house flake rule; if it recurs in a Mac
+  full run, classify (isolated-green + rerun-failed-green ⇒ pre-existing).
+- **(c) `onEncoderRecovered` production-override monitoring gap**
+  (PRE-EXISTING, still open): no production app-layer sink overrides it, so
+  recovery events never reach host.log (the test sink does override — tests
+  pass). Predates this merge; wedge-residual review pattern item.
+- **(d) WI2 notify latency:** the drain runs on the window-source thread's
+  scan cadence (~2 s) — a terminal exhaustion notification can lag the
+  exhaustion by up to one scan cycle. Unmeasured live; acceptable for
+  teardown semantics.
+- **(e) Part A intentional lookahead-output drop:** at a sync-MFT recycle
+  the unreachable lookahead outputs die with the old MFT → a brief visual
+  reset is EXPECTED; the fresh MFT's in-band IDR (SPS/PPS) resyncs the
+  client. Designed trade: bounded worker spin vs guaranteed stream death.
+
+## HI-BOX-MFT-STALL-FIX — P0 video-wedge: 30 s recycle drain-freeze + stale-state watchdog kill loop — LOCAL / UNMERGED (branch `agent/H-FOUND/HI-BOX-MFT-STALL-FIX`, base `3c5e0ec972bf54c2d056d9f4256231b95884a908`) (2026-12-10) — SUPERSEDED by the MERGED record above
 
 **Status: LOCAL / UNMERGED** — fix child never merges. Branch pushed for
 preservation; integration is a later child.
