@@ -171,15 +171,31 @@ from ONE window-state read:
   full build):** **446/446 passed, exit 0** (22.17 s) — baseline 443 +
   the 3 new `stream_geometry_test` cases (#403-#405, all GREEN). Win32
   app targets NOT RUN on macOS (compile gate only).
-- **PC runner (Windows) full suite at the branch head, via the standard
-  detached runner:** the runner checks out the PUSHED branch; its count
-  (baseline 504 + the 3 new portable cases; the 6 desktop-dependent
-  session-0 skips expected; the #353
-  `MediaServerTest.ContinuousFeedMonotonicSeqDeliversEveryFrame` known
-  load-flake isolated+full-rerun rule) + the Win32 contract-test verdict
-  are recorded in the follow-up docs-only verification commit + the FIX
-  report (no build inputs change between the verified head and that
-  commit). The Windows runner is the compile gate for the Win32 targets.
+- **PC runner (Windows) full suite at the branch head (`f6e6ac2`), via
+  the standard detached runner (WMI launch + log polling, session 0,
+  build dir `C:\rwh\build`, checkout `C:\rwh\pc-coherence`):**
+  `RWH sha=f6e6ac2b759d4e28bc55366b3bbeae586dcd5c22`, `RWH
+  ctest_exit=0`, `RWH status=tests_ok` — **100% tests passed out of
+  508**: 502 passed + the 6 EXPECTED desktop-dependent session-0 skips
+  (#475 `WgcCapture.HermeticConsentGatedPipeline`, #476
+  `WgcCaptureCadence.ProductionCadenceDrivesFrames`, #477
+  `WgcCaptureH264.LiveWgcEncodeToH264`, #478
+  `WgcCaptureH264.LiveWgcEncodeToMediaChannel`, #485
+  `SustainedDelivery.SoftwareEncoderSustainsEncodingAndDelivery`, #504
+  `MediaE2E.RealWindowToH264OverMediaChannel`); **0 failed**. 508 =
+  baseline 504 + 4 new (the 3 portable `stream_geometry_test` cases
+  #403-#405 + the Win32 `RecordGeometryIsTheWgcCaptureRegion` #467).
+  The #353 `MediaServerTest.ContinuousFeedMonotonicSeqDeliversEveryFrame`
+  known load-flake **PASSED first try (0.09 s)** — the isolated+full
+  rerun rule was NOT triggered. Compile gate CONFIRMED: the runner
+  rebuilt `[1/11] ...rwh_win32_windows.dir\win32\windows\Win32WindowSource.cpp.obj`
+  + `[3/11] ...stream_geometry_test.cpp.obj` (the Mac build does NOT
+  compile `Win32WindowSource.cpp`, so the Windows runner is its compile
+  gate). Win32 contract verdict: #467
+  `RecordGeometryIsTheWgcCaptureRegion` PASSED (2.12 s) + #474
+  `ProgrammaticResizeUpdatesRegistryGeometry` PASSED (2.14 s). Live
+  host PID 66732 / client 35614 / cua-driver 37106 / test apps left
+  untouched throughout.
 - **RED reproduction for the integration child:** flipping
   `streamedGeometry()` back to the client rect (or `MakeFullInfo` back
   to `GetClientRect`) re-fails the contract tests — the tests are
