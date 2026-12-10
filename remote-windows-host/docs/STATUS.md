@@ -10,7 +10,144 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
-## HI-BOX-CLOSE-SCAN-FREEZE-FIX — close-phase pipeline freeze: bounded WGC surface-worker joins + stop_cv lost-wakeup fix — LOCAL / UNMERGED (branch `agent/H-FOUND/HI-BOX-CLOSE-SCAN-FREEZE-FIX`, base `ab4fc019f7773bcbe82258cb50ab8f26fc9aabeb`, 2026-12-10)
+## HI-BOX-CLOSE-SCAN-FREEZE-FIX — close-phase pipeline freeze: bounded WGC surface-worker joins + stop_cv lost-wakeup — MERGED (FF) @ 1ae978029f43e2fb6def6ea399472b7d8c6895e6 (2026-12-10)
+
+**MERGED (FF) to main @ `1ae978029f43e2fb6def6ea399472b7d8c6895e6`**
+(base `ab4fc019f7773bcbe82258cb50ab8f26fc9aabeb`, exactly 1 commit —
+`1ae978029f43e2fb6def6ea399472b7d8c6895e6`, true fast-forward; merge-base
+verified before merge; the branch ref
+`agent/H-FOUND/HI-BOX-CLOSE-SCAN-FREEZE-FIX` is KEPT). The child entry below
+keeps its historical content; its "LOCAL / UNMERGED" marker is SUPERSEDED by
+this record.
+
+**Independent code review (INTEGRATOR — every claim re-read against the CODE
+at `1ae9780`, not the child's self-report):**
+
+- **(a) All five former unbounded join sites bounded — CONFIRMED.**
+  `joinWorkerBounded(Surface&, join_site)` (`WgcCaptureSource.cpp:711-733`):
+  `stop_cv.wait_for` on `stop_mu` with predicate `worker_exited`, bound
+  `kSurfaceWorkerJoinTimeoutMs = 5000` (`:158-166`, mirroring
+  `CaptureManagerConfig::worker_join_timeout_ms = 5000`,
+  `capture_session_manager.hpp:165`); on timeout `detach()` +
+  `join_timeout` diag line + return false. Sites: `stopSurface` "stop"
+  (`:1081`), startSurface retirement "retire" (`:991-992`), start-timeout
+  "start_timeout" (`:1004`), start-error "start_error" (`:1032`),
+  `~WgcCaptureSource` "shutdown" (`:363`). Every timeout path moves the
+  Surface to `leakSurface` (never destroys it under the live worker) and
+  RETURNS — no re-block: `stop_mu` is released BEFORE the join
+  (`:719-720`), and the leak holder takes `impl_->mu` briefly with no
+  callbacks under it.
+- **(b) NO unbounded join remains — CONFIRMED.** Exhaustive grep of
+  `.join()`/`.detach()` in the post-fix file: the only raw joins are
+  `:731` (inside `joinWorkerBounded`, AFTER the exit handshake — returns
+  promptly by construction) and `:856` (`s.cadence.join()`, the worker's
+  OWN teardown joining its cadence thread — stage-marked `cadence_join`
+  `:855`, not a caller-side join). All five caller-side surface-worker
+  joins go through `joinWorkerBounded`.
+- **(c) Worker exit handshake — CONFIRMED.** `worker_exited = true` set
+  under `stop_mu` with `stop_cv.notify_all()` (`:922-926`) as the worker's
+  LAST act, after `CoUninitialize` (`:913`) and after the `[wgc] stop`
+  diag line (`:910`); only a comment block follows (`:927-937`). Mirrors
+  `CaptureSessionManager`'s `worker_exited` discipline.
+- **(d) requestStop() lock fix + lock-order safety — CONFIRMED.**
+  `stopping.store(true)` + `notify_all()` now under `stop_mu` (`:321-323`).
+  Lock-order audit over EVERY acquisition in the file: `stop_mu` is taken
+  only at `:321` (requestStop), `:715` (joinWorkerBounded wait — released
+  before join), `:843` (worker's own stop wait), `:923` (exit handshake,
+  last act). `impl_->mu` is NEVER taken while holding `stop_mu` (the
+  frame-handler comment block `:500-503` documents it never takes the
+  adapter map lock; `leakSurface`/map sites take `impl_->mu` alone).
+  `start_mu` (`:761`, `:997`) is never taken under `stop_mu`. The frame
+  handler's error path releases `frame_mu` (scope exit) BEFORE
+  `requestStop` (`:650`). No inversion — the claim holds.
+- **(e) Frame-handler error path routed through requestStop() —
+  CONFIRMED.** The former inline `stopping.store` + unlocked
+  `notify_all` (`:646-650` pre-fix shape) is replaced by `s.requestStop()`
+  carrying the `stop_mu`-paired notify; `error_stopping` + `reportOnce`-
+  last ordering preserved.
+- **(f) Stage markers — CONFIRMED.** `teardown_stage` tokens
+  (`cadence_join`/`frame_wait`/`event_detach`/`session_close`/
+  `pool_close`/`couninitialize`, null = `pre_teardown`) are stored at
+  `:855/:857/:861/:869/:877/:912` and READ only in the `join_timeout`
+  line (`:723-728`): `[wgc] join_timeout window_id=<id> join=<site>
+  stage=<stage> ts_us=<n>` — ids/tokens/timestamps only, no window
+  contents/typed text/secrets (rule 9). The pre-existing `[wgc] start`
+  (`:771`) and `[wgc] stop` (`:890-911`) diagnostics are byte-unchanged.
+- **(g) Destructor null-deref drive-by — CONFIRMED real + minimal fix.**
+  Pre-fix (`git show main~1`): `victims.push_back(std::move(s));
+  s->requestStop();` — `s` is null after the move; the call dereferenced
+  it whenever a surface was live at destruction. Post-fix reorders
+  requestStop BEFORE the move-out (`:353-354`) — two-line change.
+- **(h) Other files UNCHANGED — CONFIRMED.** `git diff --name-only
+  ab4fc01..1ae9780` = exactly 3 files (docs/STATUS.md,
+  win32/capture/WgcCaptureSource.cpp, .hpp). `capture_session_manager.*`,
+  `AppController.cpp`, `Win32WindowSource.*`, window_emitter, tests,
+  protocol, client tree: zero diff. Proto sha256
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  unchanged (standing contract check).
+- **(i) Bounded-leak pattern consistency — CONFIRMED.** `leakSurface`
+  (`:741-746`) is a faithful mirror of `CaptureSessionManager::
+  leakSessionEntry` (`capture_session_manager.cpp:326-335`): never-destroyed
+  holder, one entry per wedge event, brief map-lock with no callbacks.
+  `joinWorkerBounded` mirrors `joinAndRelease`
+  (`capture_session_manager.cpp:293-317`) shape-for-shape (wait_for on the
+  worker's mutex + `worker_exited` predicate → detach + false on timeout →
+  caller leaks). The manager-layer RED→GREEN test
+  `CapturePipeline.StuckWorkerTeardownIsBoundedAndLeaks`
+  (`capture_pipeline_test.cpp:2699`, `worker_join_timeout_ms=300`,
+  GREEN asserts `leakedSessionCount()==1` + sink error
+  `worker_join_timeout_leaked`) is unchanged and covers the pattern one
+  layer up. The adapter layer itself is Win32-only: honest NOT-PORTABLE
+  for a portable RED (house rule — no fabricated mock-hang test); the live
+  E2E gate below decides.
+- **Doc SHA sweep — PASS.** All 126 unique 40-hex tokens in the branch's
+  STATUS.md entry resolve via `git rev-parse --verify`; the single 37-hex
+  token (`f397e532...`) is pre-existing on main (known flagged RW-H-011
+  line), not introduced by this branch. No secrets in the diff.
+
+**Integration verification (INTEGRATOR, Mac):**
+
+- CLEAN rebuild at branch head `1ae9780`: build dir wiped, fresh configure
+  (RelWithDebInfo), `cmake --build -j18` exit 0 (no compile errors; only
+  pre-existing duplicate-library linker warnings), FULL portable ctest:
+  **429/429 passed, exit 0, 28.05 s**. This merge record commit is
+  docs-only — test-equivalent to `1ae9780` per house rule; the final-head
+  ctest re-run at the push gate confirmed 429/429 again (see commit
+  history). Win32-only targets (rwh_win32_capture etc.) NOT RUN on macOS
+  by design (root AGENTS.md).
+- Windows-side evidence at this head is CHILD-REPORTED (PC runner
+  build_ok with the `WgcCaptureSource.cpp` compile gate visible; full
+  suite "100% tests passed out of 489", ctest_exit=0, log
+  `C:\rwh\diag\ut-1ae9780.log`); the integrator re-ran no PC commands
+  (task scope: Mac rebuild + merge only; live session untouched). The
+  DECISIVE acceptance is the live E2E gate below.
+- Protocol/client integrity: `git diff main..1ae9780 --
+  remote-windows-host/protocol remote-windows-client` EMPTY.
+
+**FOLLOW-UPS (recorded at merge):**
+
+1. **LIVE E2E close-phase gate = the DECISIVE acceptance for this fix.**
+   Next children: deploy the merged head, then E2E (pair → launch → share
+   → `close_app` → verify (i) a `[wgc] stop` line (clean exit) OR
+   `[wgc] join_timeout ... join=stop stage=<...>` (worker wedged again,
+   now localized; caller released ≤5 s regardless), (ii) `window_remove`
+   emitted, (iii) `streams→0`, (iv) subsequent launch announced with NO
+   host restart. ALSO re-verify the wedge fix holds (video flows) since
+   the deploy rotates the epoch.
+2. If `[wgc] join_timeout` fires WITH a stage token, that stage names the
+   next narrower fix target (the instrumentation was designed for exactly
+   this).
+3. Leaked Surface per wedge event: ~small, process-lifetime bounded —
+   previously each wedge was a PERMANENT freeze; the leak is the strictly
+   better outcome (bounded-leak model).
+4. Close latency up to 5 s when a worker wedges (vs forever before).
+5. The two transient ~4 s drop bursts seen in the last E2E (self-recovered
+   via encoder re-selection) — monitor at the next E2E.
+6. #6 clipping re-fix still OPEN (announced 465x538 vs capture 452x401).
+7. `onEncoderRecovered` production-override monitoring gap still OPEN
+   (wedge-residual review pattern item 3).
+
+## HI-BOX-CLOSE-SCAN-FREEZE-FIX — close-phase pipeline freeze: bounded WGC surface-worker joins + stop_cv lost-wakeup fix — LOCAL / UNMERGED (branch `agent/H-FOUND/HI-BOX-CLOSE-SCAN-FREEZE-FIX`, base `ab4fc019f7773bcbe82258cb50ab8f26fc9aabeb`, 2026-12-10) — SUPERSEDED by the MERGED record above
 
 **Defect (live evidence, image `ab4fc01`, host PID 17964, 2026-12-10):** after a
 SINGLE successful `session.close_app` (04:02:08Z, charmap window destroyed), the
