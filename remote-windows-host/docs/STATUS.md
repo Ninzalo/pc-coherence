@@ -10,7 +10,131 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
-## HI-BOX-ENCODER-FEED-FIX — P0 video-wedge: dead-stream teardown after encoder_recycle_exhausted + stall observability — LOCAL / UNMERGED (branch `agent/H-FOUND/HI-BOX-ENCODER-FEED-FIX`, base `4ec6927`)
+## HI-BOX-ENCODER-FEED-FIX — P0 video-wedge: dead-stream teardown after encoder_recycle_exhausted + stall observability — MERGED (FF) @ 89b3c8573c840e51d62df88e337d6d203f4cf8e3 (2026-12-10)
+
+**MERGED (FF) to main @ `89b3c8573c840e51d62df88e337d6d203f4cf8e3`**
+(base `4ec69278cfc66ce44a4578e25608426d2a06ad84`, exactly 1 commit, true
+fast-forward — merge-base verified before merge). The fix branch
+`agent/H-FOUND/HI-BOX-ENCODER-FEED-FIX` ref is KEPT. The child entry below
+keeps its historical content; its "LOCAL / UNMERGED" marker is SUPERSEDED by
+this record.
+
+**Integration re-verification (INTEGRATOR, independent of the child's run):**
+
+- **Mac CLEAN rebuild + full ctest at the exact tip** (build dir wiped, fresh
+  `cmake -DCMAKE_BUILD_TYPE=Release` configure, `-j 18`): build exit 0;
+  `ctest --test-dir remote-windows-host/build --output-on-failure` →
+  **429/429 tests passed, exit 0** (27.34 s). Win32 app targets do NOT
+  compile on macOS — NOT RUN (house rule).
+- **INDEPENDENT RED reproduction** (throwaway worktree at the tip, ONLY
+  `core/capture_session_manager.cpp` reverted to `4ec6927`, new test kept):
+  `CapturePipeline.EncoderStallExhaustedStreamLeavesRegistry` genuinely FAILS
+  (exit 1), verbatim:
+  `capture_pipeline_test.cpp:2613: Failure — Expected equality of these values:
+  std::find(ids.begin(), ids.end(), "stall-registry-1") Which is: 8-byte
+  object <30-55 D2-00 01-00 00-00> / ids.end() Which is: 8-byte object
+  <48-55 D2-00 01-00 00-00> — an ENDED (exhausted) session must leave
+  sharedWindowIds ...` → `[ FAILED ] ... (1053 ms)`. Worktree removed +
+  pruned. Citation note: the child's entry quotes line 2599 for the same
+  assertion; in the COMMITTED file the assertion is at line 2613 (the child
+  measured a working state before its final comment lines landed). Same
+  failure mechanism and message — no discrepancy in substance.
+- **Protocol contract untouched:** both proto copies re-hashed at the tip —
+  `remote-windows-host/protocol/remote_windows.proto` ==
+  `remote-windows-client/Protocol/Contract/remote_windows.proto` ==
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  (the standing contract hash). Diff scope verified: exactly the 3 declared
+  files, all in `remote-windows-host/`; client tree untouched.
+- **Consumer audit (sharedWindowIds / IMediaSharedProvider):** the ONLY
+  production consumer of `CaptureSessionManager::sharedWindowIds()` is
+  `MediaServer::syncStreams` (`network/media_server.cpp:307-350`, called
+  periodically from the push loop `:432` and at init `:102`) via
+  `SharedWindowsProvider` (`app/AppController.cpp:1007-1012`); the FR-04
+  branch (`:334-349`) unregisters exactly the ids ABSENT from the shared set
+  — excluding `Ended` is the intended mechanism. `SelftestMediaShared`
+  (`AppController.cpp:221`) returns a fixed list (unaffected). `isShared()`,
+  `sharedCount()`, `metrics()` remain map-based (Ended sessions still visible
+  to metrics/policy paths); the registry recreate path reads the map directly
+  (`onRegistryNotification` `:918-926`, `:940-947`), NOT sharedWindowIds —
+  unaffected; a recreated session is a fresh Running entry and re-enters the
+  shared view normally. Test-tree providers are pass-throughs or own fakes.
+  No consumer legitimately needs Ended sessions in the shared view.
+- **Destructor join-path trace (safety-critical):** the destructor now
+  collects ALL ids INCLUDING Ended directly from `impl_->sessions` under
+  `impl_->mu`, then `unshareWindow` each — semantics IDENTICAL to pre-fix
+  (the old `sharedWindowIds()` also returned every id). `joinAndRelease` is
+  guarded by `worker.joinable() && !worker_joined` (`:249`) → exactly-once
+  join (no `std::system_error` double-join; no missed join). An Ended session
+  from `exhaustEncoder` is worker-EXITED with `worker_exited` set as the
+  worker's last act under `worker_mu` (worker loop `:714` break → `:782-786`)
+  → the bounded cv-wait returns immediately → `join()` → entry erased.
+  Leaked sessions were MOVED OUT of `impl_->sessions` by `leakSessionEntry`
+  (`:281-290`) → the destructor never re-collects them; their detached
+  workers and never-destroyed `leaked_sessions` holder preserve 99581aa's
+  bounded-leak/no-wedge invariants. Lock order unchanged
+  (`teardown_mu → impl_->mu → worker_mu`; joins outside `impl_->mu`).
+- **Counter token (rule 9 + lock safety):** `fed`/`delivered` are loaded at
+  the top of `checkEncoderStall` (`:1248-1249`, atomics; worker thread is the
+  sole feeder), `pend` derived; the event is structured integers only — no
+  payload/window contents/typed text/secrets. The stable `encoder_stalled`
+  prefix is preserved; the ONLY exact-match filter in the app layer is
+  `reason != "start_failed"` (`AppController.cpp:788`), so the suffixed token
+  reaches host.log verbatim. NO new lock acquisitions (the `noteEncoderError`
+  → `impl_->mu` call existed at the same point pre-fix; `checkEncoderStall`
+  runs on the worker with no locks held). 96-byte buffer is sufficient for
+  worst-case widths (92 incl. NUL); `snprintf` truncates safely regardless.
+- **onEncoderRecovered (child's lead (e), confirmed):**
+  `core/capture_encoder.hpp:130` is a default no-op; the ONLY override in the
+  tree is the test sink (`capture_pipeline_test.cpp:330`) — production never
+  logs `capture.encoder_recovered`. A monitoring gap, NOT the wedge
+  mechanism; recorded as follow-up (#c), deliberately not fixed here.
+- **Split decision: KEPT COMBINED (one commit).** The destructor change is
+  atomic with the `sharedWindowIds()` Ended filter: splitting would leave an
+  intermediate commit whose destructor skips Ended sessions → destroying a
+  joinable `std::thread` → `std::terminate` (a bisect-breaking commit). Plus
+  AGENTS rule 4 requires the STATUS.md update in the same change, and the two
+  changes intermix in the same files. Combined is correct here.
+- **Ownership:** `core/capture_session_manager.cpp` sits in H-FOUND-assigned
+  `core/` (AGENTS table) and its file history is the H-FOUND capture-session
+  lineage (99581aa HI-BOX-WEDGE-ENCODER-FIX, b80c7c2 HI-BOX-LIVELOCK); this
+  fix continues that lineage under `agent/H-FOUND/...`. No cross-owner edit.
+
+**STATUS HONESTY (reviewed):** the child's entry is honest about scope — it
+fixes the dead-stream TAIL (user-visible wedge signature: `streams=1` +
+frozen counters after `encoder_recycle_exhausted`) and explicitly states the
+encoder-side ROOT of the initial freeze is NOT fully confirmed headlessly.
+It does NOT claim P0 "video not flowing" is resolved. Historical entries
+intact (the child's diff was purely additive). All cited SHAs
+(`4ec6927`, `b80c7c2`, `99581aa`, `ba1fbbb`, `7834dce`) resolve.
+
+**Follow-ups (recorded, NOT fixed here):**
+
+- **(#a) The encoder-side wedge ROOT is OPEN.** This merge removes the
+  dead-stream tail, NOT the reason the recycle never re-flowed. Next step:
+  a DIAGNOSTIC E2E on the redeployed image reading the new `fed/del/pend`
+  counters on `encoder_stalled` events — `pend > 0` persisting across
+  recycles ⇒ MFT-internal stall (feed reached the MFT, output never came
+  back); `fed` frozen ⇒ feed-path death (worker stopped feeding). DO NOT
+  treat P0 "video not flowing" as resolved until that evidence lands.
+- **(#b) Teardown-fix live-verification** (`streamsRegistered -> 0` + client
+  video window torn down after `encoder_recycle_exhausted`) rides with the
+  same diagnostic E2E — unit-green is not live-validated.
+- **(#c) `onEncoderRecovered` production override** = monitoring gap
+  (`capture.encoder_recovered` never logged in production; default no-op at
+  `capture_encoder.hpp:130`). Bounded follow-up task: wire the app-layer
+  sink override (the `onEncoderAdopted` pattern).
+- **(#d) PC runner re-verification at the merged head** (`prepare -Sha
+  89b3c85...` → build + unit-tests + selftest) is the DEPLOY child's job —
+  NOT run in this integration (no PC commands; the live session was
+  untouched: host PID 11892 on DESKTOP-PC, Mac client PID 35614).
+- **(#e) Log-parser prefix match:** external parsers doing EXACT match on
+  `encoder_stalled` must switch to PREFIX match (the token now carries a
+  ` fed=N del=M pend=K` suffix). In-repo grep found NO exact-match consumer
+  (the only strict filter is `start_failed`, `AppController.cpp:788`; the
+  three in-repo test assertions were switched to `hasErrorPrefix` by this
+  fix) — recorded here for ops/external tooling.
+
+## HI-BOX-ENCODER-FEED-FIX — P0 video-wedge: dead-stream teardown after encoder_recycle_exhausted + stall observability — LOCAL / UNMERGED (branch `agent/H-FOUND/HI-BOX-ENCODER-FEED-FIX`, base `4ec6927`) — SUPERSEDED by the MERGED record above
 
 **Scope:** HOST tree only (`remote-windows-host/`), `core/capture_session_manager.cpp`
 + `tests/capture_pipeline_test.cpp` + this STATUS.md. Zero client-tree/protocol
