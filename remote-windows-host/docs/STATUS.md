@@ -10,6 +10,124 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
+## HI-BOX-CLOSE-SCAN-FREEZE-FIX — close-phase pipeline freeze: bounded WGC surface-worker joins + stop_cv lost-wakeup fix — LOCAL / UNMERGED (branch `agent/H-FOUND/HI-BOX-CLOSE-SCAN-FREEZE-FIX`, base `ab4fc019f7773bcbe82258cb50ab8f26fc9aabeb`, 2026-12-10)
+
+**Defect (live evidence, image `ab4fc01`, host PID 17964, 2026-12-10):** after a
+SINGLE successful `session.close_app` (04:02:08Z, charmap window destroyed), the
+window-source pipeline froze permanently: (A) the dead media stream was never
+torn down — `media_stats` frozen at `streams=1` / `packets_delta=0` /
+`delivered_fps=0.0` for 8+ minutes, NO `window_remove` / `share_stopped` /
+`stream_end` ever emitted, the client's video window stuck on a frozen frame;
+(B) the scanner emitted ZERO events of ANY kind ever again — a second client
+Launch (04:08:41Z, PID verified running) produced no `window.announced`, no
+`gate_rejected`, no `capture.*` for 2.5+ minutes; only a host restart recovered
+re-sharing. The `[wgc]` session LEAKED: exactly one `[wgc] start` line
+(03:54:12Z) and NO `[wgc] stop` line in the entire log. Host stayed
+alive/Responding (heartbeats continued) = pipeline freeze, not crash; crash-watch
+clean. This is issue #1 recurring with a NEW trigger: the original #1 was a
+close_refused storm (window never destroyed → `unshareWindow` never reached);
+this is the NATURAL close path (window destroy → Remove → `unshareWindow`),
+which no prior fix had bounded at the adapter layer.
+
+**Mechanism (CONFIRMED — prime suspect verified with citations):** the
+unbounded `worker.join()` in `WgcCaptureSource::stopSurface`
+(`win32/capture/WgcCaptureSource.cpp:892` pre-fix) runs on the window-source
+HOOK THREAD via `processNotification → onRegistryNotification →
+unshareWindow → impl_->source.stopSurface` (`app/AppController.cpp:409`,
+`core/capture_session_manager.cpp:459`). The WGC surface worker's teardown
+(`surfaceWorker`: cadence join → frame_mu barrier → event detach →
+`session.Close()` → `pool.Close()` → `CoUninitialize`) never completed —
+the absent `[wgc] stop` line (the worker's last act before `CoUninitialize`)
+proves it parked somewhere in those OS-internal steps against the
+destroyed-window capture session. The unbounded join then froze the hook
+thread for good: (B) every subsequent window event (the second launch's
+CREATE, all reconciliation scans) sat unprocessed in its message queue —
+zero events of any kind; (A) `window_remove` was never emitted because the
+emitter call sits AFTER the blocking `onRegistryNotification` in
+`processNotification` (`AppController.cpp:418` vs `:409`), and the session
+entry was never removed from the manager map (`unshareWindow` stuck before
+`joinAndRelease`/erase), so `sharedWindowIds()` kept returning it
+(Inactive != Ended, `capture_session_manager.cpp:393`) → `streams=1` frozen.
+HI-BOX-WEDGE-ENCODER-FIX (#1, `99581aa`) bounded the MANAGER worker join
+(`joinAndRelease`, `capture_session_manager.cpp:471`) but the ADAPTER join —
+called one line EARLIER (`:459`) — stayed unbounded; the wedge-residual
+review had flagged exactly this residual as a distinct unevidenced class.
+This incident is that follow-up materializing. Exact internal wedge step is
+OS-internal and was uninstrumented (honest gap — see fix item 4).
+
+**Fix (minimal, mirrors the established `joinAndRelease` bounded-leak
+pattern one layer down):**
+1. `joinWorkerBounded(Surface&, join_site)` — waits for the worker's exit
+   handshake (`worker_exited`, set under `stop_mu` as the worker's LAST act
+   after `CoUninitialize`) with a 5 s bound (`kSurfaceWorkerJoinTimeoutMs`,
+   mirroring `worker_join_timeout_ms`); on timeout DETACHES and returns
+   false. Applied at ALL FIVE former unbounded join sites: `stopSurface`
+   ("stop" — the close-path freeze), `startSurface` retirement ("retire" —
+   recreate path, same hook-thread class + the frame-handler restart path),
+   start-timeout ("start_timeout"), start-error ("start_error"),
+   `~WgcCaptureSource` ("shutdown").
+2. Bounded-leak holder (`Impl::leaked_surfaces`, never destroyed — mirrors
+   `CaptureSessionManager::leakSessionEntry`): a wedged worker references
+   the Surface by pointer (worker thread + captured frame-handler ref), so
+   it must NEVER be destroyed under it. One leaked surface per wedge event
+   (bounded); `join_timeout` stderr line is the observability.
+3. `requestStop` lost-wakeup fix: `stopping.store(true)` + `stop_cv.notify_all()`
+   now happen UNDER `stop_mu` (the waiter's lock) — the FLAKE-CAP discipline
+   already applied to `notifyWorker`. The pre-fix unlocked notify could be
+   lost in the waiter's predicate-check → futex-block window, parking the
+   worker forever (identical freeze signature). The frame-handler error path
+   now routes through `requestStop` too. Lock-order audited: callers hold
+   `impl_->mu`/`start_mu` → `stop_mu`; nothing takes `stop_mu` then
+   `impl_->mu`/`start_mu` (the worker's exit handshake is its LAST act;
+   `joinWorkerBounded` joins OUTSIDE `stop_mu`) — no inversion.
+4. Teardown stage markers (`cadence_join` / `frame_wait` / `event_detach` /
+   `session_close` / `pool_close` / `couninitialize`; null = `pre_teardown`)
+   surfaced ONLY in the `join_timeout` line — the next live E2E localizes a
+   wedged teardown step exactly if one occurs (structured-log-only per the
+   instrument-not-guess rule; one line per wedge event, ids/tokens/timestamps
+   only — never window contents).
+5. Drive-by (same loop, same change): `~WgcCaptureSource` called
+   `s->requestStop()` AFTER `std::move(s)` out of the map — a latent null
+   dereference on the shutdown path whenever a surface was still live at
+   destruction. Order fixed (requestStop before move-out).
+
+**Acceptance mapping (next E2E gate):** (i) clean stop → `[wgc] stop` line,
+or `[wgc] join_timeout join=stop stage=<step>` if the WGC teardown wedges
+(equivalent evidence + exact step); (ii) `window_remove` emitted →
+`unshareWindow` returns within the bound → `processNotification` reaches the
+emitter; (iii) `streams→0` → session erased from the manager map →
+`sharedWindowIds` excludes → `syncStreams` unregisters (89b3c85 semantics
+preserved); (iv) scanner keeps tracking → hook thread released → subsequent
+launches announced, no host restart for re-share; (v) ALL safeguards
+untouched: stall watchdog, b80c7c2 exhaustion bound, 89b3c85 teardown,
+7bc84ca WI2 queue, 0bbeffe wedge fix — the change is additive in the adapter
+only (no manager/emitter/encoder edits).
+
+**TDD honesty:** NO portable RED exists for this fix — the defect is a
+genuine thread-hang against live WGC (OS-internal teardown step) in
+Win32-only code (`WgcCaptureSource.cpp` does not compile on macOS), and a
+fabricated fake-hang test would test a mock, not production (house rule).
+The bounded-join + leak PATTERN is RED→GREEN proven in-repo one layer up
+(`StuckWorkerTeardownIsBoundedAndLeaks`, `capture_pipeline_test.cpp:2699`,
+from `99581aa` #1 — manager worker join); this change applies the identical
+pattern to the adapter join. The lost-wakeup fix follows the FLAKE-CAP
+`notifyWorker` precedent (same class, same fix shape). Verification gate:
+live E2E after deploy (acceptance items i–iv above) + the `join_timeout`
+stage line makes the next run decisive either way.
+
+**Verified context recorded per task:** the prior P0 wedge fix (`0bbeffe`,
+HI-BOX-MFT-STALL-FIX) is MERGED + DEPLOYED + LIVE-VERIFIED —
+WEDGE_FIXED=YES: 43–46 fps sustained ~8 min, ZERO stall events, image
+`ab4fc01` (2026-12-10). This close-phase freeze is a DISTINCT later-phase
+defect exposed BY that success (the stream lived long enough to be closed
+cleanly for the first time in production).
+
+**Verification at this branch head:** Mac portable ctest 429/429 passed
+(exit 0, 28.0 s) — baseline held (the change is Win32-only; portable suites
+exercise the untouched core). Windows runner build + unit-tests at this head:
+see the integration record (baseline 489/489; `RWH sha=` pins the head).
+Win32-only targets NOT RUN on macOS by design (root AGENTS.md).
+
 ## HI-BOX-MFT-STALL-FIX — P0 video-wedge: 30 s recycle drain-freeze + stale-state watchdog kill loop — MERGED (FF) @ 7bc84ca30c6e9925aeb609ee5a01712295415586 (2026-12-10)
 
 **MERGED (FF) to main @ `7bc84ca30c6e9925aeb609ee5a01712295415586`**

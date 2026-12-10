@@ -154,6 +154,16 @@ constexpr uint32_t kNullFrameThreshold = 30;
 constexpr uint32_t kConsentPollMs = 50;
 constexpr std::chrono::seconds kConsentDeadline{2};
 
+// HI-BOX-CLOSE-SCAN-FREEZE-FIX: the bound on a surface-worker join
+// (joinWorkerBounded below). Mirrors CaptureManagerConfig::
+// worker_join_timeout_ms (default 5000 ms, capture_session_manager.
+// hpp). A HEALTHY worker teardown is far under this (cadence join
+// <= one tick, frame wait <= one frame, the WGC Close calls ~ms);
+// only a wedged WGC teardown reaches the bound — and then the
+// bounded leak (not an unbounded join on the window-source hook
+// thread) is the safe outcome.
+constexpr uint64_t kSurfaceWorkerJoinTimeoutMs = 5000;
+
 uint64_t monotonicUs() {
   return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::microseconds>(
@@ -272,6 +282,21 @@ struct WgcCaptureSource::Surface {
   std::atomic<bool> start_done{false};
   core::CaptureError start_err{core::CaptureError::InternalError};
 
+  // HI-BOX-CLOSE-SCAN-FREEZE-FIX: the worker-exit handshake that
+  // joinWorkerBounded waits on (mirrors CaptureSessionManager's
+  // worker_exited). Guarded by stop_mu — set under the lock WITH the
+  // cv notify (the lost-wakeup discipline; an unlocked notify can be
+  // lost in the waiter's predicate-check -> block window).
+  bool worker_exited = false;
+  // Where the worker's teardown currently is (stable token; null =
+  // teardown not entered — a worker parked pre-teardown is the
+  // lost-wakeup signature). Surfaced ONLY in the join_timeout line:
+  // it localizes a wedged teardown step (cadence_join / frame_wait /
+  // event_detach / session_close / pool_close / couninitialize)
+  // without adding per-stop log lines (house rule: a few lines per
+  // surface lifecycle).
+  std::atomic<const char*> teardown_stage{nullptr};
+
   std::mutex start_mu;
   std::condition_variable start_cv;
   std::mutex stop_mu;
@@ -281,6 +306,19 @@ struct WgcCaptureSource::Surface {
   std::thread worker;
 
   void requestStop() {
+    // HI-BOX-CLOSE-SCAN-FREEZE-FIX: store + notify UNDER stop_mu —
+    // the waiter's lock (the FLAKE-CAP lost-wakeup discipline; cf.
+    // notifyWorker in capture_session_manager.cpp). An unlocked
+    // notify landing between the waiter's predicate evaluation and
+    // its futex block is LOST: the worker would park in stop_cv.wait
+    // forever despite stopping==true, and every joiner — in
+    // production the window-source hook thread inside stopSurface —
+    // would hang on it (the close-phase freeze class). Lock order
+    // note: callers may hold impl_->mu or start_mu here; NOTHING
+    // takes stop_mu and then impl_->mu/start_mu (the worker's exit
+    // handshake is its LAST act; joinWorkerBounded joins outside
+    // stop_mu) — no inversion.
+    std::lock_guard<std::mutex> lk(stop_mu);
     stopping.store(true);
     stop_cv.notify_all();
   }
@@ -290,6 +328,13 @@ struct WgcCaptureSource::Impl {
   std::mutex mu;
   std::map<std::string, std::unique_ptr<Surface>> surfaces;
   std::atomic<bool> consent_granted{false};  // process-level cache
+  // HI-BOX-CLOSE-SCAN-FREEZE-FIX: bounded-leak holder for surfaces
+  // whose worker WEDGED (joinWorkerBounded timed out). NEVER
+  // destroyed (the detached worker thread — and potentially a late
+  // WGC frame handler — reference the Surface by pointer; destroying
+  // it under them is the UAF class). Process-lifetime, mirrors
+  // CaptureSessionManager::leaked_sessions.
+  std::vector<std::unique_ptr<Surface>>* leaked_surfaces = nullptr;
 };
 
 WgcCaptureSource::WgcCaptureSource() : impl_(std::make_unique<Impl>()) {}
@@ -300,12 +345,23 @@ WgcCaptureSource::~WgcCaptureSource() {
   {
     std::lock_guard<std::mutex> mu(impl_->mu);
     for (auto& [id, s] : impl_->surfaces) {
-      victims.push_back(std::move(s));
+      // HI-BOX-CLOSE-SCAN-FREEZE-FIX (drive-by): requestStop BEFORE
+      // the move-out — the moved-from map entry is null, so the
+      // pre-fix order (move, then s->requestStop()) dereferenced a
+      // null Surface: a latent crash on the shutdown path whenever a
+      // surface was still live at destruction.
       s->requestStop();
+      victims.push_back(std::move(s));
     }
     impl_->surfaces.clear();
   }
-  for (auto& v : victims) v->worker.join();
+  for (auto& v : victims) {
+    // HI-BOX-CLOSE-SCAN-FREEZE-FIX: bounded join — a wedged worker
+    // must not hang shutdown, and its Surface must not be destroyed
+    // under a live worker thread: leak it instead (bounded-leak
+    // model).
+    if (!joinWorkerBounded(*v, "shutdown")) leakSurface(std::move(v));
+  }
 }
 
 // ---------------------------------------------------------- consent
@@ -588,8 +644,10 @@ core::CaptureError WgcCaptureSource::startOnThread(Surface& s) {
         // HI-BOX-WGC-THREAD-FIX: mark this stop as error-initiated so
         // reportOnce's clean-stop guard does not swallow it.
         s.error_stopping.store(true);
-        s.stopping.store(true);
-        s.stop_cv.notify_all();
+        // HI-BOX-CLOSE-SCAN-FREEZE-FIX: requestStop carries the
+        // stop_mu-paired notify (the lost-wakeup discipline) — the
+        // same shape as the external stop path.
+        s.requestStop();
         // reportOnce MUST remain the LAST access to s: it can
         // synchronously destroy this Surface via the manager's
         // recreation path (onSourceError -> startSession ->
@@ -628,6 +686,63 @@ void WgcCaptureSource::reportOnce(Surface& s, core::CaptureError error) {
   diagLog("error", s.window_id.c_str(),
           (std::string("err=") + errorToken(error)).c_str(), monotonicUs());
   if (s.consumer) s.consumer->onSourceError(s.window_id, error);
+}
+
+// HI-BOX-CLOSE-SCAN-FREEZE-FIX: bounded worker join. The close-phase
+// pipeline freeze (2026-12-10 live evidence: a single clean
+// close_app -> window destroy -> [wgc] start with NO stop line ever,
+// media_stats frozen at streams=1, scanner silent forever) was an
+// UNBOUNDED worker.join() on the window-source hook thread inside
+// stopSurface: a WGC surface worker whose teardown wedges
+// (destroyed-window session/pool Close, COM uninit — OS-internal)
+// parked the hook thread for good, so NO window event was ever
+// processed again (no window_remove, no re-share, dead stream never
+// unregistered). This mirrors the manager's joinAndRelease bound
+// (HI-BOX-WEDGE-ENCODER-FIX #1) one layer down: wait for the
+// worker's exit handshake (worker_exited, set under stop_mu as the
+// worker's LAST act) with a bound; on timeout DETACH and return
+// false — the caller must then leakSurface() (never destroy the
+// Surface under a live worker thread). join_site is a stable token
+// for the join path (stop / retire / start_timeout / start_error /
+// shutdown); the timeout line also carries the worker's
+// teardown_stage (where it is wedged). Structured log line ONLY on
+// timeout (one per wedge event; ids/tokens/timestamps only — never
+// window contents).
+bool WgcCaptureSource::joinWorkerBounded(Surface& s, const char* join_site) {
+  if (!s.worker.joinable()) return true;
+  bool exited = true;
+  {
+    std::unique_lock<std::mutex> lk(s.stop_mu);
+    exited = s.stop_cv.wait_for(
+        lk, std::chrono::milliseconds(kSurfaceWorkerJoinTimeoutMs),
+        [&s] { return s.worker_exited; });
+  }  // stop_mu released BEFORE the join: the worker's exit handshake
+     // takes stop_mu briefly — joining while holding it would deadlock.
+  if (!exited) {
+    s.worker.detach();
+    const char* stage = s.teardown_stage.load();
+    diagLog("join_timeout", s.window_id.c_str(),
+            (std::string("join=") + join_site + " stage=" +
+             (stage != nullptr ? stage : "pre_teardown"))
+                .c_str(),
+            monotonicUs());
+    return false;
+  }
+  s.worker.join();  // returns promptly — the flag is the worker's last act
+  return true;
+}
+
+// HI-BOX-CLOSE-SCAN-FREEZE-FIX: bounded-leak holder (mirrors
+// CaptureSessionManager::leakSessionEntry). The Surface stays alive
+// for the process lifetime: the detached (wedged) worker thread —
+// and potentially a late WGC frame handler — reference it by pointer.
+// One leaked surface per wedge event (bounded); the join_timeout log
+// line is the observability.
+void WgcCaptureSource::leakSurface(std::unique_ptr<Surface>&& v) {
+  std::lock_guard<std::mutex> mu(impl_->mu);
+  if (!impl_->leaked_surfaces)
+    impl_->leaked_surfaces = new std::vector<std::unique_ptr<Surface>>();
+  impl_->leaked_surfaces->push_back(std::move(v));
 }
 
 void WgcCaptureSource::surfaceWorker(Surface& s) {
@@ -734,10 +849,16 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
   // teardown or window destruction), wait for an in-flight frame copy
   // (frame_mu), then revoke the frame event, then close session + pool
   // in order, then release the COM objects.
+  // HI-BOX-CLOSE-SCAN-FREEZE-FIX: stage markers — surfaced ONLY in
+  // the join_timeout line (one per wedge event); they localize a
+  // wedged teardown step without adding per-stop log lines.
+  s.teardown_stage.store("cadence_join");
   if (s.cadence.joinable()) s.cadence.join();
+  s.teardown_stage.store("frame_wait");
   {
     std::lock_guard<std::mutex> lk(s.frame_mu);
   }
+  s.teardown_stage.store("event_detach");
   if (s.frame_token) {
     try {
       s.pool.FrameArrived(s.frame_token);  // token overload = detach
@@ -745,6 +866,7 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
     }
     s.frame_token = {};
   }
+  s.teardown_stage.store("session_close");
   if (s.session) {
     try {
       s.session.Close();
@@ -752,6 +874,7 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
     }
     s.session = nullptr;
   }
+  s.teardown_stage.store("pool_close");
   if (s.pool) {
     try {
       s.pool.Close();
@@ -786,7 +909,21 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
                   static_cast<unsigned long long>(s.frame_requests.load()));
     diagLog("stop", s.window_id.c_str(), line, monotonicUs());
   }
+  s.teardown_stage.store("couninitialize");
   ::CoUninitialize();
+  // HI-BOX-CLOSE-SCAN-FREEZE-FIX: the worker's LAST act — the exit
+  // handshake joinWorkerBounded waits on (mirrors
+  // CaptureSessionManager::joinAndRelease / worker_exited). Under
+  // stop_mu with the cv notify — the lost-wakeup discipline (an
+  // unlocked notify can be lost in the waiter's predicate-check ->
+  // block window). After this the thread function returns; a joiner
+  // that timed out before this point has detached + leaked the
+  // Surface (it stays alive for this handshake — harmless).
+  {
+    std::lock_guard<std::mutex> lk(s.stop_mu);
+    s.worker_exited = true;
+    s.stop_cv.notify_all();
+  }
   // HI-BOX-WGC-THREAD-FIX (0xc0000409): NO self-erase here. The former
   // self-erase block ran ~Surface() ON THIS THREAD, destroying the
   // `worker` member (LAST-declared => destroyed FIRST) while it was
@@ -844,7 +981,16 @@ core::CaptureError WgcCaptureSource::startSurface(
     impl_->surfaces.emplace(req.window_id, std::move(surface));
   }
   raw->worker = std::thread([this, raw] { surfaceWorker(*raw); });
-  if (retired) retired->worker.join();  // fully gone before the new one
+  if (retired) {
+    // HI-BOX-CLOSE-SCAN-FREEZE-FIX: bounded join — the recreate path
+    // runs on the same window-source hook-thread class as
+    // stopSurface (and on the frame-handler thread via the
+    // SourceClosed restart), so a wedged OLD worker must not freeze
+    // the caller: leak it instead. The old surface is fully gone
+    // (worker joined) or leaked before this returns.
+    if (!joinWorkerBounded(*retired, "retire"))
+      leakSurface(std::move(retired));
+  }
 
   // Bounded wait for the start result (item/device/pool/session +
   // StartCapture; normally well under a second).
@@ -855,7 +1001,23 @@ core::CaptureError WgcCaptureSource::startSurface(
   if (!done) {
     raw->requestStop();
     lk.unlock();
-    raw->worker.join();
+    if (!joinWorkerBounded(*raw, "start_timeout")) {
+      // Wedged inside startOnThread: detach + bounded leak — the
+      // stuck worker references the Surface (destroying it under the
+      // worker is the UAF class), so the map entry moves to the
+      // leak holder instead of being erased.
+      std::unique_ptr<Surface> stuck;
+      {
+        std::lock_guard<std::mutex> mu(impl_->mu);
+        auto it = impl_->surfaces.find(raw->window_id);
+        if (it != impl_->surfaces.end() && it->second.get() == raw) {
+          stuck = std::move(it->second);
+          impl_->surfaces.erase(it);
+        }
+      }
+      if (stuck) leakSurface(std::move(stuck));
+      return CaptureError::InternalError;
+    }
     std::lock_guard<std::mutex> mu(impl_->mu);
     auto it = impl_->surfaces.find(raw->window_id);
     if (it != impl_->surfaces.end() && it->second.get() == raw) {
@@ -867,7 +1029,23 @@ core::CaptureError WgcCaptureSource::startSurface(
   lk.unlock();
   if (err != CaptureError::None) {
     raw->requestStop();
-    raw->worker.join();
+    if (!joinWorkerBounded(*raw, "start_error")) {
+      // Wedged in teardown after a failed start: detach + bounded
+      // leak (same ownership rule as the start_timeout path — the
+      // map entry moves to the leak holder, never destroyed under
+      // the live worker).
+      std::unique_ptr<Surface> stuck;
+      {
+        std::lock_guard<std::mutex> mu(impl_->mu);
+        auto it = impl_->surfaces.find(raw->window_id);
+        if (it != impl_->surfaces.end() && it->second.get() == raw) {
+          stuck = std::move(it->second);
+          impl_->surfaces.erase(it);
+        }
+      }
+      if (stuck) leakSurface(std::move(stuck));
+      return err;
+    }
     std::lock_guard<std::mutex> mu(impl_->mu);
     auto it = impl_->surfaces.find(raw->window_id);
     if (it != impl_->surfaces.end() && it->second.get() == raw) {
@@ -889,7 +1067,18 @@ core::CaptureError WgcCaptureSource::stopSurface(
     impl_->surfaces.erase(it);
   }
   victim->requestStop();
-  victim->worker.join();
+  // HI-BOX-CLOSE-SCAN-FREEZE-FIX: bounded join — in production this
+  // runs on the window-source hook thread (registry Remove ->
+  // onRegistryNotification -> unshareWindow -> stopSurface). The
+  // pre-fix UNBOUNDED worker.join() froze the hook thread for good
+  // whenever the WGC worker's teardown wedged (2026-12-10 live
+  // evidence: [wgc] start with NO stop line ever, media_stats frozen
+  // at streams=1, scanner silent — no window_remove, no re-share).
+  // On timeout the surface is leaked (bounded-leak model) and the
+  // caller is released within the bound, so the manager's teardown
+  // (joinAndRelease -> map erase -> streams->0) and the emitter's
+  // window_remove still run.
+  if (!joinWorkerBounded(*victim, "stop")) leakSurface(std::move(victim));
   return core::CaptureError::None;
 }
 

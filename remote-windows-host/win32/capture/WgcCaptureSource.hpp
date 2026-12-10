@@ -160,6 +160,21 @@ class WgcCaptureSource : public core::ICaptureSurfaceSource {
   core::CaptureError startOnThread(Surface& s);
   // Report a source failure to the consumer at most once per surface.
   void reportOnce(Surface& s, core::CaptureError error);
+  // HI-BOX-CLOSE-SCAN-FREEZE-FIX: bounded surface-worker join +
+  // leak. joinWorkerBounded waits for the worker's exit handshake
+  // (worker_exited, set under stop_mu as the worker's LAST act) with
+  // a bound (kSurfaceWorkerJoinTimeoutMs, mirroring the manager's
+  // worker_join_timeout_ms) instead of an unbounded join(); on
+  // timeout it DETACHES and returns false — the caller must then
+  // leakSurface() the surface (bounded-leak model, mirrors
+  // CaptureSessionManager::leakSessionEntry: the wedged worker
+  // references the Surface, so it must NEVER be destroyed under it).
+  // The pre-fix unbounded joins on the window-source hook thread
+  // were the close-phase pipeline freeze (2026-12-10: a single clean
+  // close_app -> window destroy -> scanner silent forever, dead
+  // stream never unregistered, [wgc] session leaked).
+  bool joinWorkerBounded(Surface& s, const char* join_site);
+  void leakSurface(std::unique_ptr<Surface>&& v);
 };
 
 }  // namespace remotewindows::win32
