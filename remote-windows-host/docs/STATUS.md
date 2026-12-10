@@ -10,7 +10,254 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
-## HI-BOX-CLOSE-FREEZE-PHASE3 — close-phase freeze PHASE 3: dispatch-layer hardening (hook thread NEVER runs the pipeline) + encoder lifecycle observability — LOCAL / UNMERGED (2026-12-10)
+## HI-BOX-CLOSE-FREEZE-PHASE3 — close-phase freeze PHASE 3: dispatch-layer hardening (hook thread NEVER runs the pipeline) + encoder lifecycle observability — MERGED (FF) @ fea3fe11c3b0e4e3d024366fdf147cc2fa127bfb (2026-12-10)
+
+**MERGED (FF) to main @ `fea3fe11c3b0e4e3d024366fdf147cc2fa127bfb`**
+(base `83023832482f62890721995847e779dc52a9b34a`, exactly 3 commits —
+`1dc88029277e0884051bd645d526b0c4502756d2` (dispatch hand-off + encoder
+observability), `00fef07f32478f5c35b496363f60acf46c001715` (revert of the
+bounded title read — PC #459), `fea3fe11c3b0e4e3d024366fdf147cc2fa127bfb`
+(docs verification); true fast-forward, merge-base verified before merge;
+the branch ref `agent/H-FOUND/HI-BOX-CLOSE-FREEZE-PHASE3` is KEPT). The
+child entry below keeps its historical content; its "LOCAL / UNMERGED"
+marker is SUPERSEDED by this record.
+
+**Independent code review (INTEGRATOR — every claim re-read against the CODE
+at `1dc8802`/`00fef07`/`fea3fe1`, not the child's self-report):**
+
+- **(a) DispatchQueue semantics — CONFIRMED.** `core/dispatch_queue.hpp`:
+  FIFO event order = deque push_back/pop_front (`:98`, `:112-113`) — a
+  Destroy can never be reordered after its Create (pinned by
+  `DispatchQueue.FifoEventOrder`); scan coalescing = push scans `items_`
+  from the BACK and replaces the newest pending scan IN PLACE (`:83-89`) —
+  newest snapshot supersedes, no drop counted, events keep their relative
+  order around it (`ScanCoalescingKeepsNewest`,
+  `ScanCoalesceKeepsEventOrder`, `ScanCoalesceUnderFullQueue`); overflow =
+  drop OLDEST + count (`items_.pop_front(); ++dropped_total_`, `:91-97`;
+  `OverflowDropsOldestAndCounts`); stop wakes the blocked popper
+  (`stopped_` under `mu_` + `cv_.notify_all()`, `:118-124`; pop predicate
+  `stopped_ || !items_.empty()`, `:110`; `StopWakesBlockedPopper`);
+  push-after-stop stays safe (the queue remains a valid locked container;
+  pop returns false; `PushAfterStopIsSafe`). The capacity bound is REAL:
+  `kDefaultCapacity = 256` (`:67`), ctor clamps 0→1 (`:69-70`), and the
+  `size() >= capacity_` check precedes every non-coalescing push_back
+  (`:91`). Mutex discipline: `push`/`pop` hold `mu_` ONLY for the
+  container operation — no logging, no window API, no outward call under
+  the lock (overflow logging happens in `pushWithOverflowLog` AFTER push
+  returns, `AppController.cpp:432-451`).
+- **(b) Hook thread ONLY enqueues — CONFIRMED.** `onWindowEvent`
+  (`AppController.cpp:381-396`) builds a `DispatchItem` + pushes + returns;
+  `onScan` (`:399-421`) pushes + the every-15th-scan heartbeat; no
+  registry-apply/manager/emitter call remains on either. The ONE remaining
+  hook-thread registry touch is `onScanStarted`'s `eventSequence()` (`:398`)
+  — a cheap mutex-held sequence read, no outward calls (documented as
+  intentional in the code comment). The residual hook-thread title read
+  (`GetWindowTextLengthW`/`GetWindowTextW`, `Win32WindowSource.cpp:34,40`
+  `ReadWindowText`) is the REVERTED-TO-BASELINE version — the net diff of
+  `win32/windows/Win32WindowSource.cpp` between base and head is ZERO
+  bytes — and its residual risk is DOCUMENTED (STATUS "Residual
+  (unmitigated) candidate" + follow-up 2 below), not silently ignored.
+- **(c) Dispatch worker runs the ENTIRE sink pipeline — CONFIRMED.**
+  `dispatchWorkerLoop` (`AppController.cpp:456-483`) pops and runs
+  `registry->applyEvent` / `registry->reconcile` → `handleNotifications`
+  = `syncLaunchSessions` + `drainTerminatedStreams` + the
+  `processNotification` loop (capture manager + emitter, `:485-489`).
+  Grep confirms the worker loop is the ONLY caller of
+  `handleNotifications` (`:461`, `:463`). Nothing wedgeable remains on the
+  hook thread besides the documented residual title read (b).
+- **(d) Worker lifecycle + dtor-join exposure — CONFIRMED (exposure = the
+  pre-existing class, documented in code).** Ctor spawns the worker
+  (`:359-361`); it is inert until items arrive, and items can only arrive
+  after every public pointer is assigned AND `window_source.start()` ran
+  (wiring `:1217-1245` precedes `start` `:1304` — verified). Teardown:
+  explicit `window_sink.stopDispatch()` right after `window_source.stop()`
+  (`:1414-1415`), BEFORE the signaling emitter / capture manager / registry
+  are destroyed by scope teardown; the dtor's `stopDispatch()` (`:370`) is
+  a defensive no-op when the explicit call ran. EXPOSURE VERDICT: if the
+  worker is wedged on an item, the join blocks indefinitely — the code
+  says so explicitly: "Item processing is UNBOUNDED by design (a wedged
+  item blocks shutdown-join like every existing thread join in this
+  codebase)" (`:453-455`). This is the SAME exposure class as the Phase-2
+  teardown thread (Phase-2 record follow-up 4): pre-fix a pipeline wedge
+  dead-stopped `window_source.stop()`'s hook-thread join; post-fix the same
+  wedge dead-stops `stopDispatch()`'s worker join. No NEW exposure, no
+  bound added; the scanner_liveness/dispatch_slow markers localize it.
+- **(e) Coalesce/drop re-convergence via the scan — CONFIRMED.**
+  `WindowRegistry::reconcile` re-emits both directions: "Missed CREATE: the
+  scan is the recovery path" → `insertNew` → Announce
+  (`window_registry.cpp:801-804`); "Missed DESTROY: tracked but absent from
+  the scan" → `removeRecord("unavailable")` → Remove (`:897-900`). Scan
+  cadence default 2000 ms (`Win32WindowSource.hpp:117`). A dropped Remove
+  is re-detected by the next scan (window gone from the snapshot); a
+  dropped announce is re-announced (window absent from the registry). Scan
+  items carry their own `scan_started_at` baseline so the worker never
+  reads the registry on the hook thread's behalf.
+- **(f) The `00fef07` revert is byte-identical to baseline — CONFIRMED.**
+  `git diff 8302383..fea3fe1 -- remote-windows-host/win32/windows/Win32WindowSource.cpp`
+  is EMPTY (0 bytes) — no stray hunks; the bounded-title-read attempt is
+  fully gone and the 1-char-truncation regression (#459) is closed. The
+  revert mechanism (raw `WM_GETTEXT` via `SendMessageTimeoutW` vs
+  `GetWindowTextW` buffer/count semantics) stays UNRESOLVED — recorded as
+  a do-not-repeat constraint (follow-up 2).
+- **(g) Encoder observability — CONFIRMED.** `onEncoderRecycled` fires at
+  the paced wrapper's `recycle()` CHOKEPOINT
+  (`PacedMfH264Encoder.hpp:356-377`, hook at `:376`) — grep confirms
+  ZERO `->recycle(` call sites outside the wrapper, and EVERY recycle path
+  rides it: (1) MEError re-establishment in `encodeFrame` (`:426`),
+  (2) batch-envelope recycle (`:458`), (3) `requestKeyframe` (`:494`) —
+  which covers BOTH the client keyframe request AND the manager's
+  proactive stall recycle (the manager calls `encoder->requestKeyframe()`
+  — `capture_session_manager.cpp:812`, `:840-850` deferred worker path).
+  Fires even when `ensureInner()` failed (the recycle DID happen). Chain
+  intact: wrapper → `CountingSink::onEncoderRecycled`
+  (`capture_session_manager.cpp:162-163`; CountingSink IS the wrapper's
+  `real_sink_`, `:716-717`) → `noteEncoderRecycled` (`:1596-1604`, outside
+  the lock like its siblings) → `encoded_sink` = `resume_log_sink`
+  (`AppController.cpp:1103`) → logs `capture.encoder_recycled`
+  (`:1074-1080`). The `onEncoderRecovered` PRODUCTION override
+  (`:1067-1073`) closes the wedge-residual-review-pattern item-3 monitoring
+  gap (was a default no-op no app sink overrode). Thread contract:
+  `recycle()` runs on the encoder worker thread (same contract as
+  `onEncodedFrame`/`onEncoderError`). Rule 9: fields = window id only —
+  never payload/OS text.
+- **(h) Instrumentation semantics — CONFIRMED.** `capture.scanner_liveness`
+  every 15th scan (~30 s at the 2 s cadence, `AppController.cpp:413`),
+  fields `{scan_seq, queued, dropped}`; `capture.dispatch_overflow` WARN on
+  the FIRST drop then every 50th (`:432-451`), fields `{dropped, queued}`;
+  `capture.dispatch_slow` WARN >2000 ms (`:475`), fields `{kind, ms}`.
+  The localization claims are derivable from the emitted fields alone:
+  heartbeat STOPS ⇒ hook-thread wedge; heartbeat CONTINUES with GROWING
+  `queued` ⇒ dispatch-worker wedge (a wedged item never returns —
+  dispatch_slow only names steps that EVENTUALLY return); `dropped` > 0
+  with stable `queued` ⇒ worker keeps up, desktop outpaced it.
+- **(i) Safeguards unchanged — CONFIRMED.** The 9-file diffstat touches no
+  safeguard code: the `capture_session_manager.cpp` diff is purely
+  ADDITIVE (+18: CountingSink forward + `noteEncoderRecycled`) — the
+  b80c7c2 exhaustion accounting, 89b3c85 teardown semantics, 7bc84ca WI2
+  queue, 0bbeffe wedge fix, and 2c0d61b Phase-2 deferred teardown +
+  markers are all intact (the Phase-2 marker tokens still occur: 5 hits in
+  `capture_session_manager.cpp`, 25 in `WgcCaptureSource.cpp`; the diff's
+  only "exhaust" match is an additive comment line). ORDERING CLAIM
+  CONFIRMED: `capture.unshare_queued` is emitted inside
+  `syncLaunchSessions` (`AppController.cpp:666-671`), which now runs ONLY
+  on the dispatch worker — a destroy that never produces `unshare_queued`
+  is a dispatch-layer block; one that produces it without
+  `window_released` is a teardown-layer block.
+- **(j) No synchronous-contract regression — CONFIRMED (the "no existing
+  tests updated" claim is honest).** `ProductionWindowSink` is app-layer
+  WIN32-only code (`rwh-host` target, `CMakeLists.txt:186-191` under
+  `if(WIN32)`) — NO portable test exercises it; the tests that mention it
+  (`capture_pipeline_test`, `resize_service_test`,
+  `win32_windows_registry_test`) use their OWN test-local sinks driving the
+  `WindowSourceSink` interface directly (the other mentions are comments
+  "mirrors ProductionWindowSink"). No test depends on the pipeline running
+  synchronously on the caller's thread. Shutdown ordering is explicit and
+  correct (`stopDispatch` after `window_source.stop()`, before emitter /
+  manager / registry destruction — `:1401-1415` + teardown-order comment).
+  The Phase-2 teardown queue is unaffected (`requestUnshare` is still
+  called from the worker via `syncLaunchSessions` — still deferred, still
+  bounded); `stop_streaming` keeps its synchronous `unshareWindow`
+  (signaling thread, not the scanner). Test counts reconcile: Mac
+  439 = 432 + 7, PC 499 = 492 + 7 — zero existing tests modified.
+- **Proto/client integrity — PASS.** `git diff 8302383..fea3fe1 --
+  remote-windows-host/protocol remote-windows-client` EMPTY; proto sha256
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  identical in host canonical + client pinned snapshot.
+- **Doc SHA sweep — PASS.** The branch diff cites exactly two 40-hex SHAs
+  (`3173afe...`, `8302383...`); both resolve via
+  `git rev-parse --verify <sha>^{commit}`.
+
+**Independent RED reproduction (INTEGRATOR — scratch worktree at base
+`8302383`, ONLY `tests/dispatch_queue_test.cpp` + the
+`tests/CMakeLists.txt` entry copied from the branch, fresh configure,
+build of the test target — the queue unit RED is the honest portable RED;
+the wedge CURE's acceptance is the live E2E gate, follow-up 1):**
+
+```
+Building CXX object tests/CMakeFiles/dispatch_queue_test.dir/dispatch_queue_test.cpp.o
+.../tests/dispatch_queue_test.cpp:28:10: fatal error: 'core/dispatch_queue.hpp' file not found
+   28 | #include "core/dispatch_queue.hpp"
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~
+1 error generated.
+gmake: *** [Makefile:400: dispatch_queue_test] Error 2   (build exit=2)
+```
+
+**Integration verification (INTEGRATOR, Mac):**
+
+- CLEAN rebuild at branch head `fea3fe1`: build dir wiped, fresh configure
+  (Release), `cmake --build -j` exit 0 (zero compile errors; only
+  pre-existing gtest char8_t / nv12_convert / duplicate-library warnings),
+  FULL portable ctest: **439/439 passed, exit 0, 27.74 s** (baseline 432 +
+  the 7 new `DispatchQueue` cases #112-#118 — all Passed). Post-merge
+  clean rebuild + rerun at main head `fea3fe1`: **439/439 passed, exit 0,
+  28.00 s**. NEW BASELINE: **Mac 439 / PC 499**. This merge-record commit
+  is docs-only — test-equivalent per house rule. Win32-only targets
+  (`rwh-host`, `Win32WindowSource.cpp`, `PacedMfH264Encoder.hpp`) are NOT
+  RUN on macOS by design (root AGENTS.md) — the Windows runner is their
+  compile gate.
+- Windows-side evidence at `00fef07` (code head; `fea3fe1` is docs-only /
+  code-identical) is CHILD-REPORTED: PC runner build_ok; full suite
+  "100% tests passed out of 499" on the clean rerun; FIRST run 498/499 —
+  `MediaServerTest.ContinuousFeedMonotonicSeqDeliversEveryFrame` (#350)
+  flaked under load → passed in isolation + full rerun clean → RECORDED
+  FLAKE per the known-flake rule; #459
+  `Win32WindowsRegistryTest.AnnouncesOwnTopLevelWithUuidIdentityAndGeometry`
+  passes in isolation post-revert (it FAILED at `1dc8802` — the cause of
+  the revert). The integrator re-ran no PC commands (scope: Mac rebuild +
+  merge only); the DEPLOY child re-runs the PC runner at the merged head.
+  The DECISIVE acceptance is the live E2E gate (follow-up 1).
+
+**FOLLOW-UPS (recorded at merge):**
+
+1. **DEPLOY the merged head + run the LIVE E2E close-phase gate = the
+   DECISIVE acceptance for this hardening.** Next children: close_app →
+   (i) `capture.unshare_queued` + `capture.window_released` + `[wgc] stop`
+   (or a residual marker per the extended matrix: `scanner_liveness`
+   heartbeat STOPS ⇒ hook-thread wedge — prime suspect the residual
+   `GetWindowText*` title read; heartbeat CONTINUES with growing `queued`
+   ⇒ dispatch-worker wedge — `dispatch_slow` names the step), (ii)
+   `window_remove` emitted + client video window tears down, (iii)
+   `streams→0`, (iv) a subsequent launch announced ~1-2 s WITHOUT host
+   restart + re-share flows. Scanner liveness is an INVARIANT: zero window
+   events after a close = automatic FAIL.
+2. **Residual UNMITIGATED candidate: the hook-thread title read
+   (`GetWindowTextLengthW`/`GetWindowTextW`, `Win32WindowSource.cpp:34,40`)**
+   — if the next E2E localizes a hook-thread wedge (heartbeat stops), this
+   is the prime suspect (weakened by: charmap is a separate PROCESS and
+   `GetWindowText*` against other-process windows uses an internal send
+   timeout). The bounded-version regression mechanism (raw `WM_GETTEXT` via
+   `SendMessageTimeoutW` truncated the announced title to 1 char where
+   `GetWindowTextW` did not — buffer/count semantics difference) is
+   UNRESOLVED: do NOT repeat the swap without resolving it.
+3. Test-count baseline update: **Mac 439 / PC 499** (baseline +7 per
+   tree). `MediaServerTest.ContinuousFeedMonotonicSeqDeliversEveryFrame`
+   (#350) = recorded load flake (recurring CI noise; passed isolated + on
+   full rerun at `00fef07`).
+4. Dispatch-worker exposure (review verdict (d)): overflow drops under
+   desktop overload are SAFE by design (level-triggered convergence
+   backstop; the `dropped` counter is observable via
+   `capture.dispatch_overflow` + `scanner_liveness`); the dtor-join for a
+   WEDGED worker is UNBOUNDED — the same exposure class as the Phase-2
+   teardown thread, documented in code (`AppController.cpp:453-455`), NOT
+   a new exposure.
+5. Transient delivery bursts (11 in ~1.5 min at image `8302383`,
+   self-recovering 2-10 s, keyframe-resend-terminated) = delivery-cadence
+   TRIAGE item — the next run correlates them with the now-wired
+   `capture.encoder_recovered` / `capture.encoder_recycled` events.
+6. #6 clipping re-fix still OPEN (465x538 announced vs 452x401 captured
+   vs bottom/right-clipped delivered; the 137 px shortfall exceeds
+   title-bar + borders).
+7. The `onEncoderRecovered` monitoring gap is now CLOSED (production
+   override wired, `AppController.cpp:1067-1073`) — remove it from open
+   lists.
+8. The wedged-live host PID 7208 (2026-12-10 evidence, image `8302383`)
+   recovers via the deploy's in-place restart (sanctioned pattern) —
+   PRESERVE its stderr `C:\rwh\diag\host-stderr-8302383.log` + host.log
+   epoch first. The live session (host 7208 wedged-LIVE, client 35614,
+   cua-driver 37106, charmap PIDs incl. 3744) was untouched by this
+   integration.
+
+## HI-BOX-CLOSE-FREEZE-PHASE3 — close-phase freeze PHASE 3: dispatch-layer hardening (hook thread NEVER runs the pipeline) + encoder lifecycle observability — LOCAL / UNMERGED (2026-12-10) — SUPERSEDED by the MERGED record above
 
 **Branch:** `agent/H-FOUND/HI-BOX-CLOSE-FREEZE-PHASE3` (base main
 `83023832482f62890721995847e779dc52a9b34a` — the Phase-2 integration head).
