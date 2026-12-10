@@ -10,7 +10,204 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
-## HI-BOX-DELIVERED-FRAME-GEOMETRY — #6 delivered-frame clipping + #7 cursor-mapping offset: the STREAMED geometry IS the WGC capture region (the WINDOW rect), not the client rect — branch `agent/H-FOUND/HI-BOX-DELIVERED-FRAME-GEOMETRY` (base `09e5567d69f4965cd0ed1412744fca313522ed85` == origin/main pre-branch), PUSHED UNMERGED — awaiting INTEGRATION review + FF merge (2026-12-10)
+## HI-BOX-DELIVERED-FRAME-GEOMETRY — #6 delivered-frame clipping + #7 cursor-mapping offset — INTEGRATION MERGE RECORD: MERGED (FF) @ `26fd00d328b046589ebdc19319a11c6b05e8987d` (2026-12-10)
+
+**MERGED (FF) to main @ `26fd00d328b046589ebdc19319a11c6b05e8987d`**
+(base `09e5567d69f4965cd0ed1412744fca313522ed85` == origin/main pre-branch;
+exactly 3 commits — `92ea71af0b4f4d7d981c0ef0f6e104640c19d8a5`
+(test(core): the streamed-geometry contract seam + #6/#7 tests),
+`f6e6ac2b759d4e28bc55366b3bbeae586dcd5c22` (fix(win32): stream the WINDOW
+rect — the WGC capture region — fixes #6 clipping + #7 input offset, + this
+tree's STATUS entry), `26fd00d328b046589ebdc19319a11c6b05e8987d`
+(docs(status): the PC-suite verification record); true fast-forward,
+merge-base verified before merge (`git merge-base origin/main <branch>` ==
+`09e5567...`); the branch ref
+`agent/H-FOUND/HI-BOX-DELIVERED-FRAME-GEOMETRY` is KEPT. The child entry
+below keeps its historical content; its "PUSHED UNMERGED — awaiting
+INTEGRATION review + FF merge" marker is SUPERSEDED by this record.)
+
+**Independent integration review (INTEGRATOR — every claim re-read against
+the CODE at `26fd00d`, not the child's self-report; diffstat 6 files
++674/-28 matches the packet exactly):**
+
+- **(a) The fix is real + minimal — CONFIRMED.**
+  `win32/windows/Win32WindowSource.cpp` `MakeFullInfo` (`:148-220`): reads
+  `GetWindowRect` (`:175-176`) + `GetClientRect` (`:182`) TOGETHER in ONE
+  window-state update into `core::WindowRects`, and the record geometry
+  comes from `core::streamedGeometry(rects)` (`:192-197`) = the WINDOW rect
+  (`core/stream_geometry.hpp:102-104`). The record — which feeds the
+  announce (`app/window_emitter.cpp:52-54`), the capture request
+  (`core/capture_session_manager.cpp:992` `req.width_px = record.width_px`
+  → `win32/capture/WgcCaptureSource.cpp:981` `surface->max_w`), the frame
+  pool (`WgcCaptureSource.cpp:490-493` `CreateFreeThreaded maxDim`), the
+  encoder declaration (`capture_session_manager.cpp:752`
+  `enc->start(record.width_px, ...)`) and the input-mapping origin
+  (`core/input_router.cpp:59-62` `mapPoint`) — is now the WINDOW rect ==
+  the `CreateForWindow` capture region (`WgcCaptureSource.cpp:435`), so
+  announce == capture-region == pool == delivered-frame == mapping-origin
+  agree BY CONSTRUCTION. **ba1fbbb's crop shape is NOT re-landed:** grep at
+  the merge head for `computeClientCrop` / `computeCapturePoolMax` /
+  `capture_crop` finds ZERO code hits (only the historical revert record in
+  this file); the diff contains no per-frame crop and no anchor rescale —
+  the only "crop" mentions are comments explaining the fix is a consistent
+  geometry, NOT a crop. The pool now EQUALS the capture region, so WGC
+  never clamps (#6 fixed); the size-skip gate (`WgcCaptureSource.cpp:542-547`)
+  stays as a backstop. The encoder receives frames matching its declared
+  geometry (record = window rect = captured full-window frames; the
+  pad-never-crop even-dimension normalization `core/encoder_geometry.hpp`
+  is unchanged and handles odd window rects) — no geometry-mismatch feed,
+  the ba1fbbb wedge mechanism is structurally absent. Minimal: production
+  code = ONE new header (108 lines, mostly contract comments) + ONE hunk in
+  `MakeFullInfo`; `input_router.cpp` (H-INPUT), `win32/capture/` (H-MEDIA),
+  `capture_session_manager.cpp` and all encoder files are UNTOUCHED.
+- **(b) Regression tests sound + non-vacuous — CONFIRMED.**
+  `tests/stream_geometry_test.cpp` (3 cases, #403-#405):
+  `IsTheWindowRectNotTheClientRect` (`:57-68`),
+  `StreamedGeometryCoversTheCaptureRegion` (`:70-83`), and
+  `FramePointMapsToItsOwnScreenPosition` (`:150-210`) which round-trips
+  frame pixels — the non-client delta (7,31), the center, and the (465,437)
+  corner #6 sliced off — through the REAL `InputRouter` + `WindowRegistry`
+  + `toSendInputAbsolute`, mirroring the client's
+  `RemoteInputMapper.clientAreaPoint` formula
+  (`remote-windows-client/Sources/RemoteWindowsCore/Windows/RemoteInputMapper.swift:149-178`).
+  Non-vacuous: the constants are the MEASURED Character Map geometry
+  (window 466x438 vs client 452x401, delta (7,31)), and the round-trip
+  exercises the production routing path. **Independent RED reproduction
+  (INTEGRATOR, scratch worktree at `26fd00d`, seam flipped to the CLIENT
+  rect, then removed):** 3/3 FAILED with the child's verbatim values —
+  `g.x Which is: 107 / kWinX Which is: 100`, `g.width_px Which is: 452 /
+  kWinW Which is: 466`, and round-trip norm offsets (e.g. `11611` vs
+  `11372`, `21258` vs `19375` = the (7,31) delta in normalized space).
+  GREEN post-fix: 3/3 at the branch head and the merge head. Win32
+  `RecordGeometryIsTheWgcCaptureRegion`
+  (`tests/win32_windows_registry_test.cpp:421-449`) asserts the record ==
+  `GetWindowRect` with an `ASSERT_LT` client<window sanity guard
+  (non-vacuous); NOT RUN on macOS (Win32 target) — the PC runner verified
+  it at `f6e6ac2` (#467 PASSED; see the verification section below).
+- **(c) Ownership — ACCEPT-with-note (finding stated explicitly for the
+  record).** The tree table assigns `win32/windows/` → H-WINDOWS and
+  `core/` → H-FOUND; the fix edited `win32/windows/Win32WindowSource.cpp`
+  (an H-WINDOWS path per the table) on an H-FOUND-labeled branch and added
+  `core/stream_geometry.hpp` (H-FOUND — matches the label). FILE-LEVEL
+  ownership wins per the house adjudication rule (the directory table is
+  coarse): `git log --follow` on `Win32WindowSource.cpp` shows the file's
+  recent history is dominated by H-FOUND/dispatch work (`76c9a84` bounded
+  title read — whose merge record at this file's H-FOUND integration
+  EXPLICITLY recorded `win32/windows/Win32WindowSource.cpp (owner:
+  H-FOUND)`, see the RW-H-011-era entry; `1dc8802`, `00fef07`, `6ea4591`),
+  so the branch label matches the file's recorded de-facto owner. Beyond
+  the adjudication: (i) the edit is the ROOT CAUSE itself (the geometry
+  record), deliberate + tested, not an opportunistic drive-by; (ii) no
+  conflict — children run one-at-a-time, no concurrent editor of the path;
+  (iii) the child AVOIDED the genuinely cross-owner paths by fixing the
+  record at its source (`input_router.cpp` H-INPUT and `win32/capture/`
+  H-MEDIA both untouched — diff-verified); (iv) the genuinely cross-owner
+  stale-comment items were recorded as interface-change requests, NOT
+  edited (see below). NOT a FLAG; no AGENTS.md change (house-rule changes
+  are out of integration scope).
+- **(d) Client + protocol untouched — CONFIRMED.**
+  `git diff 09e5567..26fd00d -- remote-windows-client/
+  remote-windows-host/protocol/` is EMPTY (0 bytes); proto sha256
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  re-hashed identical at the merge head. The announced-geometry SEMANTICS
+  change (client rect → window rect) but the wire SCHEMA is unchanged and
+  NO CLIENT CHANGE IS REQUIRED (verified against the client code):
+  `RemoteWindowGeometry.fromRecord` scales the announced w/h by DPI for
+  window placement (the client window now mirrors the FULL-window display
+  size — consistent with the full-window frame, which the renderer
+  aspect-fits); `RemoteInputMapper.clientAreaPoint` inverse-maps through
+  the DELIVERED FRAME (`frameSize` + `contentFit`), NOT the announced
+  geometry, so the mapping is frame-relative and consistent with the
+  window-rect frame; `RemoteWindowResizeController` derives the requested
+  size from the LOCAL content size + DPI
+  (`RemoteWindowGeometry.remotePixelSize`), not the announced w/h. The
+  stale "client-area" comments (`protocol/remote_windows.proto:262`,
+  `core/input_router.cpp:50-52`, `app/window_emitter.cpp`,
+  `core/capture_source.hpp:76`, client-tree comments) are recorded as
+  interface-change requests for their owners — no functional impact.
+- **(e) Phase 1-4 invariants preserved — CONFIRMED.** The diff touches
+  exactly 6 files (stream_geometry.hpp NEW, Win32WindowSource.cpp, 2 test
+  files, tests/CMakeLists.txt, docs/STATUS.md): the wedge cure (bounded
+  title read, scanner liveness, the Phase 1-4 hook-thread work), the P0
+  leak fix (encoder exhaustion bound), the encoder feed geometry, and the
+  teardown chain are all BYTE-UNCHANGED — no capture_session_manager /
+  WgcCaptureSource / encoder / input_router edit exists in the diff. The
+  only production behavior change is the geometry the window record
+  carries. No new dependencies.
+- **(f) STATUS.md current in the same change — CONFIRMED.** The child
+  entry is in the FIX commit `f6e6ac2` (+232 lines): symptom / measured
+  geometry table / root cause (file:line) / why ba1fbbb was reverted / fix
+  / regression tests (RED verbatim + GREEN) / verification / the
+  post-deploy note (P0 leak CURED_UNDER_LOAD on `09e5567`; the confounded
+  re-verification found the real defects — #5 close_refused, #7 cursor
+  (SHARED with this fix), #9 Notepad windowless, #11 1-of-3 streams as
+  SEPARATE follow-ups) / interface-change requests / follow-ups.
+  `26fd00d` adds the PC-suite verification detail (docs-only). SHA-citation
+  sweep on the added doc lines: every 37-40-hex token resolves
+  (`git rev-parse --verify <sha>^{commit}`); secrets scan: clean.
+
+**Ownership adjudication note (house rule):** the directory table assigns
+`win32/windows/` → H-WINDOWS, but the file-level history + the prior
+integration's explicit `(owner: H-FOUND)` record for this exact file make
+H-FOUND the de-facto owner; the INTEGRATOR adjudicates from
+`git log --follow` and records the verdict here (ACCEPT-with-note — see
+claim (c)). AGENTS.md was NOT edited.
+
+**Verification (INTEGRATOR — clean rebuilds at the exact SHAs, build dir
+wiped, fresh configure + full build):**
+
+- **Mac ctest at the BRANCH HEAD `26fd00d` (clean rebuild):**
+  **100% tests passed out of 446**, exit 0 (20.97 s) — baseline 443 + the
+  3 new `stream_geometry_test` cases (#403-#405, all GREEN). Win32 app
+  targets NOT RUN on macOS (AGENTS.md — the Windows runner is their compile
+  gate; it rebuilt `Win32WindowSource.cpp.obj` at `f6e6ac2`).
+- **Mac ctest at the POST-MERGE HEAD (main @ `26fd00d`, tree identical to
+  the branch head — `git diff <branch>..main` empty):** **100% tests passed
+  out of 446** (21.31 s).
+- **Mac ctest at the RECORD COMMIT (this commit — docs-only diff, suite
+  binaries identical to the verified post-merge head):** re-run AFTER
+  committing as the integration gate; the result is quoted in the
+  integration report (this file cannot self-cite its own post-commit run).
+- **PC suite: NOT re-run at this integration** (per the integration
+  packet). The fix child verified the Windows runner at the last CODE
+  commit `f6e6ac2` — `RWH ctest_exit=0`, `RWH status=tests_ok`,
+  **100% tests passed out of 508** (502 passed + the 6 expected
+  desktop-dependent session-0 skips; #353 load-flake PASSED first try;
+  #467 `RecordGeometryIsTheWgcCaptureRegion` + #474
+  `ProgrammaticResizeUpdatesRegistryGeometry` PASSED). `26fd00d` + this
+  record + the record commit are docs-only, so the runner verification at
+  the last code commit covers the branch (house rule); the deploy child
+  re-verifies at the merged head if needed.
+
+**Follow-ups (recorded):**
+
+- (1) **LIVE E2E GATE (separate child):** confirm in production that #6 is
+  resolved (the delivered frame is the FULL window — no right/bottom slice;
+  the Character Map bottom controls visible) and #7 is resolved (clicks map
+  to the correct remote point — a background click selects a glyph). This
+  is the deciding experiment for the merged fix; unit-green + runner-green
+  is not validated until the live run proves it.
+- (2) **#5 / #9 / #11:** separate defects from the confounded re-verification
+  (close_refused, Notepad windowless launch, 1-of-3 streams) — separate
+  fix tasks, NOT addressed here.
+- (3) **RemoteWindowResizeController border-sized resize (client tree,
+  C-WINDOWS):** under the window-rect frame, the requested client size
+  derives from the local content size (= the window display size) — a
+  border-sized inaccuracy in the secondary resize flow.
+- (4) **Interface-change requests (recorded in the child entry, NOT
+  edited):** stale "client-area" comments in `protocol/remote_windows.proto`
+  WindowAnnounce (CONTRACT), `core/input_router.cpp:50-52` mapPoint comment
+  (H-INPUT), `app/window_emitter.cpp` buildAnnounce comment,
+  `core/capture_source.hpp:76` (H-MEDIA), client-tree comments
+  (C-WINDOWS/C-CONTRACT). No wire change; the client works unchanged.
+
+**Live state:** untouched — this integration issued NO remote commands; the
+live host PID 66732, paired client 35614, cua-driver 37106, the test apps
+(charmap 83652, Notepad 99336, Calculator 119156) and the strays (Notepad
+34084 + 9 charmap PIDs) were not touched or restarted. The PC checkout
+`C:/rwh/pc-coherence` is left at the branch head `26fd00d` (not moved).
+
+## HI-BOX-DELIVERED-FRAME-GEOMETRY — #6 delivered-frame clipping + #7 cursor-mapping offset: the STREAMED geometry IS the WGC capture region (the WINDOW rect), not the client rect — branch `agent/H-FOUND/HI-BOX-DELIVERED-FRAME-GEOMETRY` (base `09e5567d69f4965cd0ed1412744fca313522ed85` == origin/main pre-branch), PUSHED UNMERGED — awaiting INTEGRATION review + FF merge (2026-12-10) [SUPERSEDED by the merge record above — MERGED @ 26fd00d]
 
 **Status: FIX child — branch pushed UNMERGED.** Two commits on the branch:
 `92ea71a` (test(core): the RED contract seam + tests) and the fix commit
