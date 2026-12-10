@@ -102,6 +102,66 @@ regressions). Win32 app targets do NOT compile on macOS — NOT RUN (house
 rule); the PC runner build + unit-tests at the branch head are cited in the
 task report.
 
+**Work item 2 — client-side teardown-notification gap (second commit, same
+branch):** the confirmed live defect — after `encoder_recycle_exhausted` the
+HOST tears the stream down (streams 1→0 via the 89b3c85 `sharedWindowIds()`
+ENDED filter, verified live), but the CLIENT's frozen video window persisted
+2+ minutes showing "Connection: Paired" / "Video channel: Open" / row
+"Started" — host.log had NO session-end/stream-unregistered/notify event, so
+the client never learned the stream died.
+
+*Trace + judgment (recorded):* the only client-visible window/stream
+lifecycle channel is the signaling `window_remove`. The media channel has no
+stream-unregistered control message, and `StreamStatus` is REPLY-only to
+`frame_rate_request` (no push on stream end). The wire ALREADY defines
+`WindowRemovalReason::SHARE_STOPPED = 4` (`core/protocol_types.hpp:46`, name
+"share_stopped" `protocol_types.cpp:45`) and the client ALREADY handles it
+(`AppController.swift handleWindowRemove` → `teardownPresentation` is
+REASON-AGNOSTIC + idempotent) — but the reason was defined-never-emitted. The
+fix is therefore host-side EMISSION only: **NO new wire surface, NO CONTRACT
+version bump, NO client change, NO test-vector/pinned-snapshot sync.**
+
+*Fix:*
+- `core/capture_session_manager.{hpp,cpp}`: `exhaustEncoder()` now queues the
+  terminally-ended window in a new mutex-guarded `terminated_windows` set; new
+  public `drainTerminatedWindows()` returns AND clears it (notify exactly once
+  per termination) — the `sharedWindowIds()` precedent (the manager exposes
+  session state; the app layer acts on it).
+- `app/AppController.cpp` `ProductionWindowSink`: new `drainTerminatedStreams()`
+  (drained from `handleNotifications` — the window-source thread's ~2 s
+  scan/event cadence) emits `window_remove`/`share_stopped` per window through
+  the emitter's canonical Remove path (synthesized Remove notification →
+  `onNotification` → announced_ check/erase → `buildRemove` →
+  `broadcastToPaired`) + a structured `capture.stream_end_notified` INFO line.
+
+*Thread-safety / lifetime rationale (why the handoff):* the exhaustion signal
+originates on the capture WORKER thread, but `capture_mgr` is destroyed LAST
+(scope teardown, reverse construction order) — AFTER the signaling emitter +
+handler. Emitting `window_remove` directly from the worker callback would be a
+shutdown use-after-free; the drain runs on the WINDOW-SOURCE thread — the only
+thread guaranteed stopped (`window_source.stop()`) BEFORE the emitter is
+destroyed — so the emission can never outlive the emitter. During a real
+shutdown the client instead learns of the end via the signaling connection
+close (`server.stop()`), so skipping a queued notify then is correct.
+
+*Ownership:* `core/capture_session_manager.*` = H-FOUND (AGENTS.md directory
+table); the `app/AppController.cpp` drain only FEEDS the existing RW-H-017
+(H-WINDOWS) emitter, which is unchanged — this child adopts the app-layer role
+for the drain. No `win32/`, `network/`, protocol, or client-tree paths touched.
+
+*TDD (real RED→GREEN, portable — unlike work item 1's Win32-only Part A):*
+extended the existing `EncoderStallExhaustedStreamLeavesRegistry` (drives a
+never-recovering `StalledEncoderFactory` to exhaustion). RED (before the
+`exhaustEncoder` population), verbatim:
+`capture_pipeline_test.cpp:2629: Failure — Expected: (std::find(ended.begin(),
+ended.end(), "stall-registry-1")) != (ended.end()) … encoder_recycle_exhausted
+must queue the window for client notification (drainTerminatedWindows) so the
+dead video window is torn down` → `[ FAILED ] … (1016 ms)`, `0% tests passed,
+1 tests failed out of 1`. GREEN (after): full portable suite **429/429 passed,
+exit 0** (27.31 s). The app-layer drain/emit (`AppController.cpp`) is WIN32-only
+(NOT RUN on macOS — house rule); its compile gate is the PC runner build at the
+branch head, cited in the task report.
+
 ## HI-BOX-ENCODER-FEED-FIX — P0 video-wedge: dead-stream teardown after encoder_recycle_exhausted + stall observability — MERGED (FF) @ 89b3c8573c840e51d62df88e337d6d203f4cf8e3 (2026-12-10)
 
 **MERGED (FF) to main @ `89b3c8573c840e51d62df88e337d6d203f4cf8e3`**

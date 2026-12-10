@@ -363,7 +363,40 @@ class ProductionWindowSink : public win32::WindowSourceSink {
 
   void handleNotifications(const std::vector<core::RegistryNotification>& ns) {
     syncLaunchSessions();
+    drainTerminatedStreams();
     for (const core::RegistryNotification& n : ns) processNotification(n);
+  }
+
+  // HI-BOX-MFT-STALL-FIX (work item 2): drain TERMINALLY ended capture
+  // sessions (encoder_recycle_exhausted) and notify paired clients so
+  // the dead video window is torn down. Runs on the window-source
+  // thread — the ONLY thread guaranteed stopped (window_source.stop())
+  // before the signaling emitter is destroyed by scope teardown. The
+  // exhaustion signal originates on the capture WORKER thread (destroyed
+  // LAST), so emitting window_remove directly from there would be a
+  // shutdown use-after-free; the manager queues the window instead
+  // (drainTerminatedWindows) and THIS thread drains it. Reuses the
+  // emitter's canonical Remove path (announced_ check + erase +
+  // buildRemove + broadcastToPaired) via a synthesized Remove
+  // notification — the window is still registry-tracked (no natural
+  // Remove fires for it) and the client's handleWindowRemove is
+  // reason-agnostic, so reason=share_stopped tears down the frozen
+  // window. No new wire surface; no client change.
+  void drainTerminatedStreams() {
+    if (!emitter || !capture_mgr) return;
+    for (const std::string& wid : capture_mgr->drainTerminatedWindows()) {
+      core::RegistryNotification n;
+      n.kind = core::RegistryNotificationKind::Remove;
+      n.window_id = wid;
+      n.remove_reason = "share_stopped";
+      // A Remove is never a first announce, so onNotification returns
+      // false; the window_remove broadcast fires for an announced window.
+      emitter->onNotification(n);
+      if (log) {
+        log->write(app::LogLevel::Info, "capture.stream_end_notified",
+                   {{"window", wid}, {"reason", "share_stopped"}});
+      }
+    }
   }
 
   // One registry notification through the full app pipeline: capture

@@ -300,6 +300,18 @@ class CaptureSessionManager : public IFrameConsumer {
   // fresh session; the leaked one stays unreachable).
   size_t leakedSessionCount() const;
 
+  // HI-BOX-MFT-STALL-FIX (work item 2): windows whose capture session
+  // TERMINALLY ended (encoder_recycle_exhausted) and whose client
+  // teardown notification has NOT been sent yet. Returns AND CLEARS the
+  // set (the client is notified exactly once per termination). The app
+  // layer drains this on the window-source thread (the only thread
+  // guaranteed stopped before the signaling emitter is destroyed) and
+  // emits window_remove/share_stopped for each window, so the client
+  // tears down the dead video window. Thread-safe: the writer is the
+  // session worker (exhaustEncoder); the drainer is the window-source
+  // thread.
+  std::vector<std::string> drainTerminatedWindows();
+
   // -------------------------------------------------- IFrameConsumer
   void onCapturedFrame(const CapturedFrame& frame) override;
   void onSourceError(const std::string& window_id, CaptureError error) override;

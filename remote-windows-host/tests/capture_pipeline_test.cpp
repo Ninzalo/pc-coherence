@@ -2616,6 +2616,24 @@ TEST(CapturePipeline, EncoderStallExhaustedStreamLeavesRegistry) {
          "instead of persisting with frozen counters (HI-BOX-ENCODER-"
          "FEED-FIX teardown)";
 
+  // HI-BOX-MFT-STALL-FIX (work item 2): the terminal exhaustion is also
+  // QUEUED FOR CLIENT NOTIFICATION. The app layer (ProductionWindowSink,
+  // window-source thread) drains this and emits window_remove/share_
+  // stopped, so the client tears down the dead video window (the
+  // confirmed live gap: after exhaustion the client's frozen window
+  // persisted with "Video channel: Open" — no session-end event was
+  // ever sent). Drain is destructive: notified exactly once per
+  // termination.
+  auto ended = mgr.drainTerminatedWindows();
+  EXPECT_NE(std::find(ended.begin(), ended.end(), "stall-registry-1"),
+            ended.end())
+      << "encoder_recycle_exhausted must queue the window for client "
+         "notification (drainTerminatedWindows) so the dead video window "
+         "is torn down (HI-BOX-MFT-STALL-FIX work item 2)";
+  EXPECT_TRUE(mgr.drainTerminatedWindows().empty())
+      << "drainTerminatedWindows must be destructive (notify once per "
+         "termination)";
+
   // The Ended session is still fully releasable (its worker was joined
   // by unshareWindow — no leak, no std::terminate on the joinable thread).
   EXPECT_EQ(mgr.unshareWindow("stall-registry-1"), core::CaptureError::None);

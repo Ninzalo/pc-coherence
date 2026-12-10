@@ -178,6 +178,16 @@ struct CaptureSessionManager::Impl {
   // Bounded accounting: one entry per wedge event; the session is
   // unreachable afterwards (a later share starts a fresh one).
   std::vector<std::unique_ptr<Session>>* leaked_sessions = nullptr;
+  // HI-BOX-MFT-STALL-FIX (work item 2): windows whose session TERMINALLY
+  // ended (encoder_recycle_exhausted) and whose client teardown
+  // notification has not been drained yet. Written by the session worker
+  // (exhaustEncoder); drained by the app layer on the window-source
+  // thread (drainTerminatedWindows), which emits window_remove/share_
+  // stopped so the client tears down the dead video window. Locked
+  // separately from mu (the drainer runs on a different thread than the
+  // session worker; no lock-order coupling with mu/teardown_mu).
+  std::mutex terminated_mu;
+  std::vector<std::string> terminated_windows;
 };
 
 // ------------------------------------------------------------- lifecycle
@@ -405,6 +415,18 @@ size_t CaptureSessionManager::runningSurfaceCount() const {
 size_t CaptureSessionManager::leakedSessionCount() const {
   std::lock_guard<std::mutex> mu(impl_->mu);
   return impl_->leaked_sessions ? impl_->leaked_sessions->size() : 0;
+}
+
+std::vector<std::string> CaptureSessionManager::drainTerminatedWindows() {
+  // HI-BOX-MFT-STALL-FIX (work item 2): destructive drain — the client
+  // is notified exactly once per terminal session end. The app layer
+  // (ProductionWindowSink, window-source thread) emits window_remove/
+  // share_stopped for each window returned here.
+  std::lock_guard<std::mutex> mu(impl_->terminated_mu);
+  std::vector<std::string> out(impl_->terminated_windows.begin(),
+                               impl_->terminated_windows.end());
+  impl_->terminated_windows.clear();
+  return out;
 }
 
 // ------------------------------------------------------------- app layer
@@ -1414,6 +1436,18 @@ void CaptureSessionManager::exhaustEncoder(Session& s) {
   s.gate.discard();
   if (s.encoder) s.encoder->stop();
   noteEncoderError(s.window_id, "encoder_recycle_exhausted");
+  // HI-BOX-MFT-STALL-FIX (work item 2): queue this TERMINALLY ended
+  // window for client notification. The app layer (ProductionWindowSink,
+  // window-source thread) drains this and emits window_remove/share_
+  // stopped so the client tears down the dead video window. Without it
+  // the client's frozen window persisted with "Video channel: Open" (the
+  // confirmed live gap: no session-end event was sent after exhaustion).
+  // The session stays in the map (Ended) for the registry recreate path;
+  // this is a client-visible notification handoff, not a session removal.
+  {
+    std::lock_guard<std::mutex> mu(impl_->terminated_mu);
+    impl_->terminated_windows.push_back(s.window_id);
+  }
 }
 
 // ------------------------------------------------------- encoded bookkeep
