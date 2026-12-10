@@ -140,18 +140,27 @@ struct CaptureManagerConfig {
   // (10 s) — a healthy encoder always emits inside a window at the
   // production cadence (V4 idle pump, V5 sync feed).
   uint32_t encoder_stall_watchdog_ms = 10000;
-  // Recycle-loop bound: each watchdog recycle leaks one COM set under
-  // the bounded-leak model (a used MFT can never be safely released
+  // Recycle-loop bound: each recycle leaks one COM set under the
+  // bounded-leak model (a used MFT can never be safely released
   // again — SEH 0xc0000005 measured 2026-12-01), and each recycle is
   // exactly the churn that feeds the scanner wedge. The session is
   // ended with an encoder_recycle_exhausted error instead of leaking
-  // forever when EITHER bound trips: `encoder_recycle_max` watchdog
-  // recycles inside `encoder_recycle_window_ms` (the fast-cadence
-  // leak-rate bound), OR `encoder_recycle_max` CONSECUTIVE recycles
+  // forever when EITHER bound trips: `encoder_recycle_max` recycles
+  // inside `encoder_recycle_window_ms` (the fast-cadence leak-rate
+  // bound), OR `encoder_recycle_max` CONSECUTIVE recycles
   // that did NOT restore delivery (HI-BOX-REVERT6-AND-LIVELOCK: the
   // window bound alone is UNREACHABLE at the production cadence — a
   // ~30 s drainLocked per recycle makes 3 recycles span > the window,
   // so exhaustion never fired and the session zombified).
+  // HI-BOX-HOST-MEM-LEAK (P0): the WINDOW bound counts recycles from
+  // EVERY trigger — watchdog (checkEncoderStall) AND the
+  // keyframe_pending path (client/gap-driven recycles). Pre-fix the
+  // keyframe path bypassed the bound entirely: the 2026-12-10 live
+  // sweep's self-sustaining gap-episode loop recycled ~25x/min
+  // FOREVER (measured 2.27 GB/min private-commit growth, ~93 MB +
+  // ~14 threads per leaked MFT generation). The consecutive-UNRECOVERED
+  // bound stays watchdog-only (keyframe recycles on a healthy stream
+  // recover immediately — the window bound is the leak-rate bound).
   uint32_t encoder_recycle_max = 3;
   uint32_t encoder_recycle_window_ms = 60000;
   // HI-BOX-WEDGE-ENCODER-FIX (#1) teardown bound: the manager worker

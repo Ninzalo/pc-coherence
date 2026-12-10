@@ -85,7 +85,12 @@ struct CaptureSessionManager::Session {
   std::atomic<bool> stall_reported{false};
   uint64_t last_feed_us = 0;
   uint64_t last_stall_fire_us = 0;
-  std::vector<uint64_t> stall_recycles;  // watchdog-recycle timestamps
+  // HI-BOX-HOST-MEM-LEAK: recycle timestamps for the SHARED sliding-window
+  // exhaustion bound — pushed by BOTH checkEncoderStall (watchdog) and the
+  // keyframe_pending handler (client/gap-driven recycles). Every recycle
+  // leaks one MFT COM set regardless of trigger, so the leak-rate bound
+  // must count all of them.
+  std::vector<uint64_t> stall_recycles;
   // HI-BOX-REVERT6-AND-LIVELOCK: consecutive watchdog recycles that did
   // NOT restore delivery (the sliding window above is UNREACHABLE at the
   // production cadence — a ~30 s drainLocked per recycle makes 3
@@ -845,13 +850,47 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
         // joinAndRelease stops the encoder right after the join).
         if (s->keyframe_pending.exchange(false) && !s->stop_worker.load()) {
           if (s->encoder) {
+            // HI-BOX-HOST-MEM-LEAK (P0): keyframe-driven recycles ride
+            // the SAME sliding-window exhaustion bound as the watchdog's.
+            // Every recycle leaks one MFT COM set under the bounded-leak
+            // model (stop() never releases a used MFT — the 2026-12-01
+            // caller-driven-release fault), so an UNBOUNDED recycle source
+            // IS an unbounded leak. Measured 2026-12-10 (live sweep, host
+            // PID 8772): a self-sustaining gap-episode loop (MediaServer
+            // push-loop keyframe hook -> requestKeyframe -> full recycle ->
+            // fresh generation -> the drop-obsolete slot re-arms the
+            // episode) recycled ~25x/min FOREVER, each generation leaking
+            // ~93 MB + ~14 threads (private commit 111 GB and climbing at
+            // 2.27 GB/min). The exhaustion accounting existed ONLY in
+            // checkEncoderStall — this path (the client/gap-driven entry
+            // point) bypassed it. Count toward the SHARED window (the
+            // leak-rate bound: every recycle leaks a COM set regardless of
+            // trigger); EXHAUST when the bound trips (exhaustEncoder — the
+            // established end-of-leak backstop, same as the watchdog).
+            // WORKER-THREAD ONLY (stall_recycles is worker-thread-local,
+            // same invariant as checkEncoderStall's accounting).
+            const uint64_t kf_now = monotonicUs();
+            const uint64_t kf_window_us = static_cast<uint64_t>(
+                                              impl_->config.encoder_recycle_window_ms) *
+                                          1000;
+            while (!s->stall_recycles.empty() &&
+                   kf_now - s->stall_recycles.front() > kf_window_us) {
+              s->stall_recycles.erase(s->stall_recycles.begin());
+            }
+            if (s->stall_recycles.size() >=
+                impl_->config.encoder_recycle_max) {
+              exhaustEncoder(*s);
+              break;
+            }
+            s->stall_recycles.push_back(kf_now);
             s->encoder->requestKeyframe();
             // HI-BOX-MFT-STALL-FIX (Part 2): requestKeyframe == full
             // recycle (fresh encoder generation) — reset the watchdog
             // feed/output accounting so the fresh generation gets its
             // fair window from its first feed instead of being judged
             // against the stale generation's state (see
-            // resetStallAccountingForRecycle).
+            // resetStallAccountingForRecycle). The EXHAUSTION accounting
+            // (stall_recycles, pushed above) is deliberately NOT reset.
             resetStallAccountingForRecycle(*s);
           }
         }

@@ -2468,6 +2468,86 @@ TEST(CapturePipeline, EncoderStallRecycleBoundEndsStream) {
   EXPECT_EQ(mgr.leakedSessionCount(), 0u);
 }
 
+// HI-BOX-HOST-MEM-LEAK (P0): KEYFRAME-DRIVEN recycles must ride the SAME
+// exhaustion bound as the watchdog's. Every recycle leaks one MFT COM set
+// under the bounded-leak model (stop() never releases a used MFT — the
+// 2026-12-01 caller-driven-release fault), so an unbounded recycle source
+// IS an unbounded leak. MEASURED 2026-12-10 (live sweep, host PID 8772):
+// a self-sustaining gap-episode loop (MediaServer push-loop keyframe hook
+// -> CaptureSessionManager::requestKeyframe -> worker -> full recycle ->
+// fresh generation -> the drop-obsolete slot re-arms the episode) recycled
+// ~25x/min FOREVER — each generation leaking ~93 MB + ~14 threads
+// (private commit 111 GB and climbing at 2.27 GB/min; delivered_fps
+// 46 -> 0.5; obsolete_drops ~30/s). The exhaustion accounting
+// (stall_recycles window / unrecovered streak) existed ONLY in
+// checkEncoderStall — the keyframe_pending path bypassed it entirely
+// (ZERO encoder_recycle_exhausted events across the whole sweep). This
+// test drives the EXACT production entry point (requestKeyframe — the
+// same call the media gap hook makes) repeatedly: the session must END
+// with encoder_recycle_exhausted after at most encoder_recycle_max
+// keyframe recycles instead of recycling forever. Pre-fix: requestKeyframe
+// is unbounded — the session stays Running and the bound never trips
+// (RED: the exhaustion wait times out). Post-fix: the sliding-window
+// bound trips -> exhaustEncoder -> Ended + bounded recycles (GREEN).
+TEST(CapturePipeline, KeyframeDrivenRecycleBoundEndsStream) {
+  FakeSource source;
+  FakeEncoderFactory factory;
+  EncodedSink sink;
+  core::CaptureManagerConfig config;
+  config.encoder_recycle_max = 2;
+  config.encoder_recycle_window_ms = 5000;  // the drive loop fits inside
+  core::CaptureSessionManager mgr(source, factory, sink, config);
+
+  core::WindowRecord rec;
+  rec.window_id = "kf-exhaust-1";
+  rec.hwnd = "0xSE";
+  rec.pid = 4245;
+  rec.width_px = 640;
+  rec.height_px = 480;
+  rec.dpi_scale_percent = 100;
+  rec.minimized = false;
+  rec.visible = true;
+  rec.surface_kind = core::WindowSurfaceKind::IndependentTopLevel;
+  rec.app_session_id = "sess";
+  ASSERT_EQ(mgr.shareWindow(rec), core::CaptureError::None);
+  ASSERT_TRUE(waitFor([&] {
+    return mgr.stateOf("kf-exhaust-1") == core::CaptureSessionState::Running;
+  }));
+  // The encoder's requestKeyframe counter includes the START IDR request
+  // (the direct call at session start); the bound counts only the
+  // DEFERRED (keyframe_pending -> worker) recycles — measure against
+  // this baseline (same convention as EncoderStallRecycleBoundEndsStream).
+  const int base_requests = factory.current("kf-exhaust-1")->keyframe_requests.load();
+
+  // Drive the EXACT production entry point the media gap hook calls,
+  // spaced so the worker processes each request (the live loop's
+  // episode cadence: gap -> hook -> request -> recycle -> IDR -> gap).
+  const auto drive_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+  while (std::chrono::steady_clock::now() < drive_deadline &&
+         !sink.hasError("kf-exhaust-1", "encoder_recycle_exhausted")) {
+    mgr.requestKeyframe("kf-exhaust-1");
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  ASSERT_TRUE(
+      waitFor([&] {
+        return sink.hasError("kf-exhaust-1", "encoder_recycle_exhausted");
+      }, 3000))
+      << "keyframe-driven recycles must ride the SAME exhaustion bound as "
+         "the watchdog's: after encoder_recycle_max recycles in the window "
+         "the session must END instead of leaking one MFT COM set per "
+         "recycle forever (HI-BOX-HOST-MEM-LEAK — measured ~25 recycles/min "
+         "= 2.27 GB/min on the 2026-12-10 live sweep)";
+  EXPECT_EQ(mgr.stateOf("kf-exhaust-1"), core::CaptureSessionState::Ended);
+  // BOUNDED: at most encoder_recycle_max (2) keyframe-driven recycles
+  // beyond the start IDR — the live storm did ~25/min FOREVER.
+  EXPECT_LE(factory.current("kf-exhaust-1")->keyframe_requests.load(),
+            base_requests + 2);
+  // The ended session is released normally (no leak of the entry).
+  EXPECT_EQ(mgr.unshareWindow("kf-exhaust-1"), core::CaptureError::None);
+  EXPECT_EQ(mgr.leakedSessionCount(), 0u);
+}
+
 // HI-BOX-REVERT6-AND-LIVELOCK: the recycle bound must be REACHABLE at
 // the PRODUCTION recycle cadence. PROOF (2026-12-09 diagnosis of the
 // deployed 7834dce image): every recycle blocks the worker ~30 s in

@@ -10,6 +10,126 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
+## HI-BOX-HOST-MEM-LEAK — P0 Windows Host memory leak: keyframe-driven encoder recycles bypassed the exhaustion bound -> unbounded MFT COM-set leak under sustained streaming — LOCAL / UNMERGED (branch `agent/H-FOUND/HI-BOX-HOST-MEM-LEAK`, base `bc4b391`)
+
+**Symptom (measured LIVE on the degraded evidence host PID 8772, image
+`bc4b391`, 2026-12-10 ~13:20-13:30Z — read-only sampling, no debugger):**
+private commit **111.5 GB and climbing at 2.27 GB/min** on a 64 GB machine
+(sweep report caught it at 75.4 GB; it kept growing after the sweep ended),
+**18,523 threads** (+352/min), 57,170 handles (+1,078/min). The media
+pipeline collapsed with it: `delivered_fps` 46 -> 0.0-1.5, `obsolete_drops`
+~30/s sustained (92,747 -> 94,697 in one 65 s window), `frames_stored`
+~0.9 fps vs the 42 fps target. The scanner-wedge cure HELD (0 epoch ERRORs,
+`scanner_liveness dropped=0`, no crash) — this is a SEPARATE defect.
+
+**Localization (allocation/free trace, code + live evidence):**
+
+1. **The leaked allocation:** every encoder recycle destroys one MFT
+   generation. `MfH264Encoder::stop()` sets `wedged_leaked_ = true` on BOTH
+   branches (`win32/video/h264_encoder_mf.cpp:739` — the clean EOS+drain
+   branch included: releasing a caller-driven used MFT faults the host,
+   SEH 0xc0000005 measured 2026-12-01), so the whole COM set + everything
+   the MFT holds (lookahead input samples, internal state, worker threads)
+   is NEVER freed. This is the DOCUMENTED bounded-leak model
+   (`app/PacedMfH264Encoder.hpp` header): bounded ONLY by the recycle
+   count.
+2. **The unbounded recycle source:** `capture.encoder_recycled` fired
+   **25x/min CONTINUOUSLY** (measured over a 60 s window: 25 recycles;
+   1,096 total across the run) — while `encoder_stalled` /
+   `encoder_recycle_exhausted` events were **ZERO** in the last 30 min.
+   The exhaustion accounting (`stall_recycles` sliding window +
+   `unrecovered_recycles`, `encoder_recycle_max=3` per 60 s) existed ONLY
+   in `checkEncoderStall` (the watchdog). The **keyframe_pending path** —
+   the worker-loop handler for client/gap-driven `requestKeyframe()` calls
+   (`core/capture_session_manager.cpp`, worker loop) — called
+   `encoder->requestKeyframe()` (== full recycle on the paced wrapper)
+   with NO bound and NO cooldown. A client keyframe request is also the
+   MediaServer gap-resync hook (`network/media_server.cpp` push loop,
+   `keyframe_hook_`), so a self-sustaining loop is possible.
+3. **The self-sustaining loop (why it never stops):** each recycle's fresh
+   generation emits its stream-start IDR, the push loop sends it
+   (`keyframes_sent` tracked recycles ~1:1 — 2,018 -> 2,041 in 65 s), and
+   the drop-obsolete store slot then holds a frame that reads as a gap
+   relative to `last_sent` (stale from the recycled generation's EOS-flush
+   burst / pacer-dropped sequence), which RE-ARMS the gap episode ->
+   keyframe hook -> recycle again. The loop ran at ~2.4 s/cycle for the
+   whole hour.
+4. **Per-generation cost (measured):** 2.267 GB/min / 25 recycles/min =
+   **~93 MB per leaked MFT generation**, +14 threads, +43 handles per
+   generation. (The software MFT's lookahead holds ~18-23 input NV12
+   samples + internal encoder state + threads; at the streamed geometry
+   that sums to ~93 MB.)
+
+**Root cause:** the bounded-leak model tolerates one leaked MFT COM set per
+bounded recycle sequence — but the keyframe-driven recycle path (client
+gap-resync hook -> `CaptureSessionManager::requestKeyframe` -> worker ->
+full recycle) BYPASSED the session's exhaustion bound entirely, so a
+self-sustaining gap-episode loop recycled ~25x/min forever and the "bounded"
+leak became unbounded (111 GB+ in ~1 h, paging, pipeline collapse).
+
+**Fix (this branch):** the worker-loop keyframe_pending handler now rides
+the SAME sliding-window exhaustion bound as the watchdog: every keyframe-
+driven recycle pushes its timestamp into the shared `stall_recycles`
+window; when `encoder_recycle_max` recycles fit `encoder_recycle_window_ms`
+the session ENDS via the established `exhaustEncoder` backstop
+(`encoder_recycle_exhausted` + Ended + client notification). Leak is
+bounded per session lifecycle: at most `encoder_recycle_max` (+1 final
+stop) COM sets instead of unbounded. The consecutive-UNRECOVERED bound
+stays watchdog-only (keyframe recycles on a healthy stream recover
+immediately). Files: `core/capture_session_manager.cpp` (worker loop +
+field comment), `core/capture_session_manager.hpp` (config comment).
+Ownership: `core/` = H-FOUND (this agent, per the AGENTS.md table).
+
+**Regression test (TDD, RED-first):**
+`CapturePipeline.KeyframeDrivenRecycleBoundEndsStream`
+(`tests/capture_pipeline_test.cpp`) — drives the EXACT production entry
+point (`mgr.requestKeyframe`, the same call the media gap hook makes)
+repeatedly and asserts the session ends with `encoder_recycle_exhausted`
+after at most `encoder_recycle_max` keyframe recycles. RED evidence:
+pre-fix the test FAILED (6,041 ms — the exhaustion wait timed out; the
+session recycled unbounded, exactly the live behavior). GREEN: 428 ms,
+full `capture_pipeline_test` 54/54.
+
+**Verification:**
+- Mac ctest @ branch head: **443/443** (baseline 442 + 1 new; the fix is
+  portable core — the Win32 MFT backend itself is NOT RUN on macOS per
+  AGENTS.md).
+- PC runner full suite at head: SEE FOLLOW-UP (the fix child runs it
+  before handoff; baseline 503 + 1 new, 6 desktop-dependent skips
+  expected, #353 known load-flake rerun rule).
+
+**Interface-change request (H-NET, `network/media_server.cpp` — NOT edited
+here per the single-writer rule):** the gap-episode logic requests a
+resync keyframe for ANY `frame_seq != last_sent + 1` non-keyframe,
+including frames OLDER than `last_sent` (stale in the drop-obsolete slot).
+A stale older frame needs NO resync (the decoder already has newer
+frames); requesting one re-arms the episode after every recycle and is the
+loop's self-sustaining trigger. Recommended minimal change: drop stale
+frames (`frame_seq < last_sent`) silently; request a resync keyframe only
+for FORWARD gaps (`frame_seq > last_sent + 1`). This fix would HEAL the
+stream (stay Running through episodes) instead of bounding the leak by
+ending the session; the bound in this branch is the P0 leak backstop.
+
+**Residual risk (documented, not fixed here):** the dead-MFT re-establish
+inside `PacedMfH264Encoder::encodeFrame` (MEError -> recycle) and the
+async-envelope per-batch recycle are also recycle sources; the envelope
+path is by design (hardware MFT, documented one-COM-set-per-batch), and
+the MEError path did NOT fire during the sweep (0 `encoded_error` events
+in 30 min) — but it remains unbounded in principle. The shared-window
+bound now at least caps the keyframe/watchdog paths.
+
+**Verification-sweep results confounded by this leak (for the next gate
+child):** #5/#9/#11 need a healthy-host re-run (the host was leaking and
+the pipeline collapsed mid-sweep); #13 needs screen-level menu-bar
+automation (not exercisable through the degraded host); #12 add->save was
+not exercised. The scanner-wedge results (0 epoch ERRORs, dropped=0, no
+crash) are UNAFFECTED and stand.
+
+**Live host note:** PID 8772 (image `bc4b391`) remains DEGRADED at ~120 GB
+private commit — it is the leak's evidence; NOT restarted, NOT killed
+(this child does not deploy). The deploy child restarts it after this
+branch merges. No debugger attached; no dumps deleted; PC left ON.
+
 ## HI-BOX-SCANNER-WEDGE-PHASE4 — scanner-wedge PHASE 4: correct bounded title read + hook-thread death never silent + scanner-dead watchdog — MERGED (FF) @ 98fae1c804b3e6d24d88cd5e3b63f703142f63a7 (2026-12-10)
 
 **MERGED (FF) to main @ `98fae1c804b3e6d24d88cd5e3b63f703142f63a7`**
