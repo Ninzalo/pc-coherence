@@ -506,6 +506,21 @@ class ProductionWindowSink : public win32::WindowSourceSink {
         last_scan_seq = item.scan_started_at;
         scanner_dead_logged = false;
       }
+      // HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE: windows the batch
+      // KEPT despite a scan miss (the IsWindow liveness probe confirmed
+      // them alive — the persistent enumeration miss is the production
+      // bug this fix addresses). Structured INFO per keep — window
+      // uuid + reason token only, NEVER window contents: a live E2E
+      // confirms the fix is actively saving windows from this line,
+      // and a keep episode that never clears localizes a persistent
+      // enumeration miss from OUTSIDE.
+      if (registry && log) {
+        for (const auto& keep : registry->drainCorroboratedKeeps()) {
+          log->write(app::LogLevel::Info, "window_keep_corroborated",
+                     {{"window", keep.window_id},
+                      {"reason", "scan_miss_iswindow_alive"}});
+        }
+      }
       // Slow-item marker: an item that took > 2 s (the encoder smoke
       // at ~1-2 s is the normal worst case). If it eventually RETURNS,
       // this localizes the slow step in host.log; a WEDGED item never
@@ -581,8 +596,13 @@ class ProductionWindowSink : public win32::WindowSourceSink {
     // without-released localizes a teardown thread wedged inside
     // unshareWindow; the [wgc] stderr markers localize the wedge step.
     if (n.kind == core::RegistryNotificationKind::Remove && log) {
+      // HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE: remove_reason
+      // disambiguates the two Remove sources the diagnosis confused
+      // under the hardcoded trigger label: "closed" = explicit DESTROY
+      // win-event, "unavailable" = reconcile scan miss.
       log->write(app::LogLevel::Info, "capture.unshare_queued",
-                 {{"window", n.window_id}, {"trigger", "registry_remove"}});
+                 {{"window", n.window_id}, {"trigger", "registry_remove"},
+                  {"remove_reason", n.remove_reason}});
     }
     // RW-H-017: emit the window lifecycle to paired clients (the
     // capture path above is unchanged).
@@ -963,6 +983,19 @@ int AppController::runGui(const Options& opts) {
   // encode sink + capture manager in destruction order (the pacer must
   // stay alive while capture_mgr stops delivering frames to the sink).
   core::WindowRegistry window_registry;
+  // HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE: the registry's
+  // corroborated-remove seam. A reconciliation scan that misses a
+  // tracked window gets a second opinion (IsWindow) before the
+  // registry removes it: the host's EnumWindows scan provably misses
+  // live AFH/XAML-hosted top-levels that external probes enumerate
+  // every second, and the pre-fix removals were never recovered
+  // (docs/STATUS.md). Probe-alive -> the window is KEPT (no
+  // window_remove, the stream survives) and re-synced by the next
+  // scan that sees it; the dispatch worker logs
+  // window_keep_corroborated per keep. Probe-dead -> removal as
+  // before. Contract: IsWindowKeyAlive is a non-blocking handle
+  // validation (no messages sent) — safe under the registry mutex.
+  window_registry.setLivenessProbe(&win32::IsWindowKeyAlive);
   // RW-H-021 (FR-06 host): the per-window FPS policy + push-path pacer.
   // The encode sink (LatestFrameStore) consults it before storing each
   // AU: a dropped AU does not advance the latest() slot, so the media

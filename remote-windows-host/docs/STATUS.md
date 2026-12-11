@@ -162,6 +162,32 @@ table `core/` -> H-FOUND) consumed by `win32/windows/Win32WindowSource.*`
   scope; the fix is robust to it regardless (kept windows survive any
   number of persistent misses while IsWindow says alive).
 
+### Production wiring addendum (win32 + app commit)
+
+- `win32::IsWindowKeyAlive(const std::string&)`
+  (`win32/windows/Win32WindowSource.cpp`): decodes the registry's
+  opaque hwnd token (local `HwndFromKey` parser copy — the established
+  no-cross-target-dependency pattern shared with Win32SendInput /
+  Win32WindowControl) and returns `IsWindow(hwnd)`. Non-blocking handle
+  validation (sends no messages) — satisfies the core probe contract.
+  Malformed/NULL token -> false (cannot corroborate; the removal
+  proceeds as before the fix).
+- `app/AppController.cpp`: `window_registry.setLivenessProbe(&win32::
+  IsWindowKeyAlive)` at construction; the dispatch worker drains
+  `drainCorroboratedKeeps()` after each batch and logs
+  `window_keep_corroborated {window=<uuid> reason=scan_miss_iswindow_alive}`
+  per keep (window identity only — never window contents);
+  `capture.unshare_queued` now carries `remove_reason` ("closed" vs
+  "unavailable" — the diagnosis's hardcoded-trigger-label ambiguity is
+  gone from host.log).
+- Win32 test added:
+  `IsWindowKeyAliveTest.MalformedTokensAndRealWindowLiveness`
+  (`tests/win32_windows_registry_test.cpp` — hermetic: the test's own
+  window, destroyed immediately). NOT RUN on macOS (Win32 target);
+  PC-suite verification is follow-up (a).
+- Mac ctest re-run at the wiring commit: 453/453 (the win32/app changes
+  do not compile on macOS by design; the portable suite is unaffected).
+
 ## HI-BOX-DELIVERED-FRAME-GEOMETRY — #6 delivered-frame clipping + #7 cursor-mapping offset — INTEGRATION MERGE RECORD: MERGED (FF) @ `26fd00d328b046589ebdc19319a11c6b05e8987d` (2026-12-10)
 
 **MERGED (FF) to main @ `26fd00d328b046589ebdc19319a11c6b05e8987d`**

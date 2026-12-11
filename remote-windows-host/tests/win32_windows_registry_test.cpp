@@ -757,6 +757,49 @@ TEST_F(Win32WindowsRegistryTest, ProgrammaticResizeUpdatesRegistryGeometry) {
                                 : "no (reconciliation scan backstop)");
 }
 
+// HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE: the liveness probe
+// seam. IsWindowKeyAlive decodes the registry's opaque hwnd token
+// (the HwndKey format) and returns IsWindow — the second opinion the
+// registry consults BEFORE removing a window a scan missed (the
+// production bug: the host's EnumWindows scan provably misses live
+// AFH/XAML-hosted top-levels; docs/STATUS.md). Malformed/NULL tokens
+// never yield a wild handle (false = cannot corroborate; the removal
+// proceeds as before the fix). Hermetic: this test's own window,
+// destroyed immediately (the file-header hermeticity rule). NOT RUN
+// on macOS (Win32 target; AGENTS.md).
+TEST(IsWindowKeyAliveTest, MalformedTokensAndRealWindowLiveness) {
+  // Malformed / empty / NULL tokens -> false, never a wild handle.
+  EXPECT_FALSE(win32::IsWindowKeyAlive(""));
+  EXPECT_FALSE(win32::IsWindowKeyAlive("0x"));
+  EXPECT_FALSE(win32::IsWindowKeyAlive("nothex"));
+  EXPECT_FALSE(win32::IsWindowKeyAlive("0xZZ"));
+  EXPECT_FALSE(win32::IsWindowKeyAlive("1A2B"));
+  EXPECT_FALSE(win32::IsWindowKeyAlive("0x1A2Bjunk"));
+  EXPECT_FALSE(win32::IsWindowKeyAlive("0x0"));
+
+  // A real live window: true (the token round-trips through
+  // HwndKey -> IsWindowKeyAlive -> IsWindow).
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = [](HWND h, UINT msg, WPARAM w, LPARAM l) -> LRESULT {
+    return DefWindowProcW(h, msg, w, l);
+  };
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpszClassName = L"RWHIsWindowKeyAliveProbe";
+  RegisterClassExW(&wc);
+  HWND h = CreateWindowExW(0, L"RWHIsWindowKeyAliveProbe", L"alive",
+                           WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr,
+                           nullptr, GetModuleHandleW(nullptr), nullptr);
+  ASSERT_NE(h, nullptr);
+  const std::string key = win32::HwndKey(h);
+  EXPECT_TRUE(win32::IsWindowKeyAlive(key));
+
+  DestroyWindow(h);
+  Pump();  // let the destruction settle
+  // After destruction the handle is no longer a window -> false.
+  EXPECT_FALSE(win32::IsWindowKeyAlive(key));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

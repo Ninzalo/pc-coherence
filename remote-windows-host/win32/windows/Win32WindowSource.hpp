@@ -53,6 +53,17 @@ namespace remotewindows::win32 {
 // is a UUID assigned by the registry).
 std::string HwndKey(HWND hwnd);
 
+// HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE: second-opinion liveness
+// check for the registry's corroborated-remove seam (interface-change
+// request recorded in docs/STATUS.md). Decodes the registry's opaque
+// hwnd token (the HwndKey format above) and returns IsWindow(hwnd) —
+// a NON-BLOCKING handle validation that sends no messages (safe under
+// the registry mutex, per the core seam contract). True = the handle
+// is still a valid window (a scan snapshot that missed it missed a
+// LIVE window). False = the handle is dead, NULL, or the token is
+// malformed (cannot corroborate -> the removal proceeds as before).
+bool IsWindowKeyAlive(const std::string& hwnd_key);
+
 // Receives registry events and reconciliation scans from the
 // adapter. Callbacks arrive on the adapter's dedicated hook thread;
 // implement them against a thread-safe registry (the portable

@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <set>
 
 namespace remotewindows::win32 {
@@ -28,6 +29,24 @@ std::string HwndKeyImpl(HWND hwnd) {
                 static_cast<unsigned long long>(
                     reinterpret_cast<ULONG_PTR>(hwnd)));
   return std::string(buf);
+}
+
+// Decodes the registry's opaque handle token ("0x1A2B" — the format
+// HwndKeyImpl above emits) back to an HWND. Returns nullptr for
+// malformed tokens (including the empty string) — never a wild
+// handle. (Same parser as win32/input/Win32SendInput.cpp's and
+// win32/windows/Win32WindowControl.cpp's; each Win32 target keeps a
+// local copy so no cross-target dependency is introduced — the token
+// format is an implementation detail of HwndKeyImpl.)
+HWND HwndFromKey(const std::string& hwnd_key) {
+  if (hwnd_key.size() < 3 || hwnd_key[0] != '0' ||
+      (hwnd_key[1] != 'x' && hwnd_key[1] != 'X'))
+    return nullptr;
+  char* end = nullptr;
+  const unsigned long long value =
+      std::strtoull(hwnd_key.c_str() + 2, &end, 16);
+  if (end == hwnd_key.c_str() + 2 || *end != '\0') return nullptr;
+  return reinterpret_cast<HWND>(static_cast<ULONG_PTR>(value));
 }
 
 // Bounded cross-thread title read — HI-BOX-SCANNER-WEDGE-PHASE4 (H-FOUND).
@@ -230,6 +249,19 @@ NativeWindowInfo MakeHwndInfo(HWND hwnd) {
 }  // namespace
 
 std::string HwndKey(HWND hwnd) { return HwndKeyImpl(hwnd); }
+
+bool IsWindowKeyAlive(const std::string& hwnd_key) {
+  // HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE (contract:
+  // Win32WindowSource.hpp + the core seam in window_registry.hpp):
+  // IsWindow is a NON-BLOCKING handle validation — it sends no
+  // messages and cannot wedge on a hung owner thread (the wedge class
+  // ReadWindowText above already defends against). Malformed/NULL
+  // tokens return false: the registry cannot corroborate, so the
+  // scan-miss removal proceeds exactly as before the fix.
+  HWND hwnd = HwndFromKey(hwnd_key);
+  if (!hwnd) return false;
+  return IsWindow(hwnd) != FALSE;
+}
 
 struct Win32WindowSource::Impl {
   Options opts;
