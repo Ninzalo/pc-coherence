@@ -112,11 +112,16 @@ endif()
 # changed) surface of the portable core::IWindowResizeControl seam
 # (core/resize_service.hpp).
 if(WIN32)
+  # HI-BOX-WGC-CLOAK-FIX: Win32DwmCloak.cpp (the DWM cloak-state query —
+  # DWMWA_CLOAKED; a cloaked window is IsWindowVisible=TRUE but NOT
+  # composited, WGC: 0 frames) joins the target; dwmapi links
+  # DwmGetWindowAttribute.
   add_library(rwh_win32_windows STATIC
-    win32/windows/Win32WindowSource.cpp
-    win32/windows/Win32WindowControl.cpp
-    win32/windows/Win32WindowResize.cpp)
-  target_link_libraries(rwh_win32_windows PUBLIC rwh_core user32)
+      win32/windows/Win32DwmCloak.cpp
+      win32/windows/Win32WindowSource.cpp
+      win32/windows/Win32WindowControl.cpp
+      win32/windows/Win32WindowResize.cpp)
+  target_link_libraries(rwh_win32_windows PUBLIC rwh_core user32 dwmapi)
 endif()
 
 # Win32 input-injection adapter (RW-H-018, H-INPUT, FR-05 host): the

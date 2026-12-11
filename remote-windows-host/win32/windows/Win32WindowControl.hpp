@@ -61,6 +61,16 @@ enum class ShowCommand {
   Restore,   // SW_RESTORE
 };
 
+// HI-BOX-WGC-CLOAK-FIX: the uncloak() outcome — a stable token set for
+// the app layer's structured log (the window.uncloak result field;
+// never window contents).
+enum class UncloakOutcome {
+  InvalidToken,      // malformed hwnd key — no Win32 call made
+  AlreadyComposited, // not cloaked at call time — no-op
+  Uncloaked,         // was cloaked; DWM composites it now
+  StillCloaked,      // bounded attempts exhausted, still cloaked
+};
+
 class Win32WindowControl final : public core::IWindowControl {
  public:
   bool activate(const std::string& hwnd_key) override;
@@ -68,6 +78,16 @@ class Win32WindowControl final : public core::IWindowControl {
   bool restore(const std::string& hwnd_key) override;
   core::WindowCloseOutcome requestClose(const std::string& hwnd_key,
                                         uint32_t bounded_wait_ms) override;
+
+  // HI-BOX-WGC-CLOAK-FIX: un-cloak a DWM-cloaked share target so DWM
+  // composites it (WGC delivers 0 frames against a cloaked window —
+  // the arrived=0 defect). NOT part of the portable IWindowControl
+  // seam (the cloak is an internal host-side fact); the app layer
+  // calls it from the dedicated un-cloak worker (ShowWindow /
+  // SetForegroundWindow cross threads — never the dispatch worker).
+  // Bounded: at most 3 attempts (restore-if-minimized + the documented
+  // foreground escalation), re-checking the cloak between attempts.
+  UncloakOutcome uncloak(const std::string& hwnd_key);
 
   // Construct-only helpers (the smoke test + future diagnostics): fill
   // the Win32 call parameters WITHOUT invoking any Win32 window API.

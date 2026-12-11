@@ -46,6 +46,11 @@
 
 #include "win32/windows/Win32WindowSource.hpp"
 
+// HI-BOX-WGC-CLOAK-FIX: the cloak query + the un-cloak adapter under
+// test (hermetic: the test's OWN window only).
+#include "win32/windows/Win32DwmCloak.hpp"
+#include "win32/windows/Win32WindowControl.hpp"
+
 #include "app/Win32Env.hpp"
 
 #include <gtest/gtest.h>
@@ -798,6 +803,48 @@ TEST(IsWindowKeyAliveTest, MalformedTokensAndRealWindowLiveness) {
   Pump();  // let the destruction settle
   // After destruction the handle is no longer a window -> false.
   EXPECT_FALSE(win32::IsWindowKeyAlive(key));
+}
+
+// HI-BOX-WGC-CLOAK-FIX (H-WINDOWS): the DWM cloak-state query + the
+// un-cloak adapter. Hermetic: the test's OWN window, destroyed
+// immediately (the file-header hermeticity rule); no user windows are
+// ever touched. NOT RUN on macOS (Win32 target; AGENTS.md).
+TEST(UncloakTest, MalformedTokensAndOwnWindowCompositedState) {
+  win32::Win32WindowControl ctl;
+
+  // Malformed / empty tokens -> InvalidToken: the parse fails BEFORE
+  // any Win32 call (never a wild handle — the file's scoping rule).
+  EXPECT_EQ(ctl.uncloak(""), win32::UncloakOutcome::InvalidToken);
+  EXPECT_EQ(ctl.uncloak("nothex"), win32::UncloakOutcome::InvalidToken);
+  EXPECT_EQ(ctl.uncloak("0xZZ"), win32::UncloakOutcome::InvalidToken);
+  EXPECT_EQ(ctl.uncloak("0x0"), win32::UncloakOutcome::InvalidToken);
+
+  // The cloak query on a NULL handle: false (unknown = not cloaked).
+  EXPECT_FALSE(win32::DwmWindowIsCloaked(nullptr));
+
+  // A plain window of the TEST process: DWM never cloaks it —
+  // uncloak is a no-op (AlreadyComposited: no Win32 state change, no
+  // foreground steal; safe in ANY session context). In session 0 the
+  // DWM query may fail (unknown) — which is ALSO "not cloaked" (the
+  // pre-fix semantics), so the assertions hold in both contexts.
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = [](HWND h, UINT msg, WPARAM w, LPARAM l) -> LRESULT {
+    return DefWindowProcW(h, msg, w, l);
+  };
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.lpszClassName = L"RWHUncloakProbe";
+  RegisterClassExW(&wc);
+  HWND h = CreateWindowExW(0, L"RWHUncloakProbe", L"uncloak",
+                           WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr,
+                           nullptr, GetModuleHandleW(nullptr), nullptr);
+  ASSERT_NE(h, nullptr);
+  EXPECT_FALSE(win32::DwmWindowIsCloaked(h));
+  EXPECT_EQ(ctl.uncloak(win32::HwndKey(h)),
+            win32::UncloakOutcome::AlreadyComposited);
+
+  DestroyWindow(h);
+  Pump();  // let the destruction settle
 }
 
 }  // namespace

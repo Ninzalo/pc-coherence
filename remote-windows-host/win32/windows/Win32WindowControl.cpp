@@ -11,6 +11,9 @@
 
 #include "win32/windows/Win32WindowControl.hpp"
 
+// HI-BOX-WGC-CLOAK-FIX: the DWM cloak-state query (DWMWA_CLOAKED).
+#include "win32/windows/Win32DwmCloak.hpp"
+
 #include <chrono>
 #include <thread>
 
@@ -103,6 +106,35 @@ bool Win32WindowControl::restore(const std::string& hwnd_key) {
   HWND target = HwndFromKey(hwnd_key);
   if (!target) return false;  // malformed token: no wild handle, ever
   return ShowWindow(target, buildShowCommand(ShowCommand::Restore)) != FALSE;
+}
+
+// HI-BOX-WGC-CLOAK-FIX: un-cloak a DWM-cloaked share target. A cloaked
+// window is IsWindowVisible=TRUE but NOT composited — WGC delivers 0
+// frames against it (the arrived=0 defect). Sequence per attempt:
+// restore-if-minimized (SW_RESTORE on a MAXIMIZED window would
+// un-maximize it — the user's layout is not ours to change; IsIconic
+// gates it) + the documented foreground escalation (setForeground:
+// SetForegroundWindow -> AttachThreadInput retry); DWM composites a
+// foregrounded window and the cloak lifts. Bounded: 3 attempts, 200 ms
+// apart (foreground-lock races settle when the foreground changes);
+// the cloak is re-checked between attempts and after the last one.
+// Called ONLY from the app layer's dedicated un-cloak worker — never
+// the dispatch worker (ShowWindow/SetForegroundWindow cross threads and
+// can block on a hung owner: the wedge class).
+UncloakOutcome Win32WindowControl::uncloak(const std::string& hwnd_key) {
+  HWND target = HwndFromKey(hwnd_key);
+  if (!target) return UncloakOutcome::InvalidToken;  // no wild handle
+  if (!DwmWindowIsCloaked(target))
+    return UncloakOutcome::AlreadyComposited;  // no-op, no state change
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    if (IsIconic(target)) ShowWindow(target, SW_RESTORE);
+    setForeground(target);
+    if (!DwmWindowIsCloaked(target)) return UncloakOutcome::Uncloaked;
+    if (attempt < 2)
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+  return DwmWindowIsCloaked(target) ? UncloakOutcome::StillCloaked
+                                    : UncloakOutcome::Uncloaked;
 }
 
 core::WindowCloseOutcome Win32WindowControl::requestClose(

@@ -10,6 +10,9 @@
 // core header; keep that order stable.
 #include "core/stream_geometry.hpp"
 #include "app/Win32Env.hpp"
+// HI-BOX-WGC-CLOAK-FIX: the DWM cloak-state query (a Win32 header —
+// after Win32Env per the include-order rule above).
+#include "win32/windows/Win32DwmCloak.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -218,6 +221,14 @@ NativeWindowInfo MakeFullInfo(HWND hwnd) {
   info.dpi_scale_percent = DpiScalePercent(hwnd);
   info.has_visibility = true;
   info.visible = IsWindowVisible(hwnd) != 0;
+  // HI-BOX-WGC-CLOAK-FIX: the DWM cloak state rides EVERY sighting —
+  // a cloaked window is IsWindowVisible=TRUE but NOT composited (WGC:
+  // 0 frames; the arrived=0 defect). DwmGetWindowAttribute is a
+  // non-blocking attribute read (it sends NO messages to the owner —
+  // not the wedge class the bounded title read defends against); a
+  // DWM hiccup reads false (unknown = the pre-fix semantics).
+  info.has_cloaked = true;
+  info.cloaked = DwmWindowIsCloaked(hwnd);
   info.has_state = true;
   info.enabled = IsWindowEnabled(hwnd) != 0;
   info.minimized = IsIconic(hwnd) != 0;
@@ -346,6 +357,11 @@ struct Win32WindowSource::Impl {
         ev.info = MakeHwndInfo(hwnd);
         ev.info.has_visibility = true;
         ev.info.visible = IsWindowVisible(hwnd) != 0;
+        // HI-BOX-WGC-CLOAK-FIX: cloak rides the show/hide event too
+        // (a non-blocking attribute read; the ~2 s reconciliation scan
+        // is the convergence backstop).
+        ev.info.has_cloaked = true;
+        ev.info.cloaked = DwmWindowIsCloaked(hwnd);
         break;
       }
       case EVENT_OBJECT_FOCUS: {
