@@ -646,6 +646,136 @@ TEST(H264EncoderMf, CleanShutdownWithPendingFrames) {
   SUCCEED();  // reaching here = no crash, no leak assert
 }
 
+// HI-BOX-SPARSE-STREAM-FLUSH (H-MEDIA): SPARSE-stream emit contract.
+//
+// Production defect (2026-12-11, image b8ae905): a STATIC XAML/UWP window
+// delivers the initial composite (and interaction frames after an idle
+// gap) into the encoder, yet the stream stays frames_stored=0 / packets
+// 0 — because the in-box software "H264 Encoder MFT" buffers ~18 inputs
+// of lookahead before its FIRST output AU (documented in
+// win32/video/h264_encoder_mf.cpp). A 1-frame / sparse stream therefore
+// produces NOTHING until ~18 further inputs or teardown. Measured
+// 2026-12-11 on this PC with a standalone probe against the REAL MFT
+// (C:\rwh\sparse\sparse_probe.cpp, session 0): baseline feeds 1 -> 0
+// outputs in 2000 ms; the first output appears at input 18.
+//
+// The two tests below pin the CONTRACT the encoder must satisfy for a
+// sparse stream: ONE fed frame yields an access unit within a bounded
+// wait, and a frame arriving after an idle gap does too. Both are RED
+// on the pre-fix backend and GREEN once the encoder stops holding sparse
+// input (MF_LOW_LATENCY — probe-measured to collapse the lookahead to
+// one input on this MFT).
+constexpr uint64_t kSparseEmitBoundMs = 2000;
+
+// Wait for `want` frames, pumping, and report the observed latency of the
+// first delivery (structured value only).
+bool waitForFramesTimed(win32::MfH264Encoder& enc, RecordingSink& sink,
+                        size_t want, uint64_t timeout_ms,
+                        uint64_t* elapsed_ms) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto deadline = t0 + std::chrono::milliseconds(
+                                static_cast<int64_t>(timeout_ms));
+  while (sink.count() < want) {
+    if (std::chrono::steady_clock::now() >= deadline) break;
+    enc.pumpUntil(20);
+  }
+  *elapsed_ms = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - t0)
+          .count());
+  return sink.count() >= want;
+}
+
+// (6) SPARSE STREAM, INITIAL FRAME: one fed frame must produce its access
+// unit within the bound (no ~18-input lookahead hold). The static-window
+// production model: the initial composite is the ONLY frame the window
+// may ever produce, so holding it means a permanently blank client.
+TEST(H264EncoderMf, SparseSingleFrameEmitsPromptly) {
+  RecordingSink sink;
+  std::unique_ptr<win32::MfH264Encoder> enc;
+  std::string enc_name;
+  if (!tryStart(enc, sink, 320, 200, 30, enc_name)) {
+    enc.reset();
+    GTEST_SKIP() << "no in-box H.264 encoder MFT produces output in this "
+                    "session context; sparse-stream assertions NOT RUN.";
+  }
+  std::fprintf(stderr, "[h264-test] sparse selected encoder: %s\n",
+               enc_name.c_str());
+  ASSERT_TRUE(enc->encodeFrame(makeFrame(320, 200, 0)))
+      << "the single sparse frame was rejected by encodeFrame";
+  uint64_t elapsed = 0;
+  const bool got =
+      waitForFramesTimed(*enc, sink, 1, kSparseEmitBoundMs, &elapsed);
+  std::fprintf(stderr,
+               "[h264-test] sparse_initial outputs=%zu elapsed_ms=%llu "
+               "firstError=%s\n",
+               sink.count(), static_cast<unsigned long long>(elapsed),
+               sink.firstError().c_str());
+  ASSERT_TRUE(got) << "a 1-frame (sparse) stream produced NO access unit "
+                      "within " << kSparseEmitBoundMs << " ms (outputs="
+                   << sink.count() << ", encoder: " << enc_name
+                   << ", firstError: " << sink.firstError()
+                   << ") — the encoder is holding sparse input; a static "
+                      "window would stay permanently blank";
+  // The first AU of a fresh stream is the client's first packet
+  // (PROTOCOL §9.5): keyframe + in-band SPS/PPS + IDR.
+  const auto f0 = sink.at(0);
+  EXPECT_TRUE(f0.keyframe) << "sparse first AU must be a keyframe";
+  EXPECT_TRUE(f0.has_sps) << "sparse first AU lacks in-band SPS";
+  EXPECT_TRUE(f0.has_pps) << "sparse first AU lacks in-band PPS";
+  EXPECT_TRUE(f0.has_idr) << "sparse first AU lacks an IDR slice";
+  EXPECT_GT(f0.bytes, 0u);
+  EXPECT_EQ(f0.source_seq, 0u) << "source_seq must pass through";
+  enc->stop();
+  EXPECT_FALSE(enc->dead());
+}
+
+// (7) SPARSE STREAM, RESUME AFTER AN IDLE GAP: a frame that arrives after
+// the stream has been quiet (the remote-desktop interaction pattern — a
+// UWP/XAML window emits nothing while static) must produce its access
+// unit within the bound, not wait for further inputs.
+TEST(H264EncoderMf, SparseResumeAfterIdleGapEmitsPromptly) {
+  RecordingSink sink;
+  std::unique_ptr<win32::MfH264Encoder> enc;
+  std::string enc_name;
+  if (!tryStart(enc, sink, 320, 200, 30, enc_name)) {
+    enc.reset();
+    GTEST_SKIP() << "no in-box H.264 encoder MFT produces output in this "
+                    "session context; sparse-resume assertions NOT RUN.";
+  }
+  ASSERT_TRUE(enc->encodeFrame(makeFrame(320, 200, 0)))
+      << "the initial frame was rejected by encodeFrame";
+  uint64_t first_elapsed = 0;
+  ASSERT_TRUE(waitForFramesTimed(*enc, sink, 1, kSparseEmitBoundMs,
+                                 &first_elapsed))
+      << "the initial frame of a sparse stream produced no access unit "
+         "within " << kSparseEmitBoundMs << " ms (encoder: " << enc_name
+      << ", firstError: " << sink.firstError() << ")";
+  // Idle gap (no input, no output pumped) — the static-window state.
+  Sleep(800);
+  const size_t before = sink.count();
+  ASSERT_TRUE(enc->encodeFrame(makeFrame(320, 200, 1)))
+      << "the post-gap interaction frame was rejected by encodeFrame";
+  uint64_t resume_elapsed = 0;
+  const bool got = waitForFramesTimed(*enc, sink, before + 1,
+                                      kSparseEmitBoundMs, &resume_elapsed);
+  std::fprintf(stderr,
+               "[h264-test] sparse_resume before=%zu after=%zu elapsed_ms=%llu "
+               "firstError=%s\n",
+               before, sink.count(),
+               static_cast<unsigned long long>(resume_elapsed),
+               sink.firstError().c_str());
+  ASSERT_TRUE(got) << "a frame arriving after an 800 ms idle gap produced no "
+                      "access unit within " << kSparseEmitBoundMs
+                   << " ms (outputs " << before << " -> " << sink.count()
+                   << ", encoder: " << enc_name
+                   << ", firstError: " << sink.firstError() << ")";
+  EXPECT_TRUE(sink.at(before).annex_b_valid)
+      << "the post-gap access unit is not valid annex-B";
+  enc->stop();
+  EXPECT_FALSE(enc->dead());
+}
+
 // HI-BOX-ENCODE-CRASH-FIX (H-MEDIA): the PRODUCTION wrapper's
 // zero-geometry early return now carries a diagnostic detail.
 //
