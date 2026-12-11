@@ -786,6 +786,25 @@ void WindowRegistry::emitReannounce(const WindowRecord& rec,
 
 // ------------------------------------------------------------- reconciliation
 
+// HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE: the corroborated-remove
+// seam (contract: window_registry.hpp). CONTRACT-SEAM COMMIT: the
+// probe is STORED here but reconcile() does NOT consult it yet — the
+// pre-fix behavior (a scan miss removes unconditionally) is kept
+// intentionally so the regression test lands RED first (TDD
+// seam-then-flip; the flip is the follow-up commit).
+void WindowRegistry::setLivenessProbe(LivenessProbe probe) {
+  std::lock_guard<std::mutex> lk(mu_);
+  liveness_probe_ = std::move(probe);
+}
+
+std::vector<WindowRegistry::CorroboratedKeep>
+WindowRegistry::drainCorroboratedKeeps() {
+  std::lock_guard<std::mutex> lk(mu_);
+  std::vector<CorroboratedKeep> out;
+  out.swap(corroborated_keeps_);
+  return out;
+}
+
 std::vector<RegistryNotification> WindowRegistry::reconcile(
     const std::vector<NativeWindowInfo>& scan, EventSequence scan_started_at) {
   std::vector<RegistryNotification> out;

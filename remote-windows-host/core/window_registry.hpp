@@ -4,9 +4,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -232,6 +234,14 @@ struct RegistryNotification {
   std::string remove_reason;
 };
 
+// HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE: second-opinion liveness
+// check for a window the registry is about to declare gone. Takes the
+// record's opaque hwnd token (exactly as stored/supplied) and returns
+// true when an independent source says the window handle is STILL
+// ALIVE. The Win32 adapter implements it with IsWindow(); portable
+// tests inject a fake. See WindowRegistry::setLivenessProbe.
+using LivenessProbe = std::function<bool(const std::string& hwnd)>;
+
 // ------------------------------------------------------------- pure helpers
 
 // Surface classification (FR-03, A5): a WS_CHILD-style control is already
@@ -348,10 +358,48 @@ class WindowRegistry {
   //    clobbers it.
   //  - A window in the scan but not tracked is announced (missed CREATE).
   //  - A window tracked but absent from the scan is removed with reason
-  //    "unavailable" (missed DESTROY).
+  //    "unavailable" (missed DESTROY) — UNLESS a liveness probe is set
+  //    and confirms the window is still alive: then the window is KEPT
+  //    (corroborated remove, no Remove notification) and re-synced by
+  //    the next scan that does see it. See setLivenessProbe.
   //  - Idempotent: a second identical scan emits nothing.
   std::vector<RegistryNotification> reconcile(
       const std::vector<NativeWindowInfo>& scan, EventSequence scan_started_at);
+
+  // HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE: second-opinion
+  // liveness probe for the corroborated-remove seam. When set, a
+  // reconciliation scan that misses a tracked window consults the
+  // probe BEFORE removing it ("unavailable"): a window the probe
+  // confirms ALIVE is KEPT (no Remove notification; it is re-synced
+  // by the next scan that does see it), because a scan miss is weak
+  // evidence of death — the host's EnumWindows scan provably misses
+  // live AFH/XAML-hosted top-levels that external probes enumerate
+  // every second, and the pre-fix removals were never recovered
+  // (docs/STATUS.md). The Win32 adapter wires IsWindow(hwnd)
+  // (win32::IsWindowKeyAlive); portable tests inject a fake. UNS***
+  // by default = the pre-fix behavior (a scan miss removes).
+  //
+  // CONTRACT: the probe runs UNDER the registry mutex, inside
+  // reconcile() — it must be cheap, non-blocking, must not throw, and
+  // must NOT call back into the registry. IsWindow() is a
+  // non-blocking handle validation (it sends no messages).
+  void setLivenessProbe(LivenessProbe probe);
+
+  // One window kept by corroboration (drainCorroboratedKeeps).
+  struct CorroboratedKeep {
+    std::string window_id;
+    std::string hwnd;
+  };
+
+  // Windows kept by corroboration since the last drain — ONE entry per
+  // miss episode: a persistently-missed but alive window reports one
+  // keep, not one per scan; the episode restarts when a scan sees the
+  // window again or the record is removed. The app layer drains after
+  // each dispatch batch and logs window_keep_corroborated per entry
+  // (instrumentation: a live E2E confirms the fix is actively saving
+  // windows). Bounded (256 entries, oldest dropped): an undrained
+  // registry cannot grow without bound.
+  std::vector<CorroboratedKeep> drainCorroboratedKeeps();
 
   // Queries (value copies; safe to use after the registry is destroyed).
   std::optional<WindowRecord> find(const std::string& window_id) const;
@@ -449,6 +497,15 @@ class WindowRegistry {
   EventSequence seq_ = 0;
   // Last top-level window that gained focus (focus-chain correlation).
   std::optional<std::string> prev_focus_id_;
+  // HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE (see setLivenessProbe):
+  // the second-opinion probe (empty = pre-fix behavior), the hwnds
+  // currently kept by corroboration (keep-state: one
+  // drainCorroboratedKeeps entry per miss episode; cleared when a scan
+  // sees the window again or the record is removed), and the bounded
+  // drain buffer (256 entries, oldest dropped).
+  LivenessProbe liveness_probe_;
+  std::set<std::string> corroborated_kept_hwnds_;
+  std::vector<CorroboratedKeep> corroborated_keeps_;
 };
 
 }  // namespace remotewindows::core

@@ -394,6 +394,39 @@ TEST(Reconciliation, ScanRemovesWindowThatDisappeared) {
   EXPECT_EQ(reg.size(), 1u);
 }
 
+// --------------------------------------------- corroborated remove
+// HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE: a reconciliation scan
+// that MISSES a tracked window must not remove it unconditionally —
+// the host's EnumWindows scan provably misses live AFH/XAML-hosted
+// top-levels that external probes enumerate every second, and the
+// pre-fix removals were never re-detected (no recovery path;
+// docs/STATUS.md). With a liveness probe set (the Win32 adapter wires
+// IsWindow), a scan-missed window the probe confirms ALIVE is KEPT.
+
+TEST(Reconciliation, ScanMissWithLiveProbeKeepsWindow) {
+  core::WindowRegistry reg;
+  const std::string id = create(reg, "0x30250", 42);
+  // The probe (the IsWindow seam) says the window is ALIVE.
+  reg.setLivenessProbe([](const std::string& hwnd) {
+    return hwnd == "0x30250";
+  });
+  // The scan snapshot misses it (the enumeration-miss bug)...
+  std::vector<core::NativeWindowInfo> scan = {makeInfo("0x99999", 7)};
+  auto n = reg.reconcile(scan, reg.eventSequence());
+  // ...but it MUST NOT be removed: no Remove notification...
+  for (const auto& x : n)
+    EXPECT_NE(x.kind, core::RegistryNotificationKind::Remove)
+        << "live window removed by scan-miss reconcile";
+  // ...and the record stays tracked (the client keeps the stream).
+  EXPECT_TRUE(reg.find(id).has_value())
+      << "corroborated-live window lost from registry";
+  // The keep is reported for instrumentation (window_keep_corroborated).
+  auto keeps = reg.drainCorroboratedKeeps();
+  ASSERT_EQ(keeps.size(), 1u);
+  EXPECT_EQ(keeps[0].window_id, id);
+  EXPECT_EQ(keeps[0].hwnd, "0x30250");
+}
+
 TEST(Reconciliation, ScanWinsForCurrentTruth) {
   core::WindowRegistry reg;
   create(reg, "0x1000", 1);
