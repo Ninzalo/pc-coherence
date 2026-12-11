@@ -10,7 +10,129 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
-## HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE — registry removed PROVABLY-ALIVE windows (scan-miss "unavailable" removal, no recovery path) -> corroborated remove (IsWindow second opinion) + keep instrumentation — PUSHED UNMERGED (branch `agent/H-FOUND/HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE`, base `e7d1ec4`)
+## HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE — corroborated remove (IsWindow second opinion) + keep instrumentation — INTEGRATION MERGE RECORD: MERGED (FF) @ `7eba51bb7888aef1f0f199c145a79335765b9d2a` (2026-12-11)
+
+**MERGED (FF) to main @ `7eba51bb7888aef1f0f199c145a79335765b9d2a`** —
+fast-forward from base `e7d1ec479aff4e54f37355d7cbb0c5ab124db7ba`
+(== origin/main pre-merge; `git merge --ff-only`, no merge commit;
+`git diff <branch>..main` empty). 3 commits: `6be2570` test(core) contract
+seam + RED regression (seam intentionally inert), `1df0044` fix(core)
+corroborated remove + recovery tests, `7eba51b` feat(win32,app) IsWindow
+liveness hook + AppController wiring + `window_keep_corroborated` logging.
+8 files, +567/−3. The full technical record (bug, fix, recovery semantics,
+TDD evidence, interface-change request) is the fix child's entry below —
+this record adds the independent-review verdict + integration
+re-verification.
+
+**Independent review (INTEGRATION child — NOT the author; every claim
+re-verified against the code, not the self-report):**
+
+- (a) Probe-alive KEEP: reconcile()'s missed-destroy loop consults the
+  probe BEFORE removal; probe-alive -> `continue` (no Remove notification,
+  record stays tracked) — `core/window_registry.cpp` gone-loop. CONFIRMED.
+- (b) Probe-dead removal: probe false -> `removeRecord(hwnd,
+  "unavailable", out)` exactly as pre-fix. CONFIRMED.
+- (c) Recovery/resync: a scan that SEES a kept window clears its
+  keep-state (`corroborated_kept_hwnds_.erase(info.hwnd)` in the seen
+  loop) and re-syncs through the normal merge path (Update, same
+  window_id) — pinned by
+  `KeptWindowReappearingInScanIsResyncedNotReannounced`. CONFIRMED.
+- (d) Kept window removed when the probe turns dead — pinned by
+  `KeptWindowRemovedWhenProbeTurnsDead`. CONFIRMED.
+- (e) Keep-state cleanup on hwnd reuse: `removeRecord` erases the
+  keep-state (Windows reuses handle values; a reused hwnd reports a
+  FRESH keep episode) — pinned by `HwndReuseAfterRemovalLogsAFreshKeep`.
+  CONFIRMED.
+- (f) DESTROY events unaffected: the `applyEvent` destroy path is
+  untouched by the diff (strong evidence removes regardless of the
+  probe) — pinned by `DestroyEventRemovesRegardlessOfLiveProbe`.
+  CONFIRMED.
+- (g) Backward compat: no probe set -> the `if (liveness_probe_ && ...)`
+  guard short-circuits -> pre-fix removal behavior unchanged for every
+  non-Win32 caller. CONFIRMED.
+- (h) `IsWindowKeyAlive` satisfies the probe CONTRACT (non-blocking
+  handle validation, sends no messages; malformed/NULL/`0x0` tokens ->
+  false = cannot corroborate -> removal proceeds). `HwndFromKey` parser
+  is defensive (prefix + strtoull + trailing-garbage rejection; never a
+  wild handle). CONFIRMED.
+- (i) Bounded instrumentation: one drain entry per miss episode
+  (keep-state set), drain buffer bounded 256 (oldest dropped).
+  CONFIRMED.
+- (j) Structured logs only: `window_keep_corroborated` carries window
+  uuid + reason token ONLY (never window contents); `remove_reason` added
+  to `capture.unshare_queued` ("closed" vs "unavailable" — resolves the
+  diagnosis's hardcoded-trigger-label ambiguity; `remove_reason`
+  pre-existed on the base — `window_registry.hpp:232`, `"closed"`/
+  `"unavailable"` at base `window_registry.cpp:204/901`). CONFIRMED.
+- (k) NO opportunistic edits: `protocol/`, `win32/capture/`,
+  `core/capture_session_manager.cpp`, and the ENTIRE client tree are
+  byte-untouched (`git diff --name-only e7d1ec4..7eba51b` = exactly the
+  8 declared files). No secrets. Doc SHA sweep: both full SHA tokens in
+  the new STATUS entry resolve (`git rev-parse --verify`). CONFIRMED.
+
+**Ownership adjudication: ACCEPT-with-note.** The seam crosses
+directory-table owners (`core/` -> H-FOUND table vs `window_registry.*`
+file history RW-H-010/H-WINDOWS; `win32/windows/` -> H-WINDOWS; `app/`
+shell -> H-FOUND). The author recorded the interface-change request in
+STATUS.md (not an undocumented opportunistic edit); file-level ownership
+wins per the standing convention. The new core API is ADDITIVE +
+backward-compatible (default-unset probe = pre-fix behavior), the probe
+contract is documented in the header, and the win32 API is a single
+function with a local parser copy per the established
+no-cross-target-dependency pattern. Future owners of
+`core/window_registry.*` must keep the probe call under `mu_` and the two
+keep-state cleanup points. AGENTS.md NOT edited.
+
+**RED reproduced independently (scratch worktree at `6be2570`, seam
+verified inert — `reconcile()` does NOT consult the probe at that
+commit):** `Reconciliation.ScanMissWithLiveProbeKeepsWindow` FAILED with
+the author's verbatim values — `window_registry_test.cpp:418`
+(`(x.kind) != Remove` fails, "live window removed by scan-miss
+reconcile"), `:421` (`reg.find(id).has_value()` false, "corroborated-live
+window lost from registry"), `:425` (`keeps.size()` 0 vs 1u), `1 FAILED
+TEST`. GREEN at the branch head: all 7 new portable tests PASS
+(Reconciliation suite 13/13). The RED worktree was removed after the run.
+
+**PC runner suite at the BRANCH HEAD (non-disturbing pattern — the live
+host was NOT touched):** `git archive 7eba51b` -> `C:\rwh\corroborated-src`
++ `C:\rwh\build-corroborated` (tarball + pure-ASCII script SHA256-verified
+round-trip; detached WMI run; log `C:\rwh\diag\corroborated-suite.log`):
+fresh full MSVC build `RWH status=build_ok`; **`100% tests passed out of
+516`** (508 baseline @ `f6e6ac2` + 7 portable + 1 Win32; the 6 expected
+desktop-dependent session-0 skips unchanged — WGC/encoder consent-gated),
+`Total Test time (real) = 421.43 sec` (cold fresh build dir — first-run
+binaries; no per-test timeout kill, no flake), `RWH ctest_exit=0`,
+`RWH status=tests_ok`. **`IsWindowKeyAliveTest.MalformedTokensAndRealWindowLiveness`
+RAN AND PASSED (10 ms, session 0)** — the Win32 additions are no longer
+compile-gated-only. Cleanup verified: `corroborated-src`,
+`build-corroborated`, tarball, script, and log all DELETED; production
+host PID 14184 still running (console session, undisturbed); runner
+checkout `C:\rwh\pc-coherence` left at `e7d1ec4` (untouched); `C:\rwh\build`
+untouched.
+
+**Re-verification at the MERGED HEAD (clean rebuild, build dir wiped,
+fresh configure):** Mac `ctest --output-on-failure` -> **100% tests passed
+out of 453**, exit 0 (21.88 s; baseline 446 + 7 new portable tests). Win32
+app targets NOT RUN on macOS (AGENTS.md hard rule 2 — recorded as NOT RUN,
+never PASS). Tree identical to the branch head (`git diff
+<branch>..main` empty).
+
+**Caveats / follow-ups:**
+- The live E2E gate is a SEPARATE child (NOT run here): the production
+  `window_keep_corroborated` flow is UNCONFIRMED until a live UWP/AFH-hosted
+  window is kept through a scan miss on the deployed image.
+- The enumeration-miss MECHANISM (why the host process's EnumWindows
+  misses live AFH windows other processes see) remains UNPROVEN — the fix
+  is robust to it regardless (a kept window survives any number of
+  persistent misses while IsWindow says alive).
+- Production still runs image `e7d1ec4` (host PID 14184) — the fix takes
+  effect only at DEPLOY (separate task; deploy was NOT performed here).
+- Mac ctest at the RECORD COMMIT (this commit — docs-only diff; suite
+  binaries identical to the verified post-merge head): re-run AFTER
+  committing as the integration gate; the result is quoted in the
+  integration report.
+
+## HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE — registry removed PROVABLY-ALIVE windows (scan-miss "unavailable" removal, no recovery path) -> corroborated remove (IsWindow second opinion) + keep instrumentation — PUSHED UNMERGED (branch `agent/H-FOUND/HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE`, base `e7d1ec4`) [SUPERSEDED by the merge record above — MERGED @ 7eba51b]
 
 **Status: PUSHED UNMERGED — awaiting INTEGRATION review + FF merge** (base
 `e7d1ec479aff4e54f37355d7cbb0c5ab124db7ba` == origin/main at branch time;
