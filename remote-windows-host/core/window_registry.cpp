@@ -134,12 +134,20 @@ bool WindowRegistry::anchorSessionPrimaryWindow(
   // the documented hidden-only behavior ("a main window created
   // hidden but sized still anchors" when it is the only window). The
   // iteration order within a pass is unchanged (deterministic).
-  for (int pass = 0; pass < 2; pass++) {
+  // HI-BOX-WGC-CLOAK-FIX: COMPOSITED preference — a DWM-cloaked
+  // window (DWMWA_CLOAKED != 0) is IsWindowVisible=TRUE but NOT
+  // composited: WGC delivers 0 frames against it (the arrived=0
+  // defect). Pass 0 takes a composited candidate (visible + not
+  // minimized + NOT cloaked); pass 1 keeps the V3 visible preference
+  // (a cloaked candidate still beats no anchor); pass 2 keeps the
+  // documented hidden/cloaked-only fallback.
+  for (int pass = 0; pass < 3; pass++) {
     for (auto& [hwnd, rec] : by_hwnd_) {
       if (rec.pid != sit->second.primary_pid) continue;
       if (rec.surface_kind != WindowSurfaceKind::IndependentTopLevel) continue;
       if (rec.width_px == 0 || rec.height_px == 0) continue;
-      if (pass == 0 && (!rec.visible || rec.minimized)) continue;
+      if (pass == 0 && (!rec.visible || rec.minimized || rec.cloaked)) continue;
+      if (pass == 1 && (!rec.visible || rec.minimized)) continue;
 
       rec.app_session_id = session_id;
       sit->second.anchor_window_id = rec.window_id;
@@ -257,6 +265,10 @@ void WindowRegistry::insertNew(const NativeWindowInfo& info,
     rec.visible = info.visible;
     rec.seq_visibility = ++seq_;
   }
+  // HI-BOX-WGC-CLOAK-FIX: the cloak rides the first sighting
+  // (INTERNAL — no wire field, no seq: anchor selection reads the
+  // record's cloak state; the protocol never carries it).
+  if (info.has_cloaked) rec.cloaked = info.cloaked;
   if (info.has_state) {
     rec.enabled = info.enabled;
     rec.minimized = info.minimized;
@@ -362,6 +374,12 @@ WindowRecord& WindowRegistry::mergeInto(const std::string& hwnd,
     rec.seq_visibility = ++seq_;
     wire_changed = true;
   }
+
+  // HI-BOX-WGC-CLOAK-FIX: cloak is INTERNAL (no wire field) — merged
+  // silently: a cloak transition is NOT an Update notification (the
+  // protocol never carries cloak), but the end-of-batch re-anchor
+  // sweep and the share path read the fresh state.
+  if (info.has_cloaked) rec.cloaked = info.cloaked;
 
   if (info.has_state) {
     const bool enabled_changed = info.enabled != rec.enabled;
@@ -568,7 +586,14 @@ std::string WindowRegistry::correlateWithSession(WindowRecord& rec) {
       // still anchors (the documented "created hidden but sized still
       // anchors" case above); the end-of-batch re-anchor sweep moves
       // the anchor when a visible window appears later.
-      if ((!rec.visible || rec.minimized) && hasVisibleAnchorCandidate(s))
+      // HI-BOX-WGC-CLOAK-FIX: CLOAKED joins the skip condition — a
+      // DWM-cloaked window is IsWindowVisible=TRUE but NOT composited
+      // (WGC: 0 frames; the arrived=0 defect), so it must not claim
+      // the anchor while a COMPOSITED candidate is tracked. The
+      // cloaked/hidden-only fallback is preserved (anchoring something
+      // beats not anchoring).
+      if ((!rec.visible || rec.minimized || rec.cloaked) &&
+          hasVisibleAnchorCandidate(s))
         continue;
       rec.app_session_id = sid;
       s.anchor_window_id = rec.window_id;
@@ -604,6 +629,9 @@ bool WindowRegistry::hasVisibleAnchorCandidate(const Session& s) const {
     if (r.surface_kind != WindowSurfaceKind::IndependentTopLevel) continue;
     if (r.width_px == 0 || r.height_px == 0) continue;
     if (!r.visible || r.minimized) continue;
+    // HI-BOX-WGC-CLOAK-FIX: a CLOAKED window is not a composited
+    // claimant candidate (IsWindowVisible=TRUE but WGC: 0 frames).
+    if (r.cloaked) continue;
     return true;
   }
   return false;
@@ -624,20 +652,29 @@ void WindowRegistry::reanchorHiddenSessionAnchors(
     // stealing on it would churn the client's Main role; the capture
     // side handles minimize via its own policy and the share gate
     // re-runs on restore.
-    if (old.visible) continue;
+    // HI-BOX-WGC-CLOAK-FIX: a CLOAKED anchor joins the condition —
+    // cloak is NOT a transient user state (the window is
+    // IsWindowVisible=TRUE but never composited; WGC: 0 frames — the
+    // arrived=0 defect), so a composited candidate takes over exactly
+    // as it does for a hidden anchor. (A minimized anchor stays
+    // "visible" to the OS and is NOT cloaked — it keeps skipping.)
+    if (old.visible && !old.cloaked) continue;
 
     // The first visible candidate in HWND order (deterministic — the
     // same criteria as the anchor-claim heuristic).
+    // HI-BOX-WGC-CLOAK-FIX: candidates must be COMPOSITED — a cloaked
+    // candidate delivers 0 frames and must not take the anchor.
     const std::string* cand_hwnd = nullptr;
     for (const auto& [h, r] : by_hwnd_) {
       if (r.pid != s.primary_pid) continue;
       if (r.surface_kind != WindowSurfaceKind::IndependentTopLevel) continue;
       if (r.width_px == 0 || r.height_px == 0) continue;
       if (!r.visible || r.minimized) continue;
+      if (r.cloaked) continue;
       cand_hwnd = &h;
       break;
     }
-    if (!cand_hwnd) continue;  // hidden-only session: the fallback stands
+    if (!cand_hwnd) continue;  // hidden/cloaked-only: the fallback stands
     WindowRecord& nxt = by_hwnd_.at(*cand_hwnd);
 
     // Move the anchor + session membership to the visible window. The
@@ -872,6 +909,11 @@ std::vector<RegistryNotification> WindowRegistry::reconcile(
       rec.seq_visibility = ++seq_;
       wire_changed = true;
     }
+    // HI-BOX-WGC-CLOAK-FIX: cloak is INTERNAL (no wire field, no seq):
+    // refreshed silently on every scan that carries it — a cloak
+    // transition never rides the wire (no Update), but the end-of-batch
+    // re-anchor sweep and the share path read the fresh state.
+    if (info.has_cloaked) rec.cloaked = info.cloaked;
     if (info.has_state && rec.seq_state <= scan_started_at &&
         (info.enabled != rec.enabled || info.minimized != rec.minimized ||
          info.maximized != rec.maximized)) {

@@ -111,6 +111,13 @@ struct WindowRecord {
   bool enabled = true;      // IsWindowEnabled
   bool minimized = false;
   bool maximized = false;
+  // HI-BOX-WGC-CLOAK-FIX: DWM cloak state (DWMWA_CLOAKED != 0) — the
+  // window is IsWindowVisible=TRUE but NOT composited (WGC: 0 frames
+  // against it). INTERNAL (no wire field): anchor selection prefers
+  // non-cloaked candidates and the share path un-cloaks the anchor.
+  // A record that never saw a cloak sighting keeps false (the
+  // pre-fix semantics).
+  bool cloaked = false;
   // Visible top-level z-order: 0 = topmost; -1 = not currently visible.
   int32_t z_order_rank = 0;
   bool is_active = false;   // currently holds focus (foreground window)
@@ -167,6 +174,16 @@ struct NativeWindowInfo {
   uint32_t dpi_scale_percent = 100;
   bool has_visibility = false;
   bool visible = false;
+  // HI-BOX-WGC-CLOAK-FIX: the window's DWM cloak state (DWMWA_CLOAKED
+  // != 0). A cloaked window reports IsWindowVisible=TRUE but is NOT
+  // composited — WGC delivers 0 frames against it (the arrived=0
+  // defect: a remotely-launched window was anchored while cloaked and
+  // stayed blank). has_cloaked=false keeps the PRE-FIX semantics
+  // (unknown = treated as not cloaked) for sources that do not query
+  // DWM. INTERNAL: no wire field — the cloak is a host-side
+  // capture-composition fact and never crosses the protocol.
+  bool has_cloaked = false;
+  bool cloaked = false;
   bool has_state = false;      // enabled / minimized / maximized
   bool enabled = true;
   bool minimized = false;
@@ -333,6 +350,11 @@ class WindowRegistry {
   // (the caller retries on a later batch). This closes the "main
   // window first sighted without geometry" edge case deterministically
   // — no wait for a later notification.
+  // HI-BOX-WGC-CLOAK-FIX: the claim is COMPOSITED-preferred (3 passes:
+  // visible + non-minimized + NOT cloaked, then the V3 visible
+  // preference, then the hidden/cloaked-only fallback) — a DWM-cloaked
+  // window is IsWindowVisible=TRUE but never composited (WGC: 0
+  // frames; the arrived=0 defect).
   bool anchorSessionPrimaryWindow(const std::string& session_id,
                                   std::vector<RegistryNotification>& out);
 
@@ -449,6 +471,9 @@ class WindowRegistry {
   // the anchor-claim preference probe (a hidden/minimized candidate
   // must not claim the anchor while such a window exists; the
   // hidden-only fallback is preserved when none does).
+  // HI-BOX-WGC-CLOAK-FIX: "visible" here means COMPOSITED — a
+  // DWM-cloaked window (IsWindowVisible=TRUE, WGC: 0 frames) does not
+  // count as a candidate.
   bool hasVisibleAnchorCandidate(const Session& s) const;
   // HI-BOX-NO-VIDEO-FIX-V3 (Fix 1): end-of-batch re-anchor sweep — for
   // every session whose anchor is HIDDEN, move the anchor to a visible
@@ -462,6 +487,11 @@ class WindowRegistry {
   // the client's Main role (the capture side handles minimize via its
   // own policy; the share gate re-runs on restore). Called at the end
   // of applyEvent/reconcile batches (both delivery paths).
+  // HI-BOX-WGC-CLOAK-FIX: the sweep condition extends to CLOAKED
+  // anchors ("HIDDEN or CLOAKED") and the candidates must be
+  // COMPOSITED — cloak is not a transient user state (a cloaked window
+  // is never composited; WGC: 0 frames), so a composited candidate
+  // takes over exactly as it does for a hidden anchor.
   void reanchorHiddenSessionAnchors(std::vector<RegistryNotification>& out);
   // Focus-transition correlation (ADR-0006 + plan FR-03 focus transitions):
   // an uncorrelated window that gains focus right after a session member,

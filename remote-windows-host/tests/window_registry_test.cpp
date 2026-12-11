@@ -1231,3 +1231,160 @@ TEST(AppSessionV3, HiddenOnlyWindowStillAnchorsFallbackPreserved) {
   EXPECT_TRUE(reg2.anchorSessionPrimaryWindow("sess2", out));
   EXPECT_EQ(reg2.findByHwnd("0xH2").value().role, core::WindowRole::Main);
 }
+
+// ===================================================================
+// HI-BOX-WGC-CLOAK-FIX (seam): the record carries the DWM cloak state
+// from the sighting. INTERNAL field — no wire notification rides a
+// cloak transition (the protocol never carries cloak; AGENTS rule 4
+// needs no version bump). This test validates the SEAM itself
+// (fields + insert/merge/scan plumbing); the anchor-SELECTION
+// behavior (cloak preference) is pinned by the AppSessionCloak suite
+// below.
+// ===================================================================
+
+TEST(WindowRecordCloak, CarriesCloakStateFromSightingAndScan) {
+  core::WindowRegistry reg;
+  auto info = makeInfo("0x1", 100);
+  info.has_cloaked = true;
+  info.cloaked = true;
+  auto n = reg.applyEvent(ev(core::WinEventKind::Create, info));
+  ASSERT_EQ(n.size(), 1u);
+  EXPECT_TRUE(n[0].record.cloaked);
+
+  // A scan that sees the window UNCLOAKED refreshes the record — and
+  // emits NO Update (cloak is internal; the wire never carries it).
+  auto info2 = makeInfo("0x1", 100);
+  info2.has_cloaked = true;
+  info2.cloaked = false;
+  auto n2 = reg.reconcile({info2}, 0);
+  EXPECT_TRUE(n2.empty());
+  EXPECT_FALSE(reg.findByHwnd("0x1").value().cloaked);
+
+  // A source that never queries DWM (has_cloaked=false) leaves the
+  // record's cloak state untouched (the pre-fix semantics).
+  auto info3 = makeInfo("0x1", 100);
+  info3.has_cloaked = false;
+  reg.reconcile({info3}, 0);
+  EXPECT_FALSE(reg.findByHwnd("0x1").value().cloaked);
+}
+
+// ===================================================================
+// HI-BOX-WGC-CLOAK-FIX: cloak-aware anchor selection. A DWM-cloaked
+// window (DWMWA_CLOAKED != 0) is IsWindowVisible=TRUE but NOT
+// composited — WGC delivers 0 frames against it (the arrived=0
+// defect: a remotely-launched window was anchored cloaked and stayed
+// blank for 31 min; fresh NON-cloaked windows always deliver the
+// initial composite). Anchor selection must PREFER composited
+// (visible + not minimized + NOT cloaked) candidates, keep the
+// cloaked/hidden-only fallback (anchoring SOMETHING beats not
+// anchoring), and the end-of-batch sweep must move a CLOAKED anchor
+// to a composited candidate exactly as it moves a hidden one
+// (HI-BOX-NO-VIDEO-FIX-V3).
+// ===================================================================
+
+TEST(AppSessionCloak, AnchorSessionPrimaryWindowPrefersCompositedCandidate) {
+  core::WindowRegistry reg;
+  // Both tracked BEFORE the session registration (the launch flow
+  // registers post-launch). The CLOAKED window sorts FIRST in the
+  // HWND-ordered map ("0xC" < "0xV") — pre-fix it won the claim.
+  auto cloaked = makeInfo("0xC", 100);
+  cloaked.has_cloaked = true;
+  cloaked.cloaked = true;
+  reg.applyEvent(ev(core::WinEventKind::Create, cloaked));
+  reg.applyEvent(ev(core::WinEventKind::Create, makeInfo("0xV", 100)));
+
+  reg.registerSession("sess", 100);
+  std::vector<core::RegistryNotification> out;
+  EXPECT_TRUE(reg.anchorSessionPrimaryWindow("sess", out));
+
+  const auto v = reg.findByHwnd("0xV").value();
+  EXPECT_EQ(v.app_session_id, "sess");
+  EXPECT_EQ(v.role, core::WindowRole::Main);
+  const auto c = reg.findByHwnd("0xC").value();
+  EXPECT_NE(c.role, core::WindowRole::Main);
+  EXPECT_EQ(c.app_session_id, "");  // untouched by the claim
+}
+
+TEST(AppSessionCloak, CloakedCandidateDoesNotClaimAnchorWhenCompositedTracked) {
+  core::WindowRegistry reg;
+  // A composited candidate is tracked with NO session yet (created
+  // pre-registration).
+  reg.applyEvent(ev(core::WinEventKind::Create, makeInfo("0xV", 100)));
+
+  reg.registerSession("sess", 100);
+
+  // The cloaked window's CREATE lands: the anchor heuristic must SKIP
+  // it while the composited candidate is tracked (pre-fix a visible
+  // cloaked window claimed the anchor — the arrived=0 defect).
+  auto cloaked = makeInfo("0xC", 100);
+  cloaked.has_cloaked = true;
+  cloaked.cloaked = true;
+  reg.applyEvent(ev(core::WinEventKind::Create, cloaked));
+
+  const auto c = reg.findByHwnd("0xC").value();
+  EXPECT_EQ(c.app_session_id, "");  // NOT associated
+  EXPECT_NE(c.role, core::WindowRole::Main);
+
+  // The session has no anchor yet; the deterministic launch path
+  // claims the COMPOSITED candidate.
+  std::vector<core::RegistryNotification> out;
+  EXPECT_TRUE(reg.anchorSessionPrimaryWindow("sess", out));
+  EXPECT_EQ(reg.findByHwnd("0xV").value().role, core::WindowRole::Main);
+}
+
+TEST(AppSessionCloak, ReanchorMovesCloakedAnchorToCompositedCandidate) {
+  core::WindowRegistry reg;
+  reg.registerSession("sess", 100);
+
+  // The ONLY candidate at first sight is cloaked: it claims the
+  // anchor (the documented fallback — anchoring something beats not
+  // anchoring; green before AND after the fix).
+  auto cloaked = makeInfo("0xC", 100);
+  cloaked.has_cloaked = true;
+  cloaked.cloaked = true;
+  auto n0 = reg.applyEvent(ev(core::WinEventKind::Create, cloaked));
+  ASSERT_EQ(n0.size(), 1u);
+  EXPECT_EQ(n0[0].record.app_session_id, "sess");  // fallback claim
+
+  // A composited candidate arrives: the end-of-batch sweep must move
+  // the anchor to it (exactly as it moves a hidden anchor to a
+  // visible one — HI-BOX-NO-VIDEO-FIX-V3). Pre-fix the sweep only
+  // moved HIDDEN anchors, so the session kept streaming the cloaked
+  // window (WGC: 0 frames — the arrived=0 defect).
+  auto n1 = reg.applyEvent(
+      ev(core::WinEventKind::Create, makeInfo("0xV", 100)));
+
+  const auto v = reg.findByHwnd("0xV").value();
+  EXPECT_EQ(v.app_session_id, "sess");
+  EXPECT_EQ(v.role, core::WindowRole::Main);
+
+  bool saw_new_anchor = false;
+  bool saw_old_anchor = false;
+  for (const auto& n : n1) {
+    if (n.kind != core::RegistryNotificationKind::Reannounce) continue;
+    if (n.record.hwnd == "0xV") saw_new_anchor = true;
+    if (n.record.hwnd == "0xC") saw_old_anchor = true;
+  }
+  EXPECT_TRUE(saw_new_anchor);
+  EXPECT_TRUE(saw_old_anchor);
+
+  // The cloaked window keeps its membership but loses role Main.
+  const auto c = reg.findByHwnd("0xC").value();
+  EXPECT_EQ(c.app_session_id, "sess");
+  EXPECT_NE(c.role, core::WindowRole::Main);
+}
+
+TEST(AppSessionCloak, CloakedOnlyWindowStillAnchorsFallbackPreserved) {
+  // The fallback the cloak preference must NOT regress: a cloaked-
+  // only candidate still anchors (green before AND after the fix —
+  // the pin pattern of the V3 hidden-only fallback test).
+  core::WindowRegistry reg;
+  reg.registerSession("sess", 100);
+  auto cloaked = makeInfo("0xC", 100);
+  cloaked.has_cloaked = true;
+  cloaked.cloaked = true;
+  auto n0 = reg.applyEvent(ev(core::WinEventKind::Create, cloaked));
+  ASSERT_EQ(n0.size(), 1u);
+  EXPECT_EQ(n0[0].record.app_session_id, "sess");
+  EXPECT_EQ(n0[0].record.role, core::WindowRole::Main);
+}
