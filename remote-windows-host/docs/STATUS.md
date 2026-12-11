@@ -10,6 +10,158 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
+## HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE — registry removed PROVABLY-ALIVE windows (scan-miss "unavailable" removal, no recovery path) -> corroborated remove (IsWindow second opinion) + keep instrumentation — PUSHED UNMERGED (branch `agent/H-FOUND/HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE`, base `e7d1ec4`)
+
+**Status: PUSHED UNMERGED — awaiting INTEGRATION review + FF merge** (base
+`e7d1ec479aff4e54f37355d7cbb0c5ab124db7ba` == origin/main at branch time;
+commits: `6be2570` test(core) contract seam + RED regression,
+fix(core) corroborated remove + recovery tests + this record — exact head
+sha in the branch ref; the production wiring (win32 hook + app logging)
+follows in the next commit and gains its addendum to this entry there).
+Do NOT merge/deploy from this record; the INTEGRATION child verifies at
+the branch head.
+
+### The bug (prior-child diagnosis — built on, NOT re-diagnosed)
+
+The host's window registry LOSES live top-level windows:
+
+- A launched window is announced + shared (`capture.share_ok`), then
+  within 1-21 s a reconcile scan removes it — `capture.unshare_queued
+  trigger=registry_remove` (the label is hardcoded for BOTH the
+  reconcile-"unavailable" path and Destroy win-events).
+- The window is PROVABLY ALIVE: external EnumWindows probes in the same
+  session enumerate it stably — AFH `ApplicationFrameWindow` hwnd
+  `0x30250` stable on the same handle across 7 probes over ~20 min;
+  3 external probe processes see it every second.
+- DECISIVE: removed windows are NEVER re-detected — zero detections in
+  hours of 2 s-cadence scans while external probes see the window every
+  second. NO recovery path: once reconcile emitted Remove "unavailable"
+  (`core/window_registry.cpp` missed-destroy loop), the client tore the
+  window down and nothing re-announced it (the host's own scans keep
+  missing it).
+- UWP windows belong to ApplicationFrameHost (AFH), not the app process —
+  the earlier "external destruction" theory was a MISDIAGNOSIS. Classic
+  Win32 windows (charmap #32770) track fine; the miss hits AFH/XAML-hosted
+  windows. A directly-launched window (no host session/capture) was also
+  removed after ~1 s — NOT capture-related.
+- The enumeration-miss MECHANISM (why the host process's EnumWindows
+  misses live AFH windows other processes see) is UNPROVEN and
+  deliberately NOT chased: the fixable bug is that the host removes
+  provably-alive windows and never recovers them.
+
+### The fix (core, portable — this commit)
+
+**Corroborated remove:** `WindowRegistry` gains a liveness-probe seam
+(`LivenessProbe`, `setLivenessProbe()`, `CorroboratedKeep`,
+`drainCorroboratedKeeps()`; `core/window_registry.hpp`). When a probe is
+set, a window a scan snapshot MISSES is not removed unconditionally: the
+probe gets a second opinion FIRST. Probe-alive -> the window is KEPT (no
+Remove notification; the client keeps the stream) and re-synced by the
+next scan that does see it (normal merge path). Probe-dead -> Remove
+"unavailable" exactly as before. No probe (default) -> pre-fix behavior
+unchanged (every non-Win32 caller; all 446 baseline tests pass
+unmodified).
+
+**Recovery (no window lost forever):**
+(a) a kept window that a later scan sees is re-synced (Update, same
+window_id, fresh geometry applied); (b) a kept window whose probe later
+reports dead (it really went away while scans kept missing it) is
+removed THEN; (c) a window removed on a probe-dead miss that later
+REAPPEARS in a scan is re-announced by the pre-existing missed-CREATE
+path; (d) removeRecord clears the keep-state so a reused hwnd never
+inherits stale keep-state; (e) an explicit DESTROY win-event removes
+regardless of the probe (strong evidence — corroboration is scoped to
+the scan-miss path).
+
+**Instrumentation:** keeps are reported through
+`drainCorroboratedKeeps()` — ONE entry per miss episode (a
+persistently-missed alive window does not report per 2 s scan), bounded
+(256 entries, oldest dropped; an undrained registry cannot grow without
+bound). The app-layer drain + `window_keep_corroborated` log event lands
+with the production-wiring commit below.
+
+### TDD evidence
+
+RED (seam commit `6be2570`; seam intentionally inert — verbatim Mac):
+
+```
+[ RUN      ] Reconciliation.ScanMissWithLiveProbeKeepsWindow
+window_registry_test.cpp:418: Failure
+Expected: (x.kind) != (core::RegistryNotificationKind::Remove), actual: 4-byte object <03-00 00-00> vs 4-byte object <03-00 00-00>
+live window removed by scan-miss reconcile
+window_registry_test.cpp:421: Failure
+Value of: reg.find(id).has_value()
+  Actual: false
+Expected: true
+corroborated-live window lost from registry
+window_registry_test.cpp:425: Failure
+Expected equality of these values:
+  keeps.size()
+    Which is: 0
+  1u
+    Which is: 1
+[  FAILED  ] Reconciliation.ScanMissWithLiveProbeKeepsWindow (0 ms)
+ 1 FAILED TEST
+```
+
+GREEN (this commit; verbatim Mac):
+
+```
+[       OK ] Reconciliation.ScanMissWithLiveProbeKeepsWindow (0 ms)
+[       OK ] Reconciliation.ScanMissWithDeadProbeStillRemoves (0 ms)
+[       OK ] Reconciliation.KeptWindowReappearingInScanIsResyncedNotReannounced (0 ms)
+[       OK ] Reconciliation.KeptWindowReportsOneKeepPerMissEpisode (0 ms)
+[       OK ] Reconciliation.KeptWindowRemovedWhenProbeTurnsDead (0 ms)
+[       OK ] Reconciliation.DestroyEventRemovesRegardlessOfLiveProbe (0 ms)
+[       OK ] Reconciliation.HwndReuseAfterRemovalLogsAFreshKeep (0 ms)
+[  PASSED  ] 7 tests.
+```
+
+Mac ctest at this commit: **453/453** (baseline 446 at `e7d1ec4` + 7
+new portable tests; `window_registry_test` 48/48). Win32 targets NOT RUN
+on macOS (AGENTS.md hard rule 2 — never reported as passed).
+
+### Interface-change request (cross-owner — recorded per AGENTS.md, NOT an undocumented opportunistic edit)
+
+The fix adds a portable injectable seam to `core/window_registry.*`
+(window-registry feature; file history RW-H-010/H-WINDOWS, directory
+table `core/` -> H-FOUND) consumed by `win32/windows/Win32WindowSource.*`
+(table H-WINDOWS) + `app/AppController.cpp` (app shell, H-FOUND):
+
+- NEW core API (additive, backward-compatible): `LivenessProbe` typedef,
+  `WindowRegistry::setLivenessProbe()`, `WindowRegistry::CorroboratedKeep`,
+  `WindowRegistry::drainCorroboratedKeeps()`. Default-unset = pre-fix
+  behavior; no existing caller changes.
+- Probe CONTRACT (documented in the header): runs under the registry
+  mutex inside reconcile() — cheap, non-blocking, no throw, NO registry
+  re-entry. IsWindow() satisfies it (handle validation; sends no
+  messages). Future owners of core/window_registry.* must keep the probe
+  call under mu_ and the keep-state cleanup points (scan-sees-window in
+  reconcile; removeRecord).
+- NEW win32 API (next commit): `win32::IsWindowKeyAlive(const
+  std::string&)` — the IsWindow-backed probe (declared in
+  Win32WindowSource.hpp; local HwndFromKey parser copy per the
+  established no-cross-target-dependency pattern).
+- NEW app behavior (next commit): probe wiring in AppController +
+  `window_keep_corroborated {window, reason=scan_miss_iswindow_alive}`
+  log event + `remove_reason` field on `capture.unshare_queued`
+  (disambiguates the diagnosis's hardcoded-trigger-label confusion:
+  "closed" = Destroy win-event vs "unavailable" = reconcile scan miss).
+
+### Follow-ups
+
+- (a) INTEGRATION child: review + FF merge + re-run Mac ctest + PC suite
+  at the merged head (the win32 additions are NOT RUN on macOS).
+- (b) Live E2E confirmation (separate child): launch a UWP/AFH-hosted
+  app; confirm `window_keep_corroborated` appears and the window is NOT
+  removed (no `unshare_queued trigger=registry_remove` for it) and the
+  stream survives. NOT run here (live host PID 14184 / client 16280 and
+  the diagnosis child's CalculatorApp/AFH/charmap processes left
+  untouched).
+- (c) The enumeration-miss mechanism itself remains UNPROVEN — out of
+  scope; the fix is robust to it regardless (kept windows survive any
+  number of persistent misses while IsWindow says alive).
+
 ## HI-BOX-DELIVERED-FRAME-GEOMETRY — #6 delivered-frame clipping + #7 cursor-mapping offset — INTEGRATION MERGE RECORD: MERGED (FF) @ `26fd00d328b046589ebdc19319a11c6b05e8987d` (2026-12-10)
 
 **MERGED (FF) to main @ `26fd00d328b046589ebdc19319a11c6b05e8987d`**

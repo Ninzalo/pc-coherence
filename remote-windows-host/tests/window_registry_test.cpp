@@ -427,6 +427,128 @@ TEST(Reconciliation, ScanMissWithLiveProbeKeepsWindow) {
   EXPECT_EQ(keeps[0].hwnd, "0x30250");
 }
 
+TEST(Reconciliation, ScanMissWithDeadProbeStillRemoves) {
+  // Corroboration must NOT block legitimate removals: the probe says
+  // DEAD (the window really is gone) -> Remove "unavailable" exactly
+  // as before the fix.
+  core::WindowRegistry reg;
+  const std::string id = create(reg, "0x1000", 1);
+  reg.setLivenessProbe([](const std::string&) { return false; });
+  std::vector<core::NativeWindowInfo> scan = {makeInfo("0x2000", 2)};
+  auto n = reg.reconcile(scan, reg.eventSequence());
+  ASSERT_EQ(n.size(), 2u);
+  EXPECT_EQ(n[0].kind, core::RegistryNotificationKind::Announce);
+  EXPECT_EQ(n[1].kind, core::RegistryNotificationKind::Remove);
+  EXPECT_EQ(n[1].window_id, id);
+  EXPECT_EQ(n[1].remove_reason, "unavailable");
+  EXPECT_EQ(reg.size(), 1u);
+  EXPECT_TRUE(reg.drainCorroboratedKeeps().empty());
+}
+
+TEST(Reconciliation, KeptWindowReappearingInScanIsResyncedNotReannounced) {
+  // Recovery: a kept window that a LATER scan does see is re-synced
+  // through the normal merge path — same window_id, no duplicate
+  // Announce, no Remove; the fresh scan geometry applies.
+  core::WindowRegistry reg;
+  const std::string id = create(reg, "0x1000", 1);
+  reg.setLivenessProbe(
+      [](const std::string& hwnd) { return hwnd == "0x1000"; });
+  // Scan 1 misses it -> corroborated keep (no Remove).
+  auto n1 = reg.reconcile({makeInfo("0x2000", 2)}, reg.eventSequence());
+  ASSERT_EQ(n1.size(), 1u);
+  EXPECT_EQ(n1[0].kind, core::RegistryNotificationKind::Announce);
+  ASSERT_TRUE(reg.find(id).has_value());
+
+  // Scan 2 sees it again with fresh geometry -> ONE Update, same id.
+  core::NativeWindowInfo s = makeInfo("0x1000", 1);
+  s.x = 777;
+  auto n2 = reg.reconcile({makeInfo("0x2000", 2), s}, reg.eventSequence());
+  ASSERT_EQ(n2.size(), 1u);
+  EXPECT_EQ(n2[0].kind, core::RegistryNotificationKind::Update);
+  EXPECT_EQ(n2[0].window_id, id);
+  EXPECT_EQ(n2[0].record.x, 777);
+  EXPECT_TRUE(reg.find(id).has_value());
+  EXPECT_EQ(reg.size(), 2u);
+}
+
+TEST(Reconciliation, KeptWindowReportsOneKeepPerMissEpisode) {
+  // Instrumentation bound: a persistently-missed but alive window
+  // reports ONE keep per miss episode — not one per 2 s scan (the
+  // production enumeration miss is persistent). The episode restarts
+  // when a scan sees the window again.
+  core::WindowRegistry reg;
+  create(reg, "0x1000", 1);
+  reg.setLivenessProbe(
+      [](const std::string& hwnd) { return hwnd == "0x1000"; });
+  reg.reconcile({}, reg.eventSequence());  // miss, alive -> keep #1
+  EXPECT_EQ(reg.drainCorroboratedKeeps().size(), 1u);
+  reg.reconcile({}, reg.eventSequence());  // miss again -> silent keep
+  EXPECT_TRUE(reg.drainCorroboratedKeeps().empty());
+  reg.reconcile({makeInfo("0x1000", 1)}, reg.eventSequence());  // seen
+  EXPECT_TRUE(reg.drainCorroboratedKeeps().empty());
+  reg.reconcile({}, reg.eventSequence());  // miss again -> keep #2
+  EXPECT_EQ(reg.drainCorroboratedKeeps().size(), 1u);
+}
+
+TEST(Reconciliation, KeptWindowRemovedWhenProbeTurnsDead) {
+  // A kept window whose probe later reports DEAD (the window really
+  // went away while the scans kept missing it) is removed THEN —
+  // corroboration defers removal, it never blocks it forever.
+  core::WindowRegistry reg;
+  const std::string id = create(reg, "0x1000", 1);
+  bool alive = true;
+  reg.setLivenessProbe([&alive](const std::string& hwnd) {
+    return hwnd == "0x1000" && alive;
+  });
+  reg.reconcile({}, reg.eventSequence());  // miss, alive -> kept
+  ASSERT_TRUE(reg.find(id).has_value());
+  alive = false;  // the window really died
+  auto n = reg.reconcile({}, reg.eventSequence());  // miss, dead -> removed
+  ASSERT_EQ(n.size(), 1u);
+  EXPECT_EQ(n[0].kind, core::RegistryNotificationKind::Remove);
+  EXPECT_EQ(n[0].window_id, id);
+  EXPECT_EQ(n[0].remove_reason, "unavailable");
+  EXPECT_FALSE(reg.find(id).has_value());
+}
+
+TEST(Reconciliation, DestroyEventRemovesRegardlessOfLiveProbe) {
+  // Corroboration is scoped to the SCAN-MISS path: an explicit DESTROY
+  // event is strong evidence and removes the window even when the
+  // probe would say alive (the handle is mid-destruction — IsWindow
+  // can still report true for it).
+  core::WindowRegistry reg;
+  const std::string id = create(reg, "0x1000", 1);
+  reg.setLivenessProbe([](const std::string&) { return true; });
+  auto n = reg.applyEvent(ev(core::WinEventKind::Destroy, minimal("0x1000")));
+  ASSERT_EQ(n.size(), 1u);
+  EXPECT_EQ(n[0].kind, core::RegistryNotificationKind::Remove);
+  EXPECT_EQ(n[0].window_id, id);
+  EXPECT_EQ(n[0].remove_reason, "closed");
+  EXPECT_FALSE(reg.find(id).has_value());
+  EXPECT_TRUE(reg.drainCorroboratedKeeps().empty());
+}
+
+TEST(Reconciliation, HwndReuseAfterRemovalLogsAFreshKeep) {
+  // removeRecord clears the keep-state: a REUSED hwnd (Windows reuses
+  // handle values) that is later scan-missed + probe-alive reports a
+  // FRESH keep — the stale keep-state must not swallow it.
+  core::WindowRegistry reg;
+  create(reg, "0x1000", 1);
+  bool alive = true;
+  reg.setLivenessProbe([&alive](const std::string& hwnd) {
+    return hwnd == "0x1000" && alive;
+  });
+  reg.reconcile({}, reg.eventSequence());  // miss, alive -> keep #1
+  ASSERT_EQ(reg.drainCorroboratedKeeps().size(), 1u);
+  alive = false;
+  reg.reconcile({}, reg.eventSequence());  // miss, dead -> removed
+  ASSERT_EQ(reg.size(), 0u);
+  alive = true;
+  create(reg, "0x1000", 9);  // hwnd reused: a NEW window (fresh UUID)
+  reg.reconcile({}, reg.eventSequence());  // miss, alive -> keep #2
+  ASSERT_EQ(reg.drainCorroboratedKeeps().size(), 1u);
+}
+
 TEST(Reconciliation, ScanWinsForCurrentTruth) {
   core::WindowRegistry reg;
   create(reg, "0x1000", 1);

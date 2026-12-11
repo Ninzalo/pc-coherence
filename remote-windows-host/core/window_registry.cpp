@@ -445,6 +445,11 @@ void WindowRegistry::removeRecord(const std::string& hwnd,
   const WindowRecord rec = it->second;
   by_hwnd_.erase(it);
   id_to_hwnd_.erase(rec.window_id);
+  // HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE: the record is gone —
+  // clear any corroborated-keep state so a REUSED hwnd (Windows reuses
+  // handle values) never inherits the stale keep-state (it must report
+  // a fresh keep episode if it is later scan-missed + probe-alive).
+  corroborated_kept_hwnds_.erase(hwnd);
 
   for (auto& [sid, s] : sessions_) {
     if (s.anchor_window_id == rec.window_id) s.anchor_window_id.reset();
@@ -787,11 +792,9 @@ void WindowRegistry::emitReannounce(const WindowRecord& rec,
 // ------------------------------------------------------------- reconciliation
 
 // HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE: the corroborated-remove
-// seam (contract: window_registry.hpp). CONTRACT-SEAM COMMIT: the
-// probe is STORED here but reconcile() does NOT consult it yet — the
-// pre-fix behavior (a scan miss removes unconditionally) is kept
-// intentionally so the regression test lands RED first (TDD
-// seam-then-flip; the flip is the follow-up commit).
+// seam (contract: window_registry.hpp). The probe runs under mu_
+// inside reconcile() — see the CONTRACT comment there (cheap,
+// non-blocking, no registry re-entry).
 void WindowRegistry::setLivenessProbe(LivenessProbe probe) {
   std::lock_guard<std::mutex> lk(mu_);
   liveness_probe_ = std::move(probe);
@@ -822,6 +825,11 @@ std::vector<RegistryNotification> WindowRegistry::reconcile(
       continue;
     }
     WindowRecord& rec = it->second;
+    // HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE: the scan SEES this
+    // window — fresh enumeration evidence. Clear any corroborated-keep
+    // state so a LATER miss + probe-alive reports a fresh keep episode
+    // (and a probe-dead miss can remove it again).
+    corroborated_kept_hwnds_.erase(info.hwnd);
 
     // SCAN WINS for current truth — unless a field group was touched by a
     // newer event (EVENTS WIN for history: a stale scan never clobbers it).
@@ -914,10 +922,38 @@ std::vector<RegistryNotification> WindowRegistry::reconcile(
   }
 
   // Missed DESTROY: tracked but absent from the scan.
+  // HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE: a scan miss is WEAK
+  // evidence of death — the host's EnumWindows scan provably misses
+  // live AFH/XAML-hosted top-levels that external probes enumerate
+  // every second, and the pre-fix removals were never re-detected (no
+  // recovery path; docs/STATUS.md). When a liveness probe is set, a
+  // missed window gets a second opinion FIRST: probe-alive -> KEEP
+  // (no Remove; the next scan that sees the window re-syncs it through
+  // the normal merge path above; probe-dead -> remove as before).
+  // Keep-state makes the instrumentation ONE drainCorroboratedKeeps
+  // entry per miss episode, not one per scan.
   std::vector<std::string> gone;
   for (const auto& [hwnd, rec] : by_hwnd_)
     if (!seen.count(hwnd)) gone.push_back(hwnd);
-  for (const auto& hwnd : gone) removeRecord(hwnd, "unavailable", out);
+  for (const auto& hwnd : gone) {
+    if (liveness_probe_ && liveness_probe_(hwnd)) {
+      auto it = by_hwnd_.find(hwnd);
+      if (it != by_hwnd_.end()) {
+        if (corroborated_kept_hwnds_.insert(hwnd).second) {
+          // First keep of this miss episode: record it for the app
+          // layer's window_keep_corroborated log. Bounded (oldest
+          // dropped) so an undrained registry cannot grow without
+          // bound.
+          constexpr size_t kMaxCorroboratedKeeps = 256;
+          if (corroborated_keeps_.size() >= kMaxCorroboratedKeeps)
+            corroborated_keeps_.erase(corroborated_keeps_.begin());
+          corroborated_keeps_.push_back({it->second.window_id, hwnd});
+        }
+        continue;  // corroborated keep: the window stays tracked
+      }
+    }
+    removeRecord(hwnd, "unavailable", out);
+  }
 
   // HI-BOX-NO-VIDEO-FIX-V3 (Fix 1): the same end-of-batch re-anchor
   // sweep as applyEvent (after the missed-destroy removals — a
