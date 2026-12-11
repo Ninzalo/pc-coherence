@@ -51,25 +51,52 @@ class FakeSource : public core::ICaptureSurfaceSource {
 
   core::CaptureError startSurface(const core::CaptureSurfaceRequest& req,
                                   core::IFrameConsumer& consumer) override {
-    std::lock_guard<std::mutex> lk(mu_);
-    starts_[req.window_id]++;
-    start_geos_[req.window_id].push_back(
-        {req.width_px, req.height_px, req.dpi_scale_percent,
-         req.frame_request_fps, req.frame_request_fps_live != nullptr});
-    // A NULL std::function assigned into an optional would still
-    // register as "has a value" — store presence explicitly.
-    if (req.frame_request_fps_live)
-      last_frame_req_live_ = req.frame_request_fps_live;
-    else
-      last_frame_req_live_.reset();
-    auto it = fail_next_starts_.find(req.window_id);
-    if (it != fail_next_starts_.end() && it->second > 0) {
-      it->second--;
-      running_[req.window_id] = false;
-      return core::CaptureError::SourceClosed;  // scripted adapter failure
+    bool deliver_during = false;
+    core::CaptureError result = core::CaptureError::None;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      starts_[req.window_id]++;
+      start_geos_[req.window_id].push_back(
+          {req.width_px, req.height_px, req.dpi_scale_percent,
+           req.frame_request_fps, req.frame_request_fps_live != nullptr});
+      // A NULL std::function assigned into an optional would still
+      // register as "has a value" — store presence explicitly.
+      if (req.frame_request_fps_live)
+        last_frame_req_live_ = req.frame_request_fps_live;
+      else
+        last_frame_req_live_.reset();
+      auto it = fail_next_starts_.find(req.window_id);
+      if (it != fail_next_starts_.end() && it->second > 0) {
+        it->second--;
+        running_[req.window_id] = false;
+        result = core::CaptureError::SourceClosed;  // scripted adapter failure
+      } else {
+        running_[req.window_id] = true;
+        consumers_[req.window_id] = &consumer;
+        if (frame_during_start_.has_value() &&
+            *frame_during_start_ == req.window_id) {
+          frame_during_start_.reset();
+          deliver_during = true;
+        }
+      }
     }
-    running_[req.window_id] = true;
-    consumers_[req.window_id] = &consumer;
+    if (result != core::CaptureError::None) return result;
+    if (deliver_during) {
+      // HI-BOX-INITIAL-FRAME-FIX: deliver OUTSIDE the lock (the same
+      // discipline as emit()): the consumer callback runs manager code
+      // that takes the manager lock — emitting under this source's lock
+      // would nest the two locks in the wrong order.
+      core::CapturedFrame f;
+      f.window_id = req.window_id;
+      f.seq = 0;
+      f.timestamp_us = 1;
+      f.width = req.width_px;
+      f.height = req.height_px;
+      f.format = core::CaptureFrameFormat::Bgra8;
+      f.pixels.assign(static_cast<size_t>(req.width_px) * req.height_px * 4,
+                      0x11);
+      consumer.onCapturedFrame(f);
+    }
     return core::CaptureError::None;
   }
 
@@ -90,6 +117,17 @@ class FakeSource : public core::ICaptureSurfaceSource {
   void scriptSourceClosedOnNextStart(const std::string& window_id, int n) {
     std::lock_guard<std::mutex> lk(mu_);
     fail_next_starts_[window_id] = n;
+  }
+
+  // HI-BOX-INITIAL-FRAME-FIX: script a frame delivery DURING
+  // startSurface — the WGC free-threaded pool can deliver the initial
+  // composite while StartCapture is still on the start call stack
+  // (before the manager's post-start Running transition). The frame
+  // goes through the consumer exactly like a real FrameArrived.
+  // One-shot (consumed by the matching startSurface).
+  void scriptFrameDuringStart(const std::string& window_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    frame_during_start_ = window_id;
   }
 
   // Deliver a frame / async error through the stored consumer.
@@ -146,6 +184,7 @@ class FakeSource : public core::ICaptureSurfaceSource {
   std::map<std::string, std::vector<StartRec>> start_geos_;
   std::map<std::string, core::IFrameConsumer*> consumers_;
   std::map<std::string, int> fail_next_starts_;
+  std::optional<std::string> frame_during_start_;
   std::optional<std::function<uint32_t()>> last_frame_req_live_;
 };
 
@@ -711,6 +750,32 @@ TEST(CapturePipeline, ConsentRequiredTypedErrorIsSurfaced) {
   EXPECT_FALSE(mgr.isShared(id));
   EXPECT_EQ(mgr.sharedCount(), 0u);
   EXPECT_EQ(consent_src.calls, 1);  // exactly one attempt, never retried
+}
+
+// ------------------------------------------------- initial-composite race
+
+// HI-BOX-INITIAL-FRAME-FIX: the WGC free-threaded pool can deliver the
+// initial composite WHILE startSurface is still on the stack (StartCapture
+// is issued inside it; the manager's Running transition only follows the
+// call). Pre-fix onCapturedFrame dropped every frame whose session was not
+// Running, silently eating the initial composite — for a static XAML
+// window that ONE frame is the stream's entire content (production
+// 2026-12-11: arrived=1 / emitted=1 / frames_stored=0 across ~70 min and
+// 126371 cadence invalidations). A frame delivered during the start call
+// must count as received and reach the encoder.
+TEST(CapturePipeline, FrameDeliveredDuringStartSurfaceIsNotDropped) {
+  Fixture fx;
+  fx.start();
+  const std::string id = createWin(fx.reg, *fx.mgr, "0x1", 100);
+  fx.source.scriptFrameDuringStart(id);
+  EXPECT_EQ(fx.share(id), core::CaptureError::None);
+  // The frame delivered inside startSurface (before the post-start state
+  // transition) must be counted, not silently dropped.
+  EXPECT_EQ(fx.mgr->metrics(id).frames_received, 1u);
+  // ... and it must flow through the worker to the encoder.
+  auto st = fx.factory.current(id);
+  ASSERT_TRUE(st != nullptr);
+  ASSERT_TRUE(waitFor([&] { return st->encoded.load() >= 1; }));
 }
 
 // --------------------------------------------------- per-window behavior

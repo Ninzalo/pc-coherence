@@ -10,6 +10,92 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
+## HI-BOX-INITIAL-FRAME-DROP — the initial composite delivered DURING startSurface was silently dropped (pre-Running drop) — FIX CHILD: branch pushed, UNMERGED (2026-12-11)
+
+**Symptom (production, image `b8ae905`, session `eb6af25e`, 2026-12-11):**
+the streamed Calculator (UWP/XAML, AFH-hosted) window captured exactly ONE
+frame (`[wgc] stop ... arrived=1 ... emitted=1 frame_req=126371`) over
+~70 minutes / 126371 cadence invalidations, and `frames_stored=0` — the
+client stayed blank. The zero-frame cadence root cause (XAML ignores
+external WM_PAINT invalidation) was proven by the prior diagnostic child;
+this entry closes the SECOND loss point on the same frame path.
+
+**Mechanism (PROVEN — code + deterministic RED test):**
+`WgcCaptureSource::startSurface` issues `StartCapture` synchronously (the
+free-threaded WGC pool can deliver the initial composite on its OWN thread
+while startSurface is still on the stack), and it runs OUTSIDE
+`impl_->mu`. The manager's `state = Running` transition only happened AFTER
+startSurface returned (`capture_session_manager.cpp` start + resume paths),
+and `onCapturedFrame` silently drops every frame whose session is not
+Running (`if (s.state != Running) return;` — no counter, no log). A frame
+arriving inside that window was eaten with zero observability. For a static
+XAML window the initial composite is the ONLY frame the window will ever
+produce (content-change frames DO reach WGC — see the diagnosis record
+below), so losing it made the stream permanently frameless.
+
+**Fix (this branch, `core/capture_session_manager.cpp`, both paths):**
+the Running transition (state + metrics.state + surface_started) is
+pre-set BEFORE `startSurface` is called — in `startSession` (share path)
+and in the registry-notify resume path (restore). Safety: a FAILED
+startSurface never reaches `StartCapture` (it is the last step of
+`startOnThread`; every failure path returns before it), so no frame can
+arrive in the failure window; the error paths roll the pre-set state back
+(SourceClosed -> Ended, hard fail -> Inactive + gate discard, resume fail
+-> Paused). `surface_starts` still counts once per successful start.
+Worker + encoder are created/spawned BEFORE startSurface on both paths,
+so an early frame flows gate -> worker -> encoder like any other.
+
+**TDD evidence:**
+- RED (pre-fix, verbatim): `capture_pipeline_test.cpp:774: Failure ...
+  fx.mgr->metrics(id).frames_received Which is: 0 / 1u Which is: 1` +
+  `capture_pipeline_test.cpp:778: Failure Value of: waitFor([&] { return
+  st->encoded.load() >= 1; }) Actual: false` — `[ FAILED ]
+  CapturePipeline.FrameDeliveredDuringStartSurfaceIsNotDropped (5000 ms)`.
+- GREEN (post-fix): `[ OK ]
+  CapturePipeline.FrameDeliveredDuringStartSurfaceIsNotDropped (0 ms)`.
+- Test seam: `FakeSource::scriptFrameDuringStart` delivers a frame through
+  the consumer INSIDE startSurface (outside the fake's lock — the emit()
+  discipline), deterministically reproducing the pool-delivery-during-start
+  race.
+- Suites: `capture_pipeline_test` 55/55; full portable ctest **454/454
+  (100%)** on macOS (baseline 453 + this test). Win32 capture targets do
+  NOT compile on macOS: **NOT RUN** (the diff touches only portable
+  `core/` + tests; `win32/capture/` is byte-untouched).
+
+**Diagnosis records carried by this branch (no code change):**
+- UNKNOWN #1 SETTLED (definitive, session-1 probe + UIA): genuine
+  CONTENT-CHANGE frames DO reach WGC for XAML/AFH windows. Fresh Calculator
+  (AFH 17468, maximized so the probe's largest-visible selection picked it
+  over a Settings sibling), `wgc_probe.exe` per-phase counts: settle=1
+  (initial composite), P0=0, **P1=5 (first_ms=2379)**, P2=0, P3=0 — while
+  ALL FIVE UIA Invoke presses were display-verified (0 -> 7 -> "7 +" -> 3
+  -> 10, readback 2-5 ms). Control (prior zero-afh run, same AFH class,
+  invalidation-only, zero presses): 0 frames across P0-P4. So XAML ignores
+  external invalidation (cadence can never substitute for real content
+  changes) but DOES recomposite on genuine content changes — the
+  "show the share-time state + live-update on interaction" model is
+  viable for UWP apps, PROVIDED the initial frame survives (this fix) and
+  the encoder emits it (see caveat).
+- UNKNOWN #2 caveat (NOT fixed here — H-MEDIA territory): the emitted
+  initial frame reaching the encoder is still not sufficient for a STATIC
+  window: the in-box software H264 MFT buffers ~18 inputs of lookahead
+  before its first output AU (`win32/video/h264_encoder_mf.cpp` header
+  comment), so a 1-frame stream delivers 0 packets until ~18 further
+  inputs or teardown. In the production instance this is
+  observationally EQUIVALENT to the pre-Running drop (both yield
+  frames_stored=0, no stall event — the watchdog's feed-recency exemption
+  hides a single-feed stream by design). This fix removes the silent
+  manager-side loss and is required for the viable model; the sparse-stream
+  encoder flush (or an equivalent) remains an open H-MEDIA item.
+
+**Ownership note for the integrator:** the diff is `core/` (directory
+table -> H-FOUND) + `tests/`; `core/capture_session_manager.cpp` file
+history is the media-pipeline fix stream (the standing convention
+adjudicates file-level ownership; the task packet pre-adjudicated `core/`
+as H-FOUND territory for this fix). `win32/capture/`, `protocol/`, and the
+client tree are byte-untouched. No secrets; structured logs only (no new
+log lines — the fix is ordering-only).
+
 ## HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE — corroborated remove (IsWindow second opinion) + keep instrumentation — INTEGRATION MERGE RECORD: MERGED (FF) @ `7eba51bb7888aef1f0f199c145a79335765b9d2a` (2026-12-11)
 
 **MERGED (FF) to main @ `7eba51bb7888aef1f0f199c145a79335765b9d2a`** —

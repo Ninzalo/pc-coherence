@@ -984,6 +984,27 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
   // (fresh frames + IDR).
   const bool start_surface = !(record.minimized &&
                                cfg.minimize_policy == MinimizePolicy::Pause);
+  // HI-BOX-INITIAL-FRAME-FIX: the Running transition MUST happen-
+  // before startSurface. startSurface issues StartCapture
+  // synchronously, and the WGC free-threaded pool can deliver the
+  // initial composite on its OWN thread while startSurface is still
+  // on the stack — onCapturedFrame drops every frame whose session
+  // is not Running, so the old transition-after-start ordering
+  // silently ate the initial composite (production 2026-12-11:
+  // arrived=1 / emitted=1 / frames_stored=0 across ~70 min and
+  // 126371 cadence invalidations — for a static XAML window that
+  // ONE frame is the stream's entire content). A FAILED startSurface
+  // never reaches StartCapture (it is the last step of startOnThread;
+  // every failure path returns before it), so no frame can arrive in
+  // the failure window — the error paths below roll the pre-set state
+  // back (SourceClosed -> Ended, hard fail -> Inactive + gate
+  // discard). RED test: FrameDeliveredDuringStartSurfaceIsNotDropped.
+  if (start_surface) {
+    std::lock_guard<std::mutex> mu(impl_->mu);
+    s->surface_started = true;
+    s->state = CaptureSessionState::Running;
+    s->metrics.state = CaptureSessionState::Running;
+  }
   CaptureError err = CaptureError::None;
   if (start_surface) {
     CaptureSurfaceRequest req;
@@ -1023,9 +1044,8 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
         failed_hard = true;
       }
     } else if (start_surface) {
-      s->surface_started = true;
-      s->state = CaptureSessionState::Running;
-      s->metrics.state = CaptureSessionState::Running;
+      // State was pre-set to Running above (HI-BOX-INITIAL-FRAME-FIX —
+      // the initial composite can arrive DURING startSurface).
       s->metrics.surface_starts++;
     } else {
       s->surface_started = false;
@@ -1249,6 +1269,16 @@ void CaptureSessionManager::onRegistryNotification(const RegistryNotification& n
         // client's target may have changed while the window was
         // minimized).
         applyFrameRequestPolicy(impl_->config, it->second->window_id, req);
+        // HI-BOX-INITIAL-FRAME-FIX: the Running transition happens-
+        // before startSurface (same race as the start path — the WGC
+        // pool can deliver the post-restore composite WHILE
+        // startSurface is on the stack, and onCapturedFrame drops
+        // non-Running frames). A failed startSurface never reaches
+        // StartCapture, so the failure branch below rolls the state
+        // back to Paused cleanly.
+        it->second->surface_started = true;
+        it->second->state = CaptureSessionState::Running;
+        it->second->metrics.state = CaptureSessionState::Running;
       }
     }
     CaptureError err = CaptureError::None;
@@ -1264,9 +1294,8 @@ void CaptureSessionManager::onRegistryNotification(const RegistryNotification& n
       if (it == impl_->sessions.end()) return;
       Session& s = *it->second;
       if (err == CaptureError::None) {
-        s.surface_started = true;
-        s.state = CaptureSessionState::Running;
-        s.metrics.state = CaptureSessionState::Running;
+        // State was pre-set to Running above (HI-BOX-INITIAL-FRAME-FIX
+        // — the post-restore composite can arrive DURING startSurface).
         s.metrics.surface_starts++;
         s.metrics.keyframe_requests++;  // IDR after resume
         {
@@ -1289,7 +1318,14 @@ void CaptureSessionManager::onRegistryNotification(const RegistryNotification& n
         s.keyframe_pending.store(true);
         resumed = &s;
       } else {
-        s.metrics.error_count++;  // stays Paused; the next restore retry
+        // HI-BOX-INITIAL-FRAME-FIX: roll back the pre-set Running
+        // (a failed startSurface never reached StartCapture, so no
+        // frame arrived in the window). The session stays Paused; the
+        // next restore retry starts it again.
+        s.surface_started = false;
+        s.state = CaptureSessionState::Paused;
+        s.metrics.state = CaptureSessionState::Paused;
+        s.metrics.error_count++;  // the next restore retry
         // HI-BOX-VIDEO-FIX (H-MEDIA): this failure used to be
         // metrics-only — invisible in the host log. Report it to the
         // encoded sink (the app layer logs the WARN event
