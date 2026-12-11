@@ -10,7 +10,150 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
-## HI-BOX-SPARSE-STREAM-FLUSH — a sparse / 1-frame stream now emits its access unit IMMEDIATELY (low-latency encoder mode) — FIX CHILD: branch pushed, UNMERGED (2026-12-11)
+## HI-BOX-SPARSE-STREAM-FLUSH — a sparse / 1-frame stream now emits its access unit IMMEDIATELY (low-latency encoder mode) — INTEGRATION MERGE RECORD: MERGED (FF) @ `2dd29f3cb9a33a7d4b04030671a54ad6f2570857` (2026-12-11)
+
+**MERGED (FF) to main @ `2dd29f3cb9a33a7d4b04030671a54ad6f2570857`** —
+fast-forward from base `3ea72134e46fd59a3f3aef8616ecf6ece1b5e8d7`
+(== origin/main pre-merge; `git merge --ff-only`, no merge commit;
+`git diff <branch>..main` empty). 2 commits: `562e09d` test(win32) the
+RED sparse-stream contract tests (+130, pure addition), `2dd29f3`
+fix(win32) low-latency encode (+49/−7 cpp, +4/−3 hpp, +96 this doc).
+4 files, +279/−10: `win32/video/h264_encoder_mf.{cpp,hpp}`,
+`tests/win32_h264_encoder_test.cpp`, `docs/STATUS.md`. The full technical
+record (mechanism, probe table, author's TDD evidence) is the fix child's
+entry below — this record adds the independent-review verdict +
+integration re-verification.
+
+**Independent review (INTEGRATION child — NOT the author; every claim
+re-verified against the code and live runs, not the self-report):**
+
+- (a) Minimalism: the functional delta is exactly THREE lines in
+  `setupMft` — `attrs->SetUINT32(MF_LOW_LATENCY, TRUE)` + HRESULT capture
+  + the one-line stderr mirror. All other hunks are comments (3 cpp hunks
+  + 1 hpp hunk reviewed line-by-line; the `feed_count = sync ? 24 : 8`
+  line is untouched context). CONFIRMED.
+- (b) Ordering + every-candidate coverage: the attribute is set right
+  after `MF_TRANSFORM_ASYNC_UNLOCK` (h264_encoder_mf.cpp:1177), far
+  before `SetOutputType` (:1319) / `SetInputType` (:1379, :1402);
+  `setupMft` is the single setup path for BOTH the per-candidate smoke
+  (`tryCandidate`, :1546) and the adopted production MFT (`start()`,
+  :1027) -> every candidate gets it. Live-verified: every candidate
+  logged `low_latency candidate=<name> hr=00000000` before negotiation.
+  CONFIRMED.
+- (c) Structured logging only: the mirror emits MFT name + HRESULT only
+  (`[h264-enc] low_latency candidate=%s hr=%08X`) — no secrets, no frame
+  contents, no user data; consistent with the existing `[h264-enc]`
+  mirror family. CONFIRMED.
+- (d) Error path: best-effort — the HRESULT is logged but NOT fatal; an
+  MFT that refuses the attribute keeps pre-fix behavior and the retained
+  24-frame sync smoke envelope still covers its lookahead; the null-attrs
+  guard is unchanged. No new failure mode. CONFIRMED.
+- (e) Scope: `git diff --name-status` main..branch = exactly the 4 files
+  above; `core/`, `protocol/`, `network/`, `app/` and the ENTIRE client
+  tree byte-identical (empty diff); canonical proto sha256
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  identical on main and branch — no contract drift, no interface-change
+  request needed. CONFIRMED.
+- (f) Doc-citation sweep: every hex token in the fix child's STATUS text
+  resolves (`447584f`, `562e09d` via `git rev-parse --verify`;
+  `b8ae905`/`eb6af25e` are deploy-image/session ids, not git SHAs); no
+  37-40-hex tokens. CONFIRMED.
+- (g) Test quality: the two new tests exercise the REAL MfH264Encoder
+  against the REAL in-box MFT (no mocks), bounded pump-poll waits (no
+  fixed-sleep assertions; the 800 ms idle gap is scenario setup), honest
+  GTEST_SKIP when no encoder is available in the session context, and
+  assert the §9.5 first-packet contract (keyframe + in-band SPS/PPS +
+  IDR), source_seq pass-through, post-gap annex-B validity, and non-dead
+  stop. Pure addition. CONFIRMED.
+
+**Ownership adjudication:** the change lives in
+`win32/video/h264_encoder_mf.{cpp,hpp}` — the coarse AGENTS.md table
+assigns `remote-windows-host/win32/` to the "H-* module owner";
+`git log --follow` on the file shows an unbroken `fix(video)`/H-MEDIA
+encoder history. File-level ownership wins: H-MEDIA territory, no
+cross-owner edit, no `core/` seam. ACCEPT.
+
+**Independent RED reproduction (INTEGRATION child — isolated
+git-archive tree `C:\rwh\sparse-int`, session 0, SHA256-verified
+uploads, never the runner checkout nor `C:\rwh\build`):** the two encoder
+files were reverted to pre-fix `562e09d` (git-archive tarballs) while the
+branch-head tests were kept, then a FRESH isolated build (162 TUs
+compiled, including the encoder TU from the reverted 89,168-byte source
+with 0 `MF_LOW_LATENCY` occurrences). Verbatim RED:
+`[h264-test] sparse_initial outputs=0 elapsed_ms=2028` +
+`win32_h264_encoder_test.cpp(714): error: Value of: got / Actual: false /
+Expected: true` + `a 1-frame (sparse) stream produced NO access unit
+within 2000 ms (outputs=0, encoder: H264 Encoder MFT, firstError: )` +
+`[  FAILED  ] H264EncoderMf.SparseSingleFrameEmitsPromptly (24351 ms)`;
+resume test: line 750 `the initial frame of a sparse stream produced no
+access unit within 2000 ms (encoder: H264 Encoder MFT, firstError: )` +
+`[  FAILED  ] ...SparseResumeAfterIdleGapEmitsPromptly (24175 ms)`;
+`0% tests passed, 2 tests failed out of 2` (ctest exit 8). Matches the
+author's RED values (elapsed 2050/2028, same source lines). Restore +
+forced-recompile build (git-archive tarballs carry commit-time mtimes —
+ninja initially skipped the recompile with "no work to do"; fresh mtimes
+forced, and the build log shows the encoder TU + test TU rebuilt and both
+executables relinked) -> verbatim GREEN:
+`[h264-enc] low_latency candidate=H264 Encoder MFT hr=00000000` (the real
+MFT honored the attribute) + `[h264-test] sparse_initial outputs=1
+elapsed_ms=55` + `[h264-test] sparse_resume before=1 after=2
+elapsed_ms=63` + `[       OK ]` both + encoder suite `100% tests passed
+out of 8` (the four pre-existing encode tests now 22.74/25.44/22.82/24.87
+s each — the lookahead-removal side effect reproduces; `OnDemandKeyframe`
+still passes).
+
+**Suite results (INTEGRATION child, both re-verified independently):**
+- Mac portable ctest, branch head: **454/454 (100%)** (21.65 s). Merged
+  head (main @ `2dd29f3`, same tree): **454/454 (100%)** (22.28 s).
+  Win32 targets **NOT RUN** on macOS (they do not compile there — by
+  design; recorded NOT RUN, never PASS).
+- PC full suite, branch head, isolated git-archive build (fresh
+  configure + build): `99% tests passed, 1 tests failed out of 519`
+  (real 212.85 s), 6 honest session-0 **SKIPPED** — NOT PASS (no desktop/
+  consent in session 0): `WgcCapture.HermeticConsentGatedPipeline`,
+  `WgcCaptureCadence.ProductionCadenceDrivesFrames`,
+  `WgcCaptureH264.LiveWgcEncodeToH264`,
+  `WgcCaptureH264.LiveWgcEncodeToMediaChannel`,
+  `SustainedDelivery.SoftwareEncoderSustainsEncodingAndDelivery`,
+  `MediaE2E.RealWindowToH264OverMediaChannel`. The two new sparse tests
+  RAN and PASSED in session 0 (the in-box software encoder works
+  headless).
+- The 1 failure is a classified PRE-EXISTING FLAKE hit, NOT a regression
+  (house rule applied): `MediaServerTest.ContinuousFeedMonotonicSeq-
+  DeliversEveryFrame` failed once in the full run —
+  `media_server_test.cpp(732): server.packetsSent() Which is: 9` vs
+  `10u` (86 ms) while the client-side `readPacket` loop had received all
+  10 packets (a stale server-side diagnostic-counter read — a member of
+  the documented async-counter-race class). Isolated rerun: **5/5
+  iterations PASSED**. Structurally unrelated to this diff:
+  `media_server_test` compiles only the portable app-layer sources
+  (`PairedKeyStore.cpp`, `LatestFrameStore.cpp` + the portable media
+  stack) and links NO encoder code; the test is portable and passed in
+  both Mac runs today. Recorded and routed to the existing
+  async-counter-race root-cause class; not a merge blocker.
+
+**PC hygiene:** live host PID 20128 (image `b8ae905`, session 1, ports
+47987/47988) alive and UNDISTURBED before/after every phase (LISTENING +
+both client ESTABLISHED connections intact); `C:\rwh\pc-coherence`
+(`b8ae905`, clean) and `C:\rwh\build\rwh-host.exe` (13:21, 3,325,440 B)
+untouched; nothing installed, no ConsentStore writes, no debugger, no
+process killed; PC left ON. ALL integration artifacts deleted afterwards
+(`C:\rwh\sparse-int` incl. tarballs/scripts/logs, plus the fix child's
+LEFTOVER `C:\rwh\sparse` probe/red-build residue — found present despite
+the fix child's report of deletion; removed). Operational note for future
+isolated runs: `git archive` tarballs carry commit-time mtimes — when
+reverting/restoring sources into an EXISTING build dir, force fresh mtimes
+(or use a fresh build dir) or ninja skips the recompile ("no work to do")
+and silently tests the old objects.
+
+**Caveats / follow-ups:** together with the already-merged initial-
+composite fix (`447584f`), this completes the zero-frame/XAML-video fix
+chain (capture half + encoder half). The fix is effective only once
+DEPLOYED — the running host image `b8ae905` predates it. The LIVE
+end-to-end confirmation (static XAML window -> visible video) is a
+SEPARATE PENDING E2E GATE child — NOT run here and NOT claimed. The AFH
+window-tracking enumeration-miss mechanism and the async-counter-race
+flake class remain routed to their dedicated root-cause tasks.
 
 **Symptom (production, image `b8ae905`, session `eb6af25e`, 2026-12-11):**
 the streamed Calculator (UWP/XAML, AFH-hosted) window produced
