@@ -51,9 +51,10 @@ struct IMFMediaEvent;
 //   pumpUntil's sync branch): the probe produced 47 outputs / 30574
 //   bytes / a valid Annex-B IDR+SPS+PPS first access unit that way,
 //   in session 0 AND interactive. Sync candidates need a >=24-frame
-//   smoke burst — the software MFT buffers ~18 inputs (lookahead)
-//   before its first output, so the 8-frame async burst yields zero
-//   output from it.
+//   smoke burst — the software MFT buffered ~18 inputs (lookahead)
+//   before its first output pre-HI-BOX-SPARSE-STREAM-FLUSH; setupMft now
+//   sets MF_LOW_LATENCY=TRUE (measured: the lookahead collapses to one
+//   input), so the burst is a conservative envelope, not a requirement.
 // * Candidate selection is BY BEHAVIOR, not by registry order: start()
 //   probes each candidate on a FRESH, disposable MFT (activation,
 //   negotiation, a throwaway smoke encode — 8 frames for async

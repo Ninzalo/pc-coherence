@@ -31,6 +31,18 @@
 //    frames because it buffers ~18 inputs of lookahead before the
 //    first output. The async event-model path for the hardware MFTs
 //    is unchanged.
+//  * HI-BOX-SPARSE-STREAM-FLUSH (2026-12-11): setupMft sets
+//    MF_LOW_LATENCY=TRUE on EVERY candidate before the media types.
+//    Measured against the real software MFT on this PC: the ~18-input
+//    lookahead collapses to ONE input (1 fed frame -> 1 access unit
+//    with in-band SPS/PPS + IDR, 2640 bytes at 320x200), which is what
+//    makes a SPARSE stream (a static window's initial composite, or an
+//    interaction frame after an idle gap) deliver at all — pre-fix such
+//    a stream emitted NOTHING until ~18 further inputs or teardown.
+//    CODECAPI low-latency/real-time are NOT supported by that MFT
+//    (SetValue E_NOTIMPL) and MFT_MESSAGE_COMMAND_DRAIN re-primes the
+//    lookahead, so the attribute is the fix; the 24-frame sync smoke
+//    burst stays as a conservative envelope (harmless under 1:1).
 //  * Output layout (pinned to the merged client decode pipeline,
 //    remote-windows-client/Sources/RemoteWindowsApp/Video/VideoPipeline.swift:
 //    10-16, 131-166, 226, 277-282): annex-B access unit per EncodedFrame;
@@ -1138,6 +1150,33 @@ bool MfH264Encoder::setupMft(IMFActivate* act, const std::string& name,
   t->GetAttributes(&attrs);
   if (attrs) {
     attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, 1);
+    // HI-BOX-SPARSE-STREAM-FLUSH (2026-12-11): LOW-LATENCY mode, set
+    // BEFORE the media types (the documented order for an encoder
+    // attribute) and for EVERY candidate. Remote desktop favors latency
+    // over compression: a sparse stream (one frame, or interaction
+    // frames after an idle gap) must emit its access unit NOW, not after
+    // the encoder's lookahead fills.
+    //
+    // Probe-measured on this PC against the REAL in-box software
+    // "H264 Encoder MFT" (C:\rwh\sparse\sparse_probe.cpp, session 0,
+    // 2026-12-11, 320x200@30):
+    //   no attribute        -> 1 input: 0 outputs in 2000 ms; the first
+    //                          output appears at input 18 (the ~18-input
+    //                          lookahead this attribute removes);
+    //   MF_LOW_LATENCY=TRUE -> 1 input: 1 output (IDR + in-band SPS/PPS,
+    //                          2640 bytes) within the same poll; the
+    //                          stream then runs 1 input -> 1 output, and
+    //                          a post-idle frame is emitted the same way.
+    // CODECAPI_AVEncCommonLowLatency / CODECAPI_AVEncCommonRealTime were
+    // tried FIRST and do NOT work on this MFT (IsSupported S_FALSE,
+    // SetValue E_NOTIMPL 0x80004001); MFT_MESSAGE_COMMAND_DRAIN does
+    // emit the held AU but re-primes the lookahead (the next single
+    // input yields nothing again), so it is strictly worse.
+    // The stderr mirror (structured values only) lets a future field
+    // diagnosis see whether the adopted MFT honored the attribute.
+    const HRESULT hll = attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+    std::fprintf(stderr, "[h264-enc] low_latency candidate=%s hr=%08X\n",
+                 name.c_str(), static_cast<unsigned>(hll));
   }
   // D3D11 manager: NOT SET. Measured on the dev PC 2026-11-28:
   // D3D11CreateDevice fails E_INVALIDARG for the NVIDIA RTX 5080, the
@@ -1528,13 +1567,16 @@ bool MfH264Encoder::tryCandidate(IMFActivate* act, const std::string& name,
   };
 
   // --- Feed the measured healthy burst -------------------------------
-  // 8 frames for async candidates (the measured accept limit /
-  // probe7e burst); 24 for SYNC candidates — the software MFT buffers
-  // ~18 inputs of lookahead before its first output (probe-verified
-  // 2026-12-07), so the 8-frame async burst yields ZERO output from it
-  // and the candidate is wrongly rejected. NOTACCEPTING at depth ~18
-  // is normal for the sync MFT and is cleared by drain + retry, same
-  // as the async path below.
+  // feed_count: 8 frames for async candidates (the measured accept limit /
+  // probe7e burst); 24 for SYNC candidates — historically because the
+  // software MFT buffered ~18 inputs of lookahead before its first output
+  // (probe-verified 2026-12-07). Since HI-BOX-SPARSE-STREAM-FLUSH
+  // (MF_LOW_LATENCY, setupMft) that lookahead is gone (1 input -> 1
+  // output), but the 24-frame budget stays as a conservative envelope: it
+  // is harmless under 1:1 and keeps the smoke honest on an MFT that
+  // ignores the attribute. NOTACCEPTING at depth ~18 is normal for the
+  // sync MFT and is cleared by drain + retry, same as the async path
+  // below.
   const DWORD feed_count = sync ? 24 : 8;
   const DWORD plane = w * h;
   // HI-BOX-NO-VIDEO-FIX-V3 (Fix 3): size to the ACTUAL NV12 footprint

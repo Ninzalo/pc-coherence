@@ -10,6 +10,102 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
+## HI-BOX-SPARSE-STREAM-FLUSH — a sparse / 1-frame stream now emits its access unit IMMEDIATELY (low-latency encoder mode) — FIX CHILD: branch pushed, UNMERGED (2026-12-11)
+
+**Symptom (production, image `b8ae905`, session `eb6af25e`, 2026-12-11):**
+the streamed Calculator (UWP/XAML, AFH-hosted) window produced
+`[wgc] ... arrived=1/emitted=1` yet `frames_stored=0` / `packets_sent=0`
+for the whole stream lifetime — the client stayed blank. The capture side
+was proven healthy by a diagnostic child (UIA-verified presses produce
+content-change frames), and the initial-composite drop was already fixed
+and merged (`447584f`). This entry closes the remaining half: the ENCODER
+held the sparse input.
+
+**Mechanism (PROVEN against the REAL in-box MFT — standalone probe, not
+code-reading):** the in-box software `"H264 Encoder MFT"` (mfh264enc.dll,
+SYNC transform) buffers ~18 inputs of lookahead before it emits its FIRST
+access unit. A static window's whole stream is one frame (or a few
+interaction frames separated by idle gaps), so nothing is ever emitted
+until ~18 further inputs arrive or the stream is torn down. Measured with
+`C:\rwh\sparse\sparse_probe.cpp` (one fresh MFT per process, session 0,
+320x200@30, 2026-12-11):
+
+| variant | feed | result |
+|---|---|---|
+| baseline | 1 frame | **0 outputs in 2000 ms** (`first_output_at_input=0`) |
+| baseline | feed until output | first AU at **input 18** (2237 B, SPS+PPS+IDR) — the lookahead |
+| `MF_LOW_LATENCY=TRUE` | 1 frame | **1 AU** (2640 B, SPS+PPS+IDR) within the poll; 1 input -> 1 output thereafter |
+| `CODECAPI_AVEncCommonLowLatency` | 1 frame | 0 outputs — `IsSupported` S_FALSE, `SetValue` **E_NOTIMPL 0x80004001** |
+| `CODECAPI_AVEncCommonRealTime` | 1 frame | 0 outputs — same E_NOTIMPL |
+| `MFT_MESSAGE_COMMAND_DRAIN` after 1 frame | 1 frame | 1 AU (2237 B) BUT the next single input yields 0 again (the drain re-primes the lookahead) |
+| baseline, 1 frame + 600 ms idle + 2nd frame | 2 frames | still **0 outputs** — a second sparse frame does NOT release the first |
+
+So the ~18-input hold is exactly what the attribute removes; CODECAPI is
+unimplemented on this MFT and drain-on-idle is strictly worse (it costs a
+full re-prime per idle). The probe also confirmed the low-latency stream
+keeps normal GOP behavior (the AU after a drain/next input was a P-frame,
+no IDR churn).
+
+**Fix (this branch, `win32/video/h264_encoder_mf.cpp` `setupMft`):**
+`MF_LOW_LATENCY = TRUE` is set on the transform attributes for EVERY
+candidate, BEFORE the media types (the documented order for an encoder
+attribute), plus a one-line structured stderr mirror
+(`[h264-enc] low_latency candidate=<name> hr=<hex>`) so a future field
+diagnosis can see whether the adopted MFT honored it. Remote desktop
+trades compression for latency, so collapsing the lookahead is the right
+trade. No `core/` seam was needed — the change is entirely inside
+`win32/video/` (no interface-change request). The 24-frame sync smoke
+burst is kept as a conservative envelope (harmless under 1:1, still
+honest if a future MFT ignores the attribute).
+
+**TDD evidence (both tests in `tests/win32_h264_encoder_test.cpp`, run
+against the REAL software MFT on this PC, session 0):**
+- RED (pre-fix, test-only commit `562e09d`, verbatim):
+  `[h264-test] sparse_initial outputs=0 elapsed_ms=2050 firstError=` +
+  `win32_h264_encoder_test.cpp(714): error: Value of: got / Actual:
+  false / Expected: true` + `[  FAILED  ]
+  H264EncoderMf.SparseSingleFrameEmitsPromptly (24237 ms)`; and
+  `win32_h264_encoder_test.cpp(750): error: Value of:
+  waitForFramesTimed(*enc, sink, 1, kSparseEmitBoundMs, &first_elapsed) /
+  Actual: false` + `the initial frame of a sparse stream produced no
+  access unit within 2000 ms (encoder: H264 Encoder MFT, firstError: )` +
+  `[  FAILED  ] H264EncoderMf.SparseResumeAfterIdleGapEmitsPromptly
+  (24192 ms)`. Suite at the RED commit: `75% tests passed, 2 tests
+  failed out of 8` (the 6 pre-existing H264EncoderMf cases green).
+- GREEN (post-fix, verbatim): `[h264-enc] low_latency candidate=H264
+  Encoder MFT hr=00000000` + `[h264-test] sparse_initial outputs=1
+  elapsed_ms=55 firstError=` + `[       OK ]
+  H264EncoderMf.SparseSingleFrameEmitsPromptly (22324 ms)` and
+  `[h264-test] sparse_resume before=1 after=2 elapsed_ms=64 firstError=`
+  + `[       OK ] H264EncoderMf.SparseResumeAfterIdleGapEmitsPromptly
+  (3104 ms)` + `[  PASSED  ] 2 tests.` Suite: `100% tests passed out of
+  8` (`ctest -R H264EncoderMf`).
+- Side effect confirming the mechanism: the four pre-existing encode
+  tests dropped from 73-126 s to 22-25 s each (they no longer have to
+  feed ~18 frames to prime the lookahead), and `OnDemandKeyframe`
+  (mid-stream flush -> IDR) still passes.
+
+**Verification:** portable macOS ctest **454/454 (100%)** at branch head
+(Win32 targets do NOT compile on macOS — **NOT RUN** there by design; the
+diff touches only `win32/video/` + the Win32-only test file, so the
+portable count is unchanged from baseline 454). PC (isolated git-archive
+build `C:\rwh\sparse\red-src` / `C:\rwh\sparse\red-build`, never the
+runner checkout or `C:\rwh\build`): `100% tests passed out of 519`
+(`Total Test time (real) = 212.95 sec`), the 6 honest session-0 skips
+unchanged (`WgcCapture.HermeticConsentGatedPipeline`,
+`WgcCaptureCadence.ProductionCadenceDrivesFrames`,
+`WgcCaptureH264.LiveWgcEncodeToH264`,
+`WgcCaptureH264.LiveWgcEncodeToMediaChannel`,
+`SustainedDelivery.SoftwareEncoderSustainsEncodingAndDelivery`,
+`MediaE2E.RealWindowToH264OverMediaChannel`); the changed TU compiled
+(`Building CXX object CMakeFiles\rwh_win32_video.dir\win32\video\
+h264_encoder_mf.cpp.obj`). The live host `20128` was never touched and
+all PC artifacts were deleted.
+
+**Open (NOT this branch):** the fix is effective only once DEPLOYED (the
+running host image `b8ae905` predates it); a live E2E gate for a static
+XAML window is a separate child.
+
 ## HI-BOX-INITIAL-FRAME-DROP — the initial composite delivered DURING startSurface was silently dropped (pre-Running drop) — FIX CHILD: branch pushed, UNMERGED (2026-12-11)
 
 **Symptom (production, image `b8ae905`, session `eb6af25e`, 2026-12-11):**
