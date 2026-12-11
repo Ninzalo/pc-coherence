@@ -110,6 +110,10 @@
 // Win32 environment (pins Win10, undefs colliding SDK macros) BEFORE
 // the SDK / WinRT headers.
 #include "app/Win32Env.hpp"
+// HI-BOX-WGC-CLOAK-FIX (H-MEDIA, additive log only): dwmapi for the
+// start-line cloak state (after Win32Env per the include-order rule;
+// dwmapi is already linked for this target — see the dxguid comment).
+#include <dwmapi.h>
 
 #include <d3d11.h>
 // Raw COM interop header (SDK 26100): declares
@@ -768,6 +772,24 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
   std::string extra =
       "err=" + std::string(errorToken(err)) +
       " size=" + std::to_string(s.max_w) + "x" + std::to_string(s.max_h);
+  // HI-BOX-WGC-CLOAK-FIX (H-MEDIA — additive log only, NO capture
+  // behavior change): the target window's DWM cloak state. A cloaked
+  // window is IsWindowVisible=TRUE but never composited (WGC: 0
+  // frames — the arrived=0 defect), so future zero-delivery runs are
+  // self-diagnosing from this line. Same non-blocking DWMWA_CLOAKED
+  // attribute read as the shared helper (win32/windows/Win32DwmCloak,
+  // the canonical implementation); kept file-local here so the
+  // H-MEDIA target gains no new dependency. Unknown reads false (the
+  // pre-fix semantics).
+  {
+    DWORD cloak = 0;
+    const HRESULT cloak_hr =
+        s.hwnd ? DwmGetWindowAttribute(s.hwnd, DWMWA_CLOAKED, &cloak,
+                                       sizeof(cloak))
+               : E_FAIL;
+    extra += std::string(" cloaked=") +
+             (SUCCEEDED(cloak_hr) && cloak != 0 ? "true" : "false");
+  }
   diagLog("start", s.window_id.c_str(), extra.c_str(), monotonicUs());
 
   if (err == core::CaptureError::None && !s.stopping.load()) {
