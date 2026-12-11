@@ -3,9 +3,12 @@
 
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <iterator>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <string>
@@ -351,6 +354,14 @@ class ProductionWindowSink : public win32::WindowSourceSink {
   // becomes minimized — logs the new token once).
   std::set<std::pair<std::string, std::string>> gate_reject_logged_;
 
+  // HI-BOX-WGC-CLOAK-FIX: the un-cloak adapter for cloaked share
+  // targets (win32/windows/Win32WindowControl.hpp). The dispatch
+  // worker ENQUEUES a cloaked share target's hwnd token (queueUncloak);
+  // the dedicated un-cloak worker runs the Win32 calls. Wired before
+  // window_source.start() (AppController wires the sink fields before
+  // start()). nullptr = no un-cloak (the pre-fix behavior).
+  win32::Win32WindowControl* uncloak_control = nullptr;
+
   // HI-BOX-CLOSE-FREEZE-PHASE3: the dispatch worker starts here. It is
   // inert until items arrive — items only arrive via onWindowEvent/
   // onScan, which the window source calls only after every public
@@ -358,6 +369,9 @@ class ProductionWindowSink : public win32::WindowSourceSink {
   // (AppController wires the sink fields before start()).
   ProductionWindowSink() {
     dispatch_worker_ = std::thread([this] { dispatchWorkerLoop(); });
+    // HI-BOX-WGC-CLOAK-FIX: the un-cloak worker starts here too —
+    // inert until queueUncloak delivers (the only producer).
+    uncloak_worker_ = std::thread([this] { uncloakWorkerLoop(); });
   }
   // Defensive join. The GUARANTEE is the explicit stopDispatch() in
   // AppController's teardown (right after window_source.stop(), before
@@ -373,7 +387,20 @@ class ProductionWindowSink : public win32::WindowSourceSink {
   // shutdown — pending items are discarded with the queue). Call AFTER
   // window_source.stop() (the producer is stopped) and BEFORE the
   // signaling emitter / capture manager / registry are destroyed.
+  // HI-BOX-WGC-CLOAK-FIX: the un-cloak worker stops here too (pending
+  // un-cloaks are discarded with the queue — a lost un-cloak is
+  // re-triggered by the next Reannounce / share re-assert through the
+  // gate path). The join is unbounded-by-design like the dispatch
+  // worker's: a wedged ShowWindow blocks shutdown exactly like every
+  // existing thread join in this codebase (the liveness markers
+  // localize it).
   void stopDispatch() {
+    {
+      std::lock_guard<std::mutex> lk(uncloak_mu_);
+      uncloak_stopped_ = true;
+    }
+    uncloak_cv_.notify_all();
+    if (uncloak_worker_.joinable()) uncloak_worker_.join();
     dispatch_queue_.stop();
     if (dispatch_worker_.joinable()) dispatch_worker_.join();
   }
@@ -428,6 +455,73 @@ class ProductionWindowSink : public win32::WindowSourceSink {
   std::thread dispatch_worker_;
   uint64_t scan_count_ = 0;       // hook thread only (onScan)
   uint64_t last_overflow_logged_ = 0;  // hook thread only (push path)
+
+  // HI-BOX-WGC-CLOAK-FIX: un-cloak hand-off (dispatch worker enqueues;
+  // the dedicated worker runs the Win32 calls — ShowWindow /
+  // SetForegroundWindow cross threads and can block on a hung owner,
+  // the wedge class: they must never run on the dispatch worker).
+  // Bounded queue: a push onto a full queue is DROPPED — the next
+  // Reannounce / share re-assert through the gate path re-enqueues
+  // (level-triggered convergence, the dispatch queue's argument).
+  static constexpr size_t kUncloakQueueCap = 64;
+  std::mutex uncloak_mu_;
+  std::condition_variable uncloak_cv_;
+  std::deque<std::string> uncloak_queue_;  // hwnd tokens only
+  bool uncloak_stopped_ = false;
+  std::thread uncloak_worker_;
+
+  void queueUncloak(const std::string& hwnd_token) {
+    {
+      std::lock_guard<std::mutex> lk(uncloak_mu_);
+      if (uncloak_stopped_) return;
+      if (uncloak_queue_.size() >= kUncloakQueueCap) return;  // bounded: drop
+      uncloak_queue_.push_back(hwnd_token);
+    }
+    uncloak_cv_.notify_one();
+  }
+
+  // The un-cloak worker: pops hwnd tokens and runs the bounded
+  // un-cloak (Win32WindowControl::uncloak — restore-if-minimized +
+  // the documented foreground escalation; DWM composites a
+  // foregrounded window and the cloak lifts). Structured log per item
+  // (window CONTENTS are never logged — AGENTS rule 9): the hwnd token
+  // + the stable outcome token.
+  void uncloakWorkerLoop() {
+    for (;;) {
+      std::string token;
+      {
+        std::unique_lock<std::mutex> lk(uncloak_mu_);
+        uncloak_cv_.wait_for(lk, std::chrono::milliseconds(200), [this] {
+          return !uncloak_queue_.empty() || uncloak_stopped_;
+        });
+        if (uncloak_stopped_ && uncloak_queue_.empty()) return;
+        if (uncloak_queue_.empty()) continue;  // timeout: re-check stop
+        token = uncloak_queue_.front();
+        uncloak_queue_.pop_front();
+      }
+      if (!uncloak_control) continue;
+      const win32::UncloakOutcome outcome = uncloak_control->uncloak(token);
+      if (log) {
+        const char* tok = "unknown";
+        switch (outcome) {
+          case win32::UncloakOutcome::InvalidToken:
+            tok = "invalid_token";
+            break;
+          case win32::UncloakOutcome::AlreadyComposited:
+            tok = "already_composited";
+            break;
+          case win32::UncloakOutcome::Uncloaked:
+            tok = "uncloaked";
+            break;
+          case win32::UncloakOutcome::StillCloaked:
+            tok = "still_cloaked";
+            break;
+        }
+        log->write(app::LogLevel::Info, "window.uncloak",
+                   {{"hwnd", token}, {"result", tok}});
+      }
+    }
+  }
 
   void pushWithOverflowLog(core::DispatchItem item) {
     dispatch_queue_.push(std::move(item));
@@ -627,7 +721,12 @@ class ProductionWindowSink : public win32::WindowSourceSink {
                   {"visible", n.record.visible ? "true" : "false"},
                   {"minimized", n.record.minimized ? "true" : "false"},
                   {"width", std::to_string(n.record.width_px)},
-                  {"height", std::to_string(n.record.height_px)}});
+                  {"height", std::to_string(n.record.height_px)},
+                  // HI-BOX-WGC-CLOAK-FIX: the DWM cloak state at
+                  // announce — a cloaked window is
+                  // IsWindowVisible=TRUE but never composited (WGC:
+                  // 0 frames; the arrived=0 defect).
+                  {"cloaked", n.record.cloaked ? "true" : "false"}});
     }
     // HI-BOX-VIDEO-FIX (H-MEDIA): the explicit share gate (the single
     // testable decision, core::explicitShareGate) now covers the
@@ -652,6 +751,17 @@ class ProductionWindowSink : public win32::WindowSourceSink {
     if (core::explicitShareGate(n) &&
         (n.kind != core::RegistryNotificationKind::Update ||
          !capture_mgr->isShared(n.record.window_id))) {
+      // HI-BOX-WGC-CLOAK-FIX: a CLOAKED share target is never
+      // composited — WGC delivers 0 frames against it (the arrived=0
+      // defect: IsWindowVisible=TRUE, DWMWA_CLOAKED != 0). Enqueue the
+      // un-cloak (dedicated worker) BEFORE the share attempt: the
+      // session starts regardless; once DWM composites the window, the
+      // initial composite (and every content change) arrives. The
+      // record's cloak state is event/scan-converged (the ~2 s
+      // reconciliation scan is the backstop), and the anchor registry
+      // never prefers a cloaked candidate when a composited one is
+      // tracked (HI-BOX-WGC-CLOAK-FIX, core half).
+      if (n.record.cloaked) queueUncloak(n.record.hwnd);
       // Explicit share of the anchor (and any session-associated
       // independent top-level). Idempotent: re-asserts the session.
       const bool was_shared = capture_mgr->isShared(n.record.window_id);
@@ -765,10 +875,14 @@ class ProductionWindowSink : public win32::WindowSourceSink {
         // the anchor while the visible main waited uncorrelated, with
         // zero log signature. Log WHICH window anchored, its
         // visibility state, and whether it was a HIDDEN fallback
-        // (fallback = the anchor is not visible&&!minimized — the
-        // registry's two-pass claim prefers a visible candidate and
-        // only falls back to a hidden/minimized window when none is
-        // tracked). The anchored record rides the Reannounce the
+        // (fallback = the anchor is not visible&&!minimized&&!cloaked
+        // — the registry's three-pass COMPOSITED-preferred claim
+        // prefers a composited candidate, then the V3 visible
+        // preference, and only falls back to a hidden/cloaked/minimized
+        // window when none is tracked). HI-BOX-WGC-CLOAK-FIX: a cloaked
+        // anchor is IsWindowVisible=TRUE but never composited (WGC:
+        // 0 frames — the arrived=0 defect), so cloaked joins the
+        // fallback predicate. The anchored record rides the Reannounce the
         // registry emits for the claim. Window TITLE is never logged.
         if (log) {
           for (const core::RegistryNotification& an : anchor_notifs) {
@@ -781,8 +895,13 @@ class ProductionWindowSink : public win32::WindowSourceSink {
                            an.record.visible ? "true" : "false"},
                           {"minimized",
                            an.record.minimized ? "true" : "false"},
+                          // HI-BOX-WGC-CLOAK-FIX: the anchor's DWM
+                          // cloak state (a cloaked anchor is never
+                          // composited — WGC: 0 frames).
+                          {"cloaked", an.record.cloaked ? "true" : "false"},
                           {"fallback",
-                           (an.record.visible && !an.record.minimized)
+                           (an.record.visible && !an.record.minimized &&
+                            !an.record.cloaked)
                                ? "false"
                                : "true"}});
               break;
@@ -1295,6 +1414,10 @@ int AppController::runGui(const Options& opts) {
   window_sink.capture_mgr = &capture_mgr;
   window_sink.launch = &launch;
   window_sink.log = &log;
+  // HI-BOX-WGC-CLOAK-FIX: the un-cloak adapter for cloaked share
+  // targets (window_control is declared above; the sink's un-cloak
+  // worker is stopped in stopDispatch() before either is destroyed).
+  window_sink.uncloak_control = &window_control;
   KeyStoreKeyProvider media_keys(&key_store);
   struct SharedWindowsProvider : net::IMediaSharedProvider {
     core::CaptureSessionManager* mgr;
