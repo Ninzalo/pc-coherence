@@ -10,7 +10,104 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
-## HI-BOX-WGC-CLOAK-FIX — the anchor no longer binds the session to a DWM-CLOAKED (non-composited) window; cloaked share targets are un-cloaked on the share path — UNMERGED FIX BRANCH `agent/H-WINDOWS/HI-BOX-WGC-CLOAK-FIX` (integration review pending)
+## HI-BOX-WGC-CLOAK-FIX — INTEGRATION MERGE RECORD: MERGED (FF) @ `85e76af5f6b95d86760fdc1b492ec3ea25045109` (2026-12-11)
+
+**MERGED (FF) to main @ `85e76af5f6b95d86760fdc1b492ec3ea25045109`** — independent INTEGRATION review +
+re-verification; branch head == merged head (fast-forward, no merge commit).
+The fix record (root cause, the 4-commit fix, TDD evidence, ownership
+adjudication, host-level frame evidence) is the section BELOW this record.
+
+**Independent review (diff-verified, not self-reported):**
+- 3-pass COMPOSITED-preferred anchor selection CONFIRMED: pass 0 =
+  visible+!minimized+!cloaked, pass 1 = the V3 visible preference (a cloaked
+  candidate still beats no anchor), pass 2 = the hidden/cloaked-only fallback
+  PRESERVED — the fix can never anchor-less a session that had a candidate.
+  `correlateWithSession`/`hasVisibleAnchorCandidate` skip cloaked candidates
+  while a composited one is tracked; `reanchorHiddenSessionAnchors` moves a
+  CLOAKED anchor onto a composited candidate (candidates must be composited).
+- `uncloak()` CONFIRMED: bounded 3 attempts x 200 ms; `SW_RESTORE` is
+  IsIconic-gated (a maximized window is NEVER un-maximized); reuses the
+  file-local `setForeground` (SetForegroundWindow -> AttachThreadInput
+  escalation = the bringToFront pattern); the cloak is re-checked between
+  attempts and after the last; typed `UncloakOutcome`; deliberately NOT on
+  the portable `IWindowControl` seam.
+- The un-cloak worker is a DEDICATED thread (`ProductionWindowSink`); the
+  dispatch worker only ENQUEUES (cross-thread ShowWindow/SetForegroundWindow
+  is the wedge class); queue cap 64 drop-when-full; level-triggered
+  convergence via the next Reannounce / gate re-assert; the un-cloak is
+  enqueued BEFORE the share attempt.
+- Cloak state is INTERNAL-ONLY: `NativeWindowInfo`/`WindowRecord` fields
+  only; no wire field, no seq, silent merge (a cloak transition never emits
+  an Update). `remote-windows-host/protocol/` + `remote-windows-client/` are
+  BYTE-UNTOUCHED (0-byte diff; proto sha256 identical at main and branch;
+  VERSION 0.2.0 unchanged; no test vectors) — no CONTRACT change.
+- The `[wgc]` start-line `cloaked=` field is ADDITIVE-ONLY (appended to the
+  existing diagLog extra string; zero capture behavior change; dwmapi was
+  already linked for `rwh_win32_capture` at main — verified).
+- No secrets; structured logs only (`window.uncloak` = hwnd token + stable
+  outcome token; `cloaked=` on `window.announced` + `capture.anchor` — rule
+  9, never window contents). No new external deps (dwmapi added to
+  `rwh_win32_windows` only — in-box SDK import lib, cf. user32).
+- Ownership: cross-owner (core/ + app/ = H-FOUND, win32/windows/ =
+  H-WINDOWS, one additive H-MEDIA log line) — user-authorized; rationale in
+  the fix record + the commit messages.
+- Minor non-blocking notes: the `stopDispatch()` comment says pending
+  un-cloaks are "discarded" but the worker actually DRAINS the queue after
+  the stop flag (safe behavior, comment drift); the two new Win32DwmCloak
+  files lack a trailing newline (cosmetic).
+
+**Independent re-verification (2026-12-11):**
+- **RED re-confirmed** (Mac, selection-logic flip reverted, seam kept):
+  exactly 3 `AppSessionCloak` tests FAIL —
+  `AnchorSessionPrimaryWindowPrefersCompositedCandidate`,
+  `CloakedCandidateDoesNotClaimAnchorWhenCompositedTracked`,
+  `ReanchorMovesCloakedAnchorToCompositedCandidate`; the fallback pin
+  (`CloakedOnlyWindowStillAnchorsFallbackPreserved`) + the seam test
+  (`WindowRecordCloak`) pass, as designed. Restored -> GREEN
+  (`window_registry_test` 53/53). Recompile evidence present (Building CXX
+  object window_registry.cpp + relink).
+- **Mac ctest: 459/459 at the branch head AND 459/459 at the merged head**
+  (0 failed, 0 skipped, ~22 s; includes the 5 new core cloak tests).
+- **PC full suite at the branch head (= merged code head)**, isolated
+  git-archive build (`C:\rwh\cloakfix-int-build`, fresh dir per the mtime
+  trap; runner checkout, `C:\rwh\build`, and the live host PID 16644
+  untouched; session 0, `ctest --timeout 300`): **525 tests, 0 failed,
+  6 skipped, ctest_exit=0** — the 6 skips are exactly the consent-gated
+  session-0 WGC tests (`WgcCapture.HermeticConsentGatedPipeline`,
+  `WgcCaptureCadence.ProductionCadenceDrivesFrames`,
+  `WgcCaptureH264.LiveWgcEncodeToH264`,
+  `WgcCaptureH264.LiveWgcEncodeToMediaChannel`,
+  `SustainedDelivery.SoftwareEncoderSustainsEncodingAndDelivery`,
+  `MediaE2E.RealWindowToH264OverMediaChannel`); no other skip or failure.
+  Recompile evidence: every changed TU shows a `Building CXX object` line
+  (window_registry, Win32DwmCloak [new], Win32WindowControl,
+  Win32WindowSource, WgcCaptureSource, AppController, both test TUs) +
+  `Linking CXX executable rwh-host.exe` (fresh 237-target build).
+- Changed-area, all PASS on the PC: `WindowRecordCloak` (1),
+  `AppSessionCloak` (4), `UncloakTest` (1, Win32-only — run on the PC,
+  NEVER a Mac PASS), `WindowRegistryLifecycle` (11).
+- 525 = the prior 519 + 5 core cloak tests + `UncloakTest` (consistent with
+  the fix record).
+
+**Known verification gap for the live E2E gate (noted, NOT a merge
+blocker):** the content-change frame AFTER a UIA-verified change is
+UNPROVEN in the headless probe (UIA `QueryInterface(IInvokeProvider)` ->
+E_NOINTERFACE on all 31 Calculator buttons; synthetic SendInput/keybd_event
+does not reach the UWP XAML input logic in that context — probe-environment
+artifacts, documented with exact evidence in the fix record below). The
+production content-change path (genuine client input) is unaffected; the
+LIVE E2E gate (real client + cua-driver, a later child) must prove the
+content-change leg.
+
+**Risks / follow-ups:** the un-cloak worker join in `stopDispatch()` is
+unbounded-by-design (consistent with the dispatch worker's join; the
+uncloak call itself is bounded 3 x 200 ms + the Win32 calls); a
+`StillCloaked` outcome is logged (`window.uncloak result=still_cloaked`)
+and level-triggered convergence retries on the next gate re-assert. NO
+deploy and NO E2E gate run by the integration child — separate children
+follow. All PC isolated-build artifacts deleted after the run.
+
+## HI-BOX-WGC-CLOAK-FIX — the anchor no longer binds the session to a DWM-CLOAKED (non-composited) window; cloaked share targets are un-cloaked on the share path — MERGED (FF) to main @ `85e76af5f6b95d86760fdc1b492ec3ea25045109` — see the integration merge record above
 
 **Defect (live, 2026-12-11):** a remotely-launched window was anchored
 cloaked; WGC delivered 0 frames for 31 min (`arrived=0`, blank video).
