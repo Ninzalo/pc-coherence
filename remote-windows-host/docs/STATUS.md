@@ -96,6 +96,132 @@ as H-FOUND territory for this fix). `win32/capture/`, `protocol/`, and the
 client tree are byte-untouched. No secrets; structured logs only (no new
 log lines — the fix is ordering-only).
 
+## HI-BOX-INITIAL-FRAME-DROP — pre-Running frame drop (initial composite during startSurface) — INTEGRATION MERGE RECORD: MERGED (FF) @ `447584f6b61d5f036c414ceaff2789a29ec2b1a0` (2026-12-11)
+
+**MERGED (FF) to main @ `447584f6b61d5f036c414ceaff2789a29ec2b1a0`** —
+fast-forward from base `b8ae9059150674b91d20bc76aff39749dfd4b351`
+(== origin/main pre-merge; `git merge --ff-only`, no merge commit). 1 commit
+(`447584f` fix(core): accept the initial composite delivered during
+startSurface), 3 files, +212/−25:
+`core/capture_session_manager.cpp`, `tests/capture_pipeline_test.cpp`,
+`docs/STATUS.md` (same commit). Merged tree == branch tree
+(`git rev-parse main^{tree}` == `447584f^{tree}` == `82a0d83`), so the
+verification below applies to the exact merged bytes. The bug, mechanism
+and TDD record are the fix child's entry above; this record adds the
+independent-review verdict + integration re-verification.
+
+**Independent review (INTEGRATION child — NOT the author; claims checked
+against the code and the adapter source, not the self-report):**
+
+- (a) Minimalism: `git diff --name-status b8ae905..447584f` = exactly those
+  3 files. `win32/`, `protocol/`, `app/`, `network/` and the ENTIRE client
+  tree byte-untouched (no `win32/capture/` edit — the adapter is read-only
+  evidence here). No new dependencies, no new log lines, no refactor.
+  CONFIRMED.
+- (b) Running pre-set IDENTICAL on both paths: share path
+  `capture_session_manager.cpp:1002-1007` (under `impl_->mu`, released
+  before the call) and registry-notify resume path `:1279-1281` (inside
+  the existing `impl_->mu` block at `:1256`). Both write the same three
+  fields (`surface_started`, `state`, `metrics.state`) BEFORE
+  `startSurface` (`:1021`, `:1285` — both outside the manager lock, so the
+  frame thread can take `impl_->mu`). CONFIRMED.
+- (c) Safety argument VERIFIED in the adapter source: `startOnThread`
+  registers the FrameArrived handler, then issues
+  `s.session.StartCapture()` as its LAST statement
+  (`win32/capture/WgcCaptureSource.cpp:663`) followed only by
+  `return CaptureError::None`; every failure path is a typed return/throw
+  BEFORE it (`:665-670`). `startSurface`'s return value is that same
+  `start_err` (`:759` → `surfaceWorker` → bounded `start_cv` wait, `:1024`),
+  so a FAILED start can never have delivered a frame. The pre-set is
+  therefore never observable to `onCapturedFrame` in a failure window.
+  CONFIRMED.
+- (d) Worker + encoder exist before `startSurface`: encoder create (`:722`),
+  `enc->start` (`:752`), `requestKeyframe` (`:817`) and the worker spawn
+  (`:826`) all precede `:1021`; the resume path additionally requires
+  `it->second->encoder` non-null (`:1260`) and the worker keeps running
+  across a Pause (only the SURFACE is stopped) — so an early frame flows
+  gate → worker → encoder like any other. CONFIRMED.
+- (e) Error-path rollback complete, and identical to pre-fix state: share
+  path `err != None` → `surface_started=false` + `SourceClosed`→Ended /
+  hard fail→Inactive + `stop_worker` + `gate.discard()` + `notifyWorker` +
+  join-or-leak (`:1028-1045`, `:1057-1075`); resume path `err != None` →
+  `surface_started=false`, state Paused (its pre-fix value) + error_count +
+  the existing `capture.resume_failed` sink report (`:1320-1330`).
+  CONFIRMED.
+- (f) `surface_starts` semantics preserved: incremented ONLY in the success
+  branch (`:1049`, `:1299`), never on a rolled-back start. CONFIRMED.
+- (g) No behavior change beyond ordering: the pre-set runs only when
+  `start_surface` is true (share) / `do_start` is true (resume); the
+  minimized+Pause "no surface yet" branch (`:1050-1055`) and every metrics
+  field other than `state`/`surface_started` are untouched. CONFIRMED.
+- (h) Docs/secrets: no secret-bearing files; both full SHA tokens in the
+  new STATUS entry resolve (`git rev-parse --verify`); structured-log rule
+  unaffected (no log lines added). CONFIRMED.
+
+**Ownership adjudication: ACCEPT-with-note.** AGENTS.md's directory table
+assigns `core/` to H-FOUND, but `git log --follow --
+core/capture_session_manager.cpp` is 100% the media-pipeline fix stream
+(every prior commit is `fix(capture)` / `fix(media)` / `fix(app,video)` —
+the H-MEDIA/H-FOUND shared seam). Per the standing convention (file-level
+ownership beats the coarse directory table) the change is ACCEPTED as
+media-pipeline work in H-FOUND-assigned `core/`, with the note that future
+`core/capture_session_manager.*` changes should keep the H-MEDIA review
+path. AGENTS.md NOT edited (house rules are out of integration scope).
+
+**RED reproduced INDEPENDENTLY (scratch worktree at `447584f`, fresh build
+dir; ONLY `core/capture_session_manager.cpp` reverted to `b8ae905`, the new
+test kept):** `./build/tests/capture_pipeline_test --gtest_filter=
+'CapturePipeline.FrameDeliveredDuringStartSurfaceIsNotDropped'` FAILED
+verbatim — `capture_pipeline_test.cpp:774: Failure / Expected equality of
+these values: fx.mgr->metrics(id).frames_received Which is: 0 / 1u Which
+is: 1` + `:778: Failure / Value of: waitFor([&] { return st->encoded.load()
+>= 1; }) Actual: false` / `[ FAILED ] ... (5007 ms)`, `1 FAILED TEST`.
+Restoring the file (`git checkout 447584f -- ...`, tree clean) and
+rebuilding: `[ OK ] CapturePipeline.FrameDeliveredDuringStartSurfaceIsNotDropped
+(8 ms)`. The fix is load-bearing for the test; the test is red-capable.
+
+**Mac portable suite (branch head AND merged head):** fresh configure +
+full build in the scratch worktree at `447584f` → `100% tests passed out of
+454` (21.45 s), exit 0 (baseline 453 + 1 new). At the merged head (main
+checkout, `core/capture_session_manager.cpp` force-recompiled —
+`Building CXX object CMakeFiles/rwh_core.dir/core/capture_session_manager.cpp.o`
+— then relinked) → `100% tests passed out of 454` (21.51 s), exit 0. Win32
+capture/app targets do NOT compile on macOS: **NOT RUN** (never PASS).
+
+**PC suite at the merged head (isolated, non-disturbing):**
+`git archive 447584f remote-windows-host` → `C:\rwh\ifd-src` +
+`C:\rwh\ifd-build` (tarball + pure-ASCII script SHA256-verified round-trip;
+detached WMI run; log `C:\rwh\diag\ifd-run.log`): fresh full MSVC build
+(`IFD configure_exit=0`, `IFD build_exit=0`, `[38/236] Building CXX object
+CMakeFiles\rwh_core.dir\core\capture_session_manager.cpp.obj` — the changed
+TU really compiled), then **`100% tests passed out of 517`** (`IFD
+ctest_exit=0`, `IFD status=tests_ok`, `Total Test time (real) = 421.62
+sec`; baseline 516 + 1 new portable test), with
+`CapturePipeline.FrameDeliveredDuringStartSurfaceIsNotDropped ... Passed
+0.02 sec` — the new test runs and passes on Windows too. The same 6
+expected session-0 consent-gated skips as the baseline (WGC consent /
+interactive-session-only encoder paths) — recorded SKIPPED, never PASS.
+Cleanup verified: `ifd-src`, `ifd-build`, tarball, both scripts and the log
+all DELETED; live host PID 20128 (console session 1, image `b8ae905`)
+undisturbed throughout; runner checkout `C:\rwh\pc-coherence` left at
+`b8ae905` (detached, untouched); `C:\rwh\build` untouched.
+
+**Caveat (binding — do NOT read this merge as "XAML windows now stream"):**
+this fix removes ONE silent loss point (the pre-Running drop). It does NOT
+by itself make a STATIC XAML/UWP window produce video: the in-box software
+H264 MFT buffers ~18 inputs of lookahead before its first output AU, so a
+one-frame stream still yields zero packets. That sparse-stream flush is a
+SEPARATE open H-MEDIA item; a live E2E gate is a separate child.
+
+**Risk carried as a note (not a blocker):** during the `startSurface`
+window the session is now observably `Running` to other threads — a
+registry `Update` that reports a geometry change inside that window can now
+take the Recreate path instead of returning early on the pre-fix
+non-Running state. The window is one adapter call wide (sub-second), the
+adapter serializes start/stop per window id under its own `impl_->mu`, and
+the outcome converges to the next scan's normal recreate; no test or code
+path depends on the old early-return. Monitor on the live gate.
+
 ## HI-BOX-WINDOW-REGISTRY-CORROBORATED-REMOVE — corroborated remove (IsWindow second opinion) + keep instrumentation — INTEGRATION MERGE RECORD: MERGED (FF) @ `7eba51bb7888aef1f0f199c145a79335765b9d2a` (2026-12-11)
 
 **MERGED (FF) to main @ `7eba51bb7888aef1f0f199c145a79335765b9d2a`** —
