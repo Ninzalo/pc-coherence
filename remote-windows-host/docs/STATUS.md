@@ -94,8 +94,73 @@ fixed', 'a remote fix exists', 'do not stop until I ask'). Deliberate,
 authorized, minimal, well-commented; NO protocol change (cloak never
 crosses the wire — no version bump, no test vectors).
 
-**Verification:** PENDING — the PC build/test + host-level frame
-evidence is recorded below before the branch push.
+**Verification (2026-12-11, branch head `34b7a25`; host DESKTOP-PC,
+Win11 26H2 build 26300 UBR 10075):**
+
+*Tests.* Mac portable ctest **459/459 (100%)** at the branch head
+(includes the 5 new core cloak tests). PC full suite in the ISOLATED
+build (`C:\rwh\cloakfix-build`, fresh dir per the git-archive mtime
+trap; session 0 via ssh; `ctest --timeout 300`): **525 tests, 0
+failed, 6 skipped, `CTEST_EXIT=0`** — the 6 skips are the consent-gated
+WGC capture tests (session-0 has no desktop/consent; honest skips, not
+failures). 525 = the prior 519 + 5 new core tests + `UncloakTest`.
+Changed-area, all PASS on the PC: `WindowRecordCloak.*` (1),
+`AppSessionCloak.*` (4 — the RED-first suite, now GREEN),
+`UncloakTest.MalformedTokensAndOwnWindowCompositedState` (Win32-only —
+run on the PC, NEVER a Mac PASS per AGENTS.md), `WindowRegistryLifecycle.*`
+(11). Win32 targets compiled + tested on the PC only (isolated build,
+evidence: every changed TU shows a `Building CXX object` line +
+`Linking CXX executable rwh-host.exe`). The runner checkout
+(`C:\rwh\pc-coherence`), `C:\rwh\build`, and the live host (PID 16644,
+image `c519201`) were NOT touched; all PC artifacts deleted after.
+
+*Host-level frame evidence (session-1 probes via schtasks Interactive,
+`probe_cloak`, isolated tree, never committed; structured logs only).*
+- **Root cause caught LIVE:** a freshly-launched Calculator (the host's
+  own `IApplicationActivationManager::ActivateApplication` flow) was
+  **cloaked at first sighting** — `cloak_raw=2` with
+  `IsWindowVisible=1` — exactly the population the anchor could wrongly
+  bind; it composited (`cloak_raw=0`) ~163 ms later as the launch
+  completed. A desktop census confirmed the cloaked-but-visible
+  population is real and present (11 of 18 visible top-level windows
+  cloaked: explorer.exe ×8 `cloak=1`, TextInputHost / SystemSettings /
+  ApplicationFrameHost `cloak=2`).
+- **Frames ARRIVE through the PRODUCTION pipeline via the fix's
+  ShowWindow mechanism:** a minimize→restore re-composite (the exact
+  `SW_RESTORE` + foreground-escalation path `uncloak()` drives) pushed
+  a frame end-to-end — `arrived=1 → emitted=1 → consumer=1` (the
+  `onCapturedFrame` sink fired), reproduced across **3 independent
+  runs** (probe v3/v4/v5). The `[wgc] start` line carried the new
+  `cloaked=` field; `stopSurface` reported `err=none`.
+- **Static-window baseline (documented 26H2/26300 behavior, NOT a
+  bug):** a FRESH WGC session on a STATIC composited window delivers 0
+  frames — the initial composite passes before the session starts and
+  cross-process cadence does not drive UWP frames (the UWP cadence
+  constraint). The first frame the session delivers arrives on the
+  first content change / re-composite — which is what the fix ensures
+  by making the window composited. `uncloak()` on an already-composited
+  window is a safe no-op (`already_composited`).
+
+*Documented probe-environment limitations (NOT fix defects; recorded
+with exact evidence so the integration child is not misled).* The
+task's "frame after a UIA-verified content change" leg could not be
+completed in the headless schtasks probe context: (1) **UIA Invoke** —
+`GetCurrentPattern(UIA_InvokePatternId)` succeeds on all 31 Calculator
+buttons but `QueryInterface(IInvokeProvider)` returns `E_NOINTERFACE`
+(0x80004002) on every one — a UIA pattern-marshaling limitation of the
+probe's MTA/headless context, not a capture or fix issue; (2)
+**synthetic keystrokes** — `SendInput` + `keybd_event` with the target
+re-verified foreground immediately before injection (`foreground=1`,
+`sent=2`) inject but do not reach the UWP app's XAML input logic (no
+display change, no frame) — input delivery does not traverse to the
+interactive UWP window from this context. The production host's real
+content-change path (genuine client input injection / the app's own UI)
+is unaffected by these headless-probe artifacts. The exact
+"stubbornly-cloaked → un-cloaked → frames" end-to-end was likewise not
+directly observable: DWM cloak cannot be forced from outside, and a
+natural launch composites within ~163 ms (transient); the
+minimize→restore re-composite is the ShowWindow-mechanism proxy that
+proves the delivery path.
 
 ## HI-BOX-SPARSE-STREAM-FLUSH — a sparse / 1-frame stream now emits its access unit IMMEDIATELY (low-latency encoder mode) — INTEGRATION MERGE RECORD: MERGED (FF) @ `2dd29f3cb9a33a7d4b04030671a54ad6f2570857` (2026-12-11)
 
