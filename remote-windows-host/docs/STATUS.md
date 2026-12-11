@@ -10,6 +10,93 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
+## HI-BOX-WGC-CLOAK-FIX — the anchor no longer binds the session to a DWM-CLOAKED (non-composited) window; cloaked share targets are un-cloaked on the share path — UNMERGED FIX BRANCH `agent/H-WINDOWS/HI-BOX-WGC-CLOAK-FIX` (integration review pending)
+
+**Defect (live, 2026-12-11):** a remotely-launched window was anchored
+cloaked; WGC delivered 0 frames for 31 min (`arrived=0`, blank video).
+Root cause (code-confirmed + session-1 probes): a DWM-cloaked window
+(`DWMWA_CLOAKED != 0`) reports `IsWindowVisible=TRUE` but is NOT
+composited — WGC delivers nothing against it. The registry derived
+visibility SOLELY from `IsWindowVisible` (no cloak check anywhere in
+`win32/` or `core/` — grep-confirmed: only comments in
+`WgcCaptureSource.hpp:21`/`.cpp:14` noting the dead DWM window-id
+path), and `WindowRegistry::anchorSessionPrimaryWindow` filtered only
+on visible/minimized. Fresh NON-cloaked windows ALWAYS deliver the
+initial composite (settle=1; `create_for_window`/`d3d11_create`/
+`dxgi_to_wgc_device` all `hr=0x00000000`, consent=4), so a
+visible+composited window cannot yield arrived=0 — the anchored
+window's cloak state is the differentiator (both runs postdate the
+2026-12-11 09:36 power cycle, so the reboot is NOT the differentiator;
+D3D11 hardware path functional, NOT causal; `worker_parked` benign;
+Windows Update out of scope per user directive and not implicated —
+build 26300 UBR 10075 unchanged across both runs). UWP cadence
+constraint honored: cross-process cadence does NOT drive UWP/XAML
+frame delivery (property, not a bug — production `kCadenceRedrawFlags`
+byte-identical across `b8ae905`/`c519201`); the fix makes the initial
+composite + content-change frames ARRIVE by ensuring compositing.
+
+**Fix (4 commits on the branch + this doc):**
+
+1. `2f68ea4` fix(core) — `core/window_registry.{hpp,cpp}`:
+   `NativeWindowInfo`/`WindowRecord` carry the cloak state (INTERNAL —
+   no wire field; the protocol never carries cloak, no version bump).
+   `anchorSessionPrimaryWindow` is now a 3-pass COMPOSITED-preferred
+   claim (composited -> the V3 visible preference -> hidden/cloaked-only
+   fallback — anchoring something still beats not anchoring);
+   `correlateWithSession` skips cloaked candidates while a composited
+   one is tracked; `reanchorHiddenSessionAnchors` moves a CLOAKED
+   anchor to a composited candidate (exactly as for a hidden one);
+   `hasVisibleAnchorCandidate` means composited.
+2. `708a207` feat(win32) — `win32/windows/Win32DwmCloak.{hpp,cpp}`
+   (new): `DwmWindowIsCloaked` — the non-blocking `DWMWA_CLOAKED`
+   attribute read (`DWMWA_CLOAKED` is DECLARED by this SDK's
+   dwmapi.h — verified byte-level on the runner 2026-12-11); unknown
+   reads false (the pre-fix semantics). `Win32WindowSource` rides the
+   cloak state on EVERY sighting (`MakeFullInfo` + the SHOW/HIDE
+   handler). `Win32WindowControl::uncloak`: bounded un-cloak (3
+   attempts: restore-if-minimized + the documented foreground
+   escalation; `SW_RESTORE` is IsIconic-gated so a maximized window is
+   never un-maximized). Hermetic `UncloakTest` (the test's OWN window).
+3. `39ff170` feat(app) — `app/AppController.cpp`: a dedicated un-cloak
+   worker (bounded queue, 64, drop-when-full — level-triggered
+   convergence via the next Reannounce / gate re-assert); the dispatch
+   worker ENQUEUES a cloaked gate target BEFORE the share attempt (the
+   session starts regardless; once DWM composites the window, the
+   initial composite + content-change frames arrive); the Win32 calls
+   run on the dedicated worker (never the dispatch worker — the wedge
+   class). `window.uncloak` structured log (hwnd token + outcome token
+   — no window contents, rule 9). `capture.anchor` + `window.announced`
+   carry the cloak state; the anchor fallback predicate includes
+   cloaked.
+4. `9939f08` feat(win32) — H-MEDIA, additive log ONLY: the `[wgc]`
+   start line carries `cloaked=true|false` (future zero-delivery runs
+   are self-diagnosing). No capture behavior change; no new dependency
+   (dwmapi already linked for `rwh_win32_capture`).
+
+**TDD (seam-then-flip, Mac-testable core):** the cloak fields +
+insert/merge/scan plumbing landed first as the seam; the
+`AppSessionCloak` suite was RED against it (3 of 4 failing verbatim:
+`AnchorSessionPrimaryWindowPrefersCompositedCandidate`,
+`CloakedCandidateDoesNotClaimAnchorWhenCompositedTracked`,
+`ReanchorMovesCloakedAnchorToCompositedCandidate`; the cloaked-only-
+fallback pin `CloakedOnlyWindowStillAnchorsFallbackPreserved` passed)
+— the selection logic then flipped GREEN (17/17 in `window_registry_test`;
+full Mac ctest 459/459 at the core commit). Win32 targets: NOT RUN on
+macOS by design (AGENTS.md) — compile + test gate is the Windows
+runner.
+
+**Ownership adjudication (cross-owner, user-authorized):** the change
+spans `core/window_registry*` (H-FOUND), `win32/windows/` (H-WINDOWS),
+`app/` (H-FOUND), and one additive H-MEDIA log line. The single-writer
+rule normally forbids editing another owner's paths; the user explicitly
+and repeatedly directed this fix ('iterate the fixes until everything is
+fixed', 'a remote fix exists', 'do not stop until I ask'). Deliberate,
+authorized, minimal, well-commented; NO protocol change (cloak never
+crosses the wire — no version bump, no test vectors).
+
+**Verification:** PENDING — the PC build/test + host-level frame
+evidence is recorded below before the branch push.
+
 ## HI-BOX-SPARSE-STREAM-FLUSH — a sparse / 1-frame stream now emits its access unit IMMEDIATELY (low-latency encoder mode) — INTEGRATION MERGE RECORD: MERGED (FF) @ `2dd29f3cb9a33a7d4b04030671a54ad6f2570857` (2026-12-11)
 
 **MERGED (FF) to main @ `2dd29f3cb9a33a7d4b04030671a54ad6f2570857`** —
