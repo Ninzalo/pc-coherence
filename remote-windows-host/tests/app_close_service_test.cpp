@@ -16,9 +16,12 @@
 //     same PostMessage WM_CLOSE seam window_action uses for auxiliary
 //     windows; NOT the window_action MAIN-window stop-streaming
 //     policy) + the process actually EXITS within the bounded wait
-//   - close_refused: the app did not exit within the wait (the window
-//     decision was refused, or the process survived the process-exit
-//     wait); an unverified exit (no waiter injected) is NEVER ok
+//   - close_refused: the app did not exit within the bounded exit-wait
+//     (the process survived the full budget). FIX-CLOSEAPP-
+//     DECISION-WAIT: a Refused WINDOW decision is no longer terminal —
+//     it falls through to the exit-wait, the authoritative "did the app
+//     actually exit?" check; an unverified exit (no waiter injected) is
+//     NEVER ok
 //   - close_failed: the WM_CLOSE post failed, or the session has no
 //     tracked window to close
 //   - target resolution: the session's MAIN window is preferred over
@@ -34,6 +37,14 @@
 //     (beyond the legacy single ~300 ms wait, inside the new budget —
 //     the live false-negative shape: UWP/packaged apps exit in
 //     ~2-3 s) must yield ok, not close_refused
+//   - FIX-CLOSEAPP-DECISION-WAIT regression: a WINDOW that survives the
+//     300 ms decision slice but whose process exits within the exit
+//     budget (the live false-negative shape: packaged UWP Calculator
+//     closes at ~2-3 s, WINDOW_REMOVE reason=closed at +3314 ms) must
+//     yield ok, not the ~345 ms close_refused the decision path used to
+//     early-return; a genuinely stuck window is still refused after the
+//     full bounded exit-wait (unified <= ~4.3 s total), and a prompt
+//     close stays prompt (no added latency)
 //   - after a successful close, the EXISTING app_status sweep reports
 //     state = closed for the session (the client's "app is gone"
 //     signal — no new signal is introduced)
@@ -428,14 +439,22 @@ TEST(AppCloseService, CloseRefusedWhenProcessSurvivesTheWait) {
 TEST(AppCloseService, CloseRefusedWhenWindowDecisionRefused) {
   CloseHarness h;
   // The window is still alive after the bounded decision wait (e.g.
-  // a modal unsaved-data dialog is up on the PC): the app is still
-  // running; the process-exit wait is never started.
+  // a modal unsaved-data dialog is up on the PC). FIX-CLOSEAPP-
+  // DECISION-WAIT: a Refused window decision is NO LONGER terminal —
+  // the bounded process-exit wait (the authoritative "did the app
+  // actually exit?" check, PROTOCOL §11) now runs. The app is refused
+  // only when it ALSO does not exit within the exit budget; here the
+  // process is stuck, so the refusal stands — but it is now backed by
+  // the full bounded exit-wait instead of a premature 300 ms decision.
   h.control.close_outcome = core::WindowCloseOutcome::Refused;
+  h.waiter.result = core::ProcessExitWait::StillRunning;
   auto r = h.service.handle(h.req(), /*paired=*/true);
   EXPECT_EQ(r.error_code, "close_refused");
   EXPECT_FALSE(r.safe_message.empty());
   ASSERT_EQ(h.control.close_posts.size(), 1u);
-  EXPECT_TRUE(h.waiter.waits.empty());
+  // The process-exit wait IS consulted now (pre-fix it was skipped on
+  // the Refused path — the false-negative source).
+  EXPECT_FALSE(h.waiter.waits.empty());
 }
 
 TEST(AppCloseService, CloseFailedWhenPostFails) {
@@ -591,6 +610,119 @@ TEST(AppCloseService, StuckProcessIsRefusedAfterBoundedPolling) {
   EXPECT_LE(total_ms, 4000u);
 }
 
+// ------------------------------------- FIX-CLOSEAPP-DECISION-WAIT (RED)
+
+// The live false-negative regression #2 (LIVE-REGATE-BATTERY-2026-12-13,
+// gate record a67092f): close_app on packaged Calculator returned
+// close_refused at ~345 ms while the close ACTUALLY SUCCEEDED
+// (WINDOW_REMOVE reason=closed at +3314 ms, process exit verified,
+// relaunch on the same host PID works). Root cause: the window-
+// DECISION path — requestClose at close_wait_ms=300 posts WM_CLOSE and
+// polls IsWindow for 300 ms; the UWP window survives past 300 ms ->
+// WindowCloseOutcome::Refused -> the service EARLY-RETURNED
+// close_refused BEFORE the bounded process-exit wait (FIX-CLOSEAPP-
+// WAIT) could run, so that wait was UNREACHABLE for slow-closing
+// windows. Fix: a Refused window decision is no longer terminal — it
+// falls through to the bounded process-exit wait (the authoritative
+// "did the app actually exit?" check, PROTOCOL §11: ok = the app
+// exited). A window that closes after the 300 ms decision slice but
+// whose process exits within the exit budget MUST yield ok.
+TEST(AppCloseService, WindowRefusedButProcessExitsWithinBudgetIsOk) {
+  CloseHarness h;
+  // The window survived the 300 ms decision slice (Refused), but the
+  // process exits at ~2.5 s of virtual wait time (UWP-class slow
+  // close; live evidence: process exit ~2.3-3.3 s).
+  h.control.close_outcome = core::WindowCloseOutcome::Refused;
+  TimedExitProcessWaiter timed;
+  timed.exit_at_ms = 2500;
+  core::AppCloseService svc(
+      &h.launch, &h.registry, &h.control, &h.probe, &timed);
+  auto r = svc.handle(h.req(), /*paired=*/true);
+  // Pre-fix: the Refused early-return reports close_refused and the
+  // exit-wait never runs (the false negative). Post-fix: the bounded
+  // exit-wait observes the exit -> ok.
+  EXPECT_TRUE(r.ok);
+  EXPECT_TRUE(r.error_code.empty());
+  EXPECT_TRUE(r.safe_message.empty());
+  // The exit was observed through the bounded polling loop: 2500 ms /
+  // 200 ms slices -> 13 calls (deterministic — the fakes are instant,
+  // so every slice is the full poll interval).
+  EXPECT_EQ(timed.timeouts.size(), 13u);
+  EXPECT_LE(timed.waited_ms, 4000u);
+  // The window-decision slice is UNCHANGED (300 ms) — the fix adds no
+  // latency to the decision phase; prompt closes stay prompt.
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  EXPECT_EQ(h.control.close_posts[0].wait_ms, 300u);
+}
+
+// A genuinely stuck window (never closes; e.g. a modal dialog the user
+// never answers) is STILL refused honestly — and the refusal is now
+// backed by the FULL bounded exit-wait (the authoritative check), not a
+// premature 300 ms decision. Unified total budget shape: decision slice
+// (close_wait_ms=300, unchanged) + exit-wait (<= exit_wait_budget_ms=
+// 4000) => <= ~4.3 s worst case for BOTH decision outcomes. The polling
+// stays bounded: <= 20 slice waits, each <= 200 ms, total <= 4000 ms.
+TEST(AppCloseService, StuckWindowIsRefusedAfterBoundedExitPolling) {
+  CloseHarness h;
+  h.control.close_outcome = core::WindowCloseOutcome::Refused;
+  h.waiter.result = core::ProcessExitWait::StillRunning;  // never exits
+  auto r = h.service.handle(h.req(), /*paired=*/true);
+  EXPECT_EQ(r.error_code, "close_refused");
+  EXPECT_FALSE(r.ok);
+  EXPECT_FALSE(r.safe_message.empty());
+  // The window-decision slice is unchanged (300 ms).
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  EXPECT_EQ(h.control.close_posts[0].wait_ms, 300u);
+  // The exit-wait RAN (pre-fix it was unreachable on the Refused path)
+  // and stayed bounded.
+  ASSERT_FALSE(h.waiter.waits.empty());
+  EXPECT_LE(h.waiter.waits.size(), 20u);
+  uint64_t total_ms = 0;
+  for (const auto& w : h.waiter.waits) {
+    EXPECT_LE(w.timeout_ms, 200u);
+    total_ms += w.timeout_ms;
+  }
+  EXPECT_LE(total_ms, 4000u);
+}
+
+// Prompt resolution on the new path: if the process has ALREADY exited
+// by the time the exit-wait polls (the close completed while the window
+// decision slice was elapsing), a Refused decision resolves ok on the
+// FIRST slice — the new path never drains the budget for a close that
+// already happened.
+TEST(AppCloseService, AlreadyExitedProcessResolvesRefusedPromptly) {
+  CloseHarness h;
+  h.control.close_outcome = core::WindowCloseOutcome::Refused;
+  TimedExitProcessWaiter timed;
+  timed.exit_at_ms = 0;  // already exited
+  core::AppCloseService svc(
+      &h.launch, &h.registry, &h.control, &h.probe, &timed);
+  auto r = svc.handle(h.req(), /*paired=*/true);
+  EXPECT_TRUE(r.ok);
+  EXPECT_TRUE(r.error_code.empty());
+  // Exactly one slice, no drain.
+  ASSERT_EQ(timed.timeouts.size(), 1u);
+  EXPECT_EQ(timed.waited_ms, 200u);
+}
+
+// FAST-CLOSE PROMPTNESS regression guard: the decision-path fix must
+// NOT slow the prompt path. A classic Win32 window that closes within
+// the 300 ms decision slice (Closed) with a process that exits
+// immediately: exactly ONE requestClose at the unchanged 300 ms slice
+// and exactly ONE exit-wait slice, then ok. (Passes pre-fix by
+// construction — it guards the Closed path against future latency.)
+TEST(AppCloseService, FastCloseRemainsPromptNoAddedLatency) {
+  CloseHarness h;
+  // Harness default: window decision Closed, waiter Exited (instant).
+  auto r = h.service.handle(h.req(), /*paired=*/true);
+  EXPECT_TRUE(r.ok);
+  EXPECT_TRUE(r.error_code.empty());
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  EXPECT_EQ(h.control.close_posts[0].wait_ms, 300u);  // slice unchanged
+  ASSERT_EQ(h.waiter.waits.size(), 1u);  // first-slice exit, no drain
+  EXPECT_EQ(h.waiter.waits[0].timeout_ms, 200u);
+}
+
 TEST(AppCloseService, SweepReportsClosedAfterSuccessfulClose) {
   CloseHarness h;
   h.waiter.result = core::ProcessExitWait::Exited;
@@ -625,6 +757,12 @@ TEST(AppCloseService, SafeMessagesAreUserSafeProse) {
   };
   CloseHarness h;
   h.control.close_outcome = core::WindowCloseOutcome::Refused;
+  // FIX-CLOSEAPP-DECISION-WAIT: a Refused window decision now falls
+  // through to the bounded exit-wait, so the close_refused case needs
+  // the process to ALSO be stuck (StillRunning) — otherwise the
+  // exit-wait would observe a (hypothetical) exit and the result would
+  // be ok, not close_refused.
+  h.waiter.result = core::ProcessExitWait::StillRunning;
   for (const auto& c : cases) {
     SCOPED_TRACE(c.code);
     proto::CloseApp q = h.req();
