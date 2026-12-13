@@ -191,6 +191,46 @@ protocol::CloseAppResult AppCloseService::handle(
   //     reports close_refused (honest failure).
   // No force-terminate anywhere: v1 is graceful-only by design (the
   // plan forbids force-closing applications).
+  //
+  // FIX-CLOSEAPP-PACKAGED-PID (2026-12-13): resolve the pid the
+  // bounded exit-wait below waits on. The PACKAGED (UWP) launch class
+  // retains NO process handle (Win32Launcher.cpp:267 —
+  // "ActivateApplication does not hand one out") and the session pid
+  // is the transient broker/bootstrapper, so the exit-wait's
+  // OpenProcess(broker) fails and reports StillRunning on every
+  // slice — BLIND (live gate record 12899f6: packaged Calculator
+  // close_refused @~321ms while the app ACTUALLY exited ~3s later,
+  // WINDOW_REMOVE at +2968ms). The REAL app pid IS discoverable from
+  // the session's tracked window: the `target` record ABOVE is a
+  // value snapshot taken BEFORE requestClose — so the window-owner
+  // pid was captured WHILE THE WINDOW STILL EXISTED and survives the
+  // window's destruction during the decision slice (fast close) or
+  // during the exit-wait (UWP late close) — and WindowRecord.pid is
+  // the window-owner pid (Win32: GetWindowThreadProcessId on the
+  // announced window; for packaged apps that is the REAL app process,
+  // e.g. CalculatorApp.exe, NOT the broker — the FIX-PACKAGED-
+  // LINEAGE-ATTRIBUTION shape). Resolution rules (ADDITIVE — the
+  // classic path is untouched):
+  //   - a retained handle is ALWAYS authoritative (the seam waits on
+  //     the handle): the classic launch path keeps its exact
+  //     behavior;
+  //   - no handle + a known window-owner pid (target->pid != 0):
+  //     wait on the window-owner pid — the real app process for the
+  //     packaged class; identical to sess.pid for a handle-less
+  //     classic launch, whose main window is owned by the launched
+  //     process;
+  //   - no handle + no known window-owner pid (target->pid == 0):
+  //     fall back to sess.pid (existing behavior — no crash, no
+  //     hang; an unverified exit still never reports ok).
+  // The bounded budget/semantics are UNCHANGED: decision slice +
+  // exit_wait_budget_ms consumed in exit_poll_interval_ms slices,
+  // first observed exit wins, a genuinely stuck process still
+  // refuses within the bounded budget.
+  uint32_t wait_pid = sess.pid;
+  if (sess.process_handle == nullptr && target->pid != 0) {
+    wait_pid = target->pid;
+  }
+
   ProcessExitWait exit = ProcessExitWait::StillRunning;
   if (waiter_) {
     const uint32_t poll_ms = config_.exit_poll_interval_ms;
@@ -222,7 +262,11 @@ protocol::CloseAppResult AppCloseService::handle(
           poll_ms == 0
               ? 0u
               : static_cast<uint32_t>(std::min<uint64_t>(poll_ms, left_ms));
-      exit = waiter_->waitExit(sess.pid, sess.process_handle, slice_ms);
+      // FIX-CLOSEAPP-PACKAGED-PID: wait_pid is the resolved pid
+      // above (window-owner pid when no handle was retained;
+      // sess.pid otherwise); the retained handle — when present —
+      // stays authoritative inside the seam.
+      exit = waiter_->waitExit(wait_pid, sess.process_handle, slice_ms);
       if (exit == ProcessExitWait::Exited)
         break;  // early exit -> return promptly, never drain the budget
       if (slice_ms == 0)

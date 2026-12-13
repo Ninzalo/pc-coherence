@@ -67,6 +67,15 @@
 //     ALSO the authority after a Refused window decision — the
 //     decision path no longer early-returns close_refused, so the
 //     exit-wait is reachable for slow-closing (UWP-class) windows.
+//     FIX-CLOSEAPP-PACKAGED-PID (2026-12-13): for the PACKAGED (UWP)
+//     launch class — which retains NO process handle and whose session
+//     pid is the transient broker — AppCloseService addresses the
+//     exit-wait at the window-owner pid of the session's tracked
+//     window (Win32: GetWindowThreadProcessId on the announced
+//     window; the pid is captured from the pre-requestClose registry
+//     snapshot, so it survives the window's destruction). A retained
+//     handle stays authoritative (the classic path is unchanged), and
+//     the bounded budget/semantics are unchanged.
 //   - ProcessProbe is the point-in-time liveness check before the
 //     close (an access-restricted / unverifiable process is NEVER
 //     reported dead — no false not_running).
