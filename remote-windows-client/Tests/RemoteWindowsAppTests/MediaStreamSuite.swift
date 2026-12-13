@@ -327,6 +327,141 @@ enum MediaStreamSuite {
             harness.expectEqual(channel.state, MediaChannel.State.open,
                 "still open: the per-connection counter authenticated every packet")
         },
+        .case("surfaceChangeReannouncePreservesGCMCounter") {
+            // FIX-MEDIA-COUNTER-DESYNC (P2) regression — the client-side
+            // AES-256-GCM nonce-counter desync. A same-connection
+            // capture-surface re-announce (width/height/DPI change) of a
+            // KNOWN window must NOT reset the per-connection GCM
+            // packetCounter. The Windows Host seals every packet with a
+            // PER-CONNECTION counter (ConnStream::packet_counter) that is
+            // NEVER reset by an in-connection geometry recreate —
+            // PROTOCOL §9.4/§9.5 tie the counter reset to (re)connection
+            // ONLY. Pre-fix, MediaStreamState.register REPLACED the entry
+            // on re-announce (fresh packetCounter = 0) while the Host's
+            // counter kept advancing, so the next Host packet (sealed with
+            // the continuing counter) failed GCM tag verification and the
+            // channel closed with authenticationFailed(streamId), killing
+            // ALL video for the session (observed live 4x: 42722/60779/
+            // 42632/62227 after DPI flip-flops).
+            let state = MediaStreamState(sessionKeyHex: sessionKeyHex)
+            let entry = try state.register(windowID: windowA)
+            let streamID = MediaFraming.streamID(forWindowID: windowA)
+
+            // Server side: the same §9.3 derivations + a per-connection
+            // cipher whose auto-increment counter mirrors the Host's
+            // packet_counter++ (RW-H-023).
+            let serverCipher = MediaStreamCipher(
+                keyData: try MediaKeys.mediaKey(sessionKeyHex: sessionKeyHex,
+                                                windowID: windowA),
+                noncePrefix: try MediaKeys.noncePrefix(sessionKeyHex: sessionKeyHex,
+                                                       windowID: windowA))
+
+            // Feed N packets so the client's receive counter advances to N.
+            let n = 5
+            for i in 0..<n {
+                let plaintext = Data((0..<32).map { UInt8(($0 &* 7) &+ (i &* 3)) })
+                let ct = try serverCipher.seal(plaintext)   // counters 0..n-1
+                _ = try state.processFrame(streamID: streamID,
+                                           frameSeq: UInt32(i),
+                                           isKeyframe: i == 0,
+                                           ciphertext: ct)
+            }
+            harness.expectEqual(entry.packetCounter, UInt32(n),
+                "receive counter advanced to N before the re-announce")
+
+            // Simulate the surface-change re-announce (DPI change) of the
+            // KNOWN window — exactly what AppController.handleWindowAnnounce
+            // / handleWindowUpdate do when captureSurfaceChanged is true:
+            // streamState.register(windowID:).
+            _ = try state.register(windowID: windowA)
+            guard let current = state.entry(forWindowID: windowA) else {
+                try harness.fail("window A vanished after the re-announce")
+            }
+
+            // The counter must have SURVIVED the re-announce (still N).
+            // Pre-fix register replaced the entry and reset it to 0.
+            harness.expectEqual(current.packetCounter, UInt32(n),
+                "packetCounter survived the surface-change re-announce "
+                + "(must NOT reset to 0)")
+
+            // Feed a packet sealed with the CONTINUING counter (N) — the
+            // Host's recreation emits a new in-band keyframe (§9.5) but its
+            // per-connection counter keeps advancing. Post-fix the client's
+            // counter is still N, so this decrypts. Pre-fix the counter was
+            // reset to 0, so this open fails GCM auth — the exact throw
+            // MediaHandshake maps to authenticationFailed(streamId) (the
+            // channel-kill).
+            let nextPlaintext = Data((0..<32).map { UInt8((($0 &* 11) &+ 101) & 0xFF) })
+            let ct = try serverCipher.seal(nextPlaintext)   // counter N (continuing)
+            do {
+                let result = try state.processFrame(streamID: streamID,
+                                                    frameSeq: UInt32(n),
+                                                    isKeyframe: true,
+                                                    ciphertext: ct)
+                harness.expectEqual(result.plaintext, nextPlaintext,
+                    "continuing-counter packet decrypts after the re-announce")
+            } catch let e as MediaAead.MediaAeadError {
+                try harness.fail("packet sealed with the continuing counter "
+                    + "failed GCM auth (\(e)) after a surface-change "
+                    + "re-announce — the client reset its packetCounter "
+                    + "(this is the authenticationFailed channel-kill)")
+            }
+
+            // The counter persisted and advanced (N -> N+1).
+            harness.expectEqual(current.packetCounter, UInt32(n + 1),
+                "packetCounter persisted and advanced across the re-announce")
+        },
+        .case("newWindowAndFreshConnectionStartCounterAtZero") {
+            // Guard against OVER-preservation: the counter-preserving
+            // re-register must NOT leak into genuinely fresh
+            // registrations. A NEW window on the same connection, a window
+            // re-registered after remove(), and a FRESH MediaStreamState
+            // (a new media connection — what buildMediaChannel /
+            // MediaReconnectController create on reconnect) must ALL start
+            // their packetCounter at 0 (PROTOCOL §9.4/§9.5: the counter
+            // resets on (re)connection).
+            let state = MediaStreamState(sessionKeyHex: sessionKeyHex)
+
+            // A NEW window on the same connection starts at 0.
+            let a = try state.register(windowID: windowA)
+            harness.expectEqual(a.packetCounter, UInt32(0),
+                "a new window starts its counter at 0")
+
+            // Advance it, then remove + re-register -> remove drops the
+            // entry, so the next register is fresh (0), not preserved.
+            let cipherA = MediaStreamCipher(
+                keyData: try MediaKeys.mediaKey(sessionKeyHex: sessionKeyHex,
+                                                windowID: windowA),
+                noncePrefix: try MediaKeys.noncePrefix(sessionKeyHex: sessionKeyHex,
+                                                       windowID: windowA))
+            _ = try state.processFrame(
+                streamID: MediaFraming.streamID(forWindowID: windowA),
+                frameSeq: 0, isKeyframe: true,
+                ciphertext: try cipherA.seal(Data([0xAA])))
+            guard let advanced = state.entry(forWindowID: windowA) else {
+                try harness.fail("window A entry missing after one packet")
+            }
+            harness.expectEqual(advanced.packetCounter, UInt32(1),
+                "counter advanced after one packet")
+            state.remove(windowID: windowA)
+            let aAgain = try state.register(windowID: windowA)
+            harness.expectEqual(aAgain.packetCounter, UInt32(0),
+                "register after remove() restarts the counter at 0")
+
+            // A window registered for the FIRST time on a connection that
+            // already carries other windows still starts at 0 (per-stream
+            // independence).
+            let b = try state.register(windowID: windowB)
+            harness.expectEqual(b.packetCounter, UInt32(0),
+                "a second window starts its counter at 0")
+
+            // A FRESH MediaStreamState (new media connection) restarts
+            // everything at 0 — the ONLY legitimate counter reset.
+            let freshState = MediaStreamState(sessionKeyHex: sessionKeyHex)
+            let freshA = try freshState.register(windowID: windowA)
+            harness.expectEqual(freshA.packetCounter, UInt32(0),
+                "a fresh MediaStreamState (new connection) restarts at 0")
+        },
     ]
 }
 #endif
