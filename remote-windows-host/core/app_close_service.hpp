@@ -26,8 +26,10 @@
 //                   (the sweep's closed flag, or a probe liveness
 //                   check — the same conservative semantics as
 //                   LaunchService::sweep)
-//   close_refused - the app did not exit within the Host's close wait
-//                   (e.g. a modal dialog is up on the PC); the app is
+//   close_refused - the app did not exit within the Host's bounded
+//                   exit-wait budget (Config::exit_wait_budget_ms;
+//                   e.g. a modal dialog is up on the PC, or the
+//                   process survived the full budget); the app is
 //                   still running
 //   close_failed  - internal failure while performing the close (no
 //                   live window to close, WM_CLOSE post failed)
@@ -49,6 +51,13 @@
 //     close_app ALWAYS asks the application to quit.
 //   - IProcessWaiter performs the bounded process-exit wait (the
 //     "did the app actually exit?" decision behind ok = true).
+//     FIX-CLOSEAPP-WAIT (2026-12-13): AppCloseService consumes this
+//     seam in a BOUNDED POLLING LOOP — repeated slice waits (each
+//     still capped at its timeout_ms, per the seam contract) up to
+//     Config::exit_wait_budget_ms — returning success at the first
+//     observed exit, because UWP/packaged apps take ~2-3 s to exit
+//     after WM_CLOSE and the legacy single ~300 ms wait reported a
+//     false-negative close_refused.
 //   - ProcessProbe is the point-in-time liveness check before the
 //     close (an access-restricted / unverifiable process is NEVER
 //     reported dead — no false not_running).
@@ -106,16 +115,43 @@ class IProcessWaiter {
 class AppCloseService {
  public:
   struct Config {
-    // Bounded wait for the app to exit after the WM_CLOSE post — the
-    // SAME config value class as WindowActionService::Config::
-    // close_wait_ms (the window decision wait inside requestClose +
-    // the process-exit wait together never exceed this budget).
-    // Default 300ms: fast apps quit in a few dozen ms; a modal
-    // unsaved-data prompt must never block the worker. (A default
-    // *member* initializer would not be visible from the in-class
-    // default argument below — complete-class context.)
+    // Bounded wait for the app's WINDOW to close after the WM_CLOSE
+    // post — passed to IWindowControl::requestClose as the
+    // window-decision wait. Default 300ms: fast apps close their
+    // window within tens of ms; a modal unsaved-data prompt must
+    // never block the worker. (A default *member* initializer would
+    // not be visible from the in-class default argument below —
+    // complete-class context.)
     uint32_t close_wait_ms;
-    Config() : close_wait_ms(300) {}
+    // FIX-CLOSEAPP-WAIT (2026-12-13): total BOUNDED budget for the
+    // process-exit wait, consumed in short slices of
+    // exit_poll_interval_ms. The legacy design spent only the
+    // close_wait_ms REMAINDER on the exit wait (a single ~300ms
+    // call), which produced false-negative close_refused for
+    // UWP/packaged apps that take ~2-3 s to exit after WM_CLOSE
+    // (live evidence: packaged Calculator exit observed at
+    // +2.3-2.7 s while the close itself succeeded). Default 4000ms:
+    // covers the observed UWP exit latency with >= ~1.2 s margin
+    // while keeping the worst-case honest-failure block bounded
+    // (~4.3 s including the window decision). Success is returned as
+    // soon as the process is observed exited — a typical fast close
+    // pays only the real exit latency, never the full budget. A
+    // process genuinely still alive after the full budget still
+    // reports close_refused (honest failure).
+    uint32_t exit_wait_budget_ms;
+    // Per-call slice of the exit-wait budget: every IProcessWaiter::
+    // waitExit call is bounded by this (the seam's contract — return
+    // within timeout_ms — is preserved per call). The real seam
+    // (WaitForSingleObjectEx) returns the moment the process exits,
+    // so the slice bounds each blocking call without adding exit-
+    // detection latency. Default 200ms -> <= 20 slices per budget.
+    // 0 degenerates to a single waitExit(0) check (the legacy
+    // "check once" semantics).
+    uint32_t exit_poll_interval_ms;
+    Config()
+        : close_wait_ms(300),
+          exit_wait_budget_ms(4000),
+          exit_poll_interval_ms(200) {}
   };
 
   AppCloseService(const LaunchService* launch,

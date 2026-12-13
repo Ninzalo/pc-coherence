@@ -1,7 +1,9 @@
 
 #include "core/app_close_service.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <map>
 
 namespace remotewindows::core {
@@ -125,10 +127,9 @@ protocol::CloseAppResult AppCloseService::handle(
   // app): post WM_CLOSE to the app's main window through the shared
   // IWindowControl seam (Win32: PostMessageW WM_CLOSE — the
   // application decides how to quit; its own unsaved-data prompt
-  // works). The bounded decision wait for the WINDOW lives inside
-  // requestClose; the remaining close-wait budget goes to the
-  // process-exit wait below (together: at most one close_wait_ms).
-  const auto t0 = std::chrono::steady_clock::now();
+  // works). The bounded window-decision wait lives inside
+  // requestClose; the process-exit wait below has its OWN bounded
+  // budget (Config::exit_wait_budget_ms — FIX-CLOSEAPP-WAIT).
   const WindowCloseOutcome co =
       control_->requestClose(target->hwnd, config_.close_wait_ms);
   if (co == WindowCloseOutcome::Failed) {
@@ -149,20 +150,69 @@ protocol::CloseAppResult AppCloseService::handle(
   }
 
   // The window closed within the wait. ok = the APP ACTUALLY EXITED
-  // (PROTOCOL §11): wait for the process, spending only the remaining
-  // close-wait budget. An unverified exit is never ok (the
-  // conservative "no false CLOSED" rule, mirrored here).
-  const uint64_t elapsed_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::steady_clock::now() - t0)
-          .count();
-  const uint32_t remaining_ms =
-      elapsed_ms >= config_.close_wait_ms
-          ? 0u
-          : static_cast<uint32_t>(config_.close_wait_ms - elapsed_ms);
-  const ProcessExitWait exit =
-      waiter_ ? waiter_->waitExit(sess.pid, sess.process_handle, remaining_ms)
-              : ProcessExitWait::StillRunning;
+  // (PROTOCOL §11), so wait for the process — with a BOUNDED POLLING
+  // wait (FIX-CLOSEAPP-WAIT, 2026-12-13).
+  //
+  // UWP/packaged apps take ~2-3 s to exit after WM_CLOSE (live
+  // evidence 2026-12-13: packaged Calculator exited at +2.3-2.7 s
+  // while the close itself succeeded), so the legacy single fixed
+  // wait (the close_wait_ms remainder, ~300 ms) expired before the
+  // process exited and reported a false-negative close_refused.
+  // Instead: poll the seam in short slices (exit_poll_interval_ms)
+  // up to a bounded total budget (exit_wait_budget_ms), returning
+  // success at the FIRST observed exit — a typical fast close pays
+  // only the real exit latency, never the full budget.
+  //
+  // Every bound is preserved:
+  //   - each seam call is capped at one slice (the seam contract:
+  //     "must return without blocking for longer than timeout_ms");
+  //   - the loop is bounded by BOTH the wall-clock budget AND the
+  //     call count (ceil(budget / interval), at least 1), so a seam
+  //     that returns instantly (error path, fake) cannot spin;
+  //   - an unobserved exit is NEVER ok (the conservative "no false
+  //     CLOSED" rule — a missing waiter still reports close_refused);
+  //   - a process genuinely still alive after the full budget still
+  //     reports close_refused (honest failure).
+  // No force-terminate anywhere: v1 is graceful-only by design (the
+  // plan forbids force-closing applications).
+  ProcessExitWait exit = ProcessExitWait::StillRunning;
+  if (waiter_) {
+    const uint32_t poll_ms = config_.exit_poll_interval_ms;
+    const uint32_t budget_ms = config_.exit_wait_budget_ms;
+    const auto t_exit = std::chrono::steady_clock::now();
+    // Call-count bound: an instantly-returning seam cannot spin.
+    const uint64_t max_calls =
+        poll_ms == 0
+            ? 1u
+            : std::max<uint64_t>(
+                  1u, (static_cast<uint64_t>(budget_ms) + poll_ms - 1u) /
+                          poll_ms);
+    for (uint64_t call = 0; call < max_calls; ++call) {
+      const uint64_t elapsed_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - t_exit)
+              .count();
+      // Wall-clock bound: stop once the total budget is consumed (the
+      // real seam blocks up to one slice per call, so this converges
+      // to budget_ms of real waiting). The first call always runs,
+      // preserving the legacy "check once" semantics for a zero
+      // budget (waitExit(0)).
+      if (call > 0 && elapsed_ms >= budget_ms) break;
+      const uint64_t left_ms =
+          elapsed_ms >= budget_ms
+              ? 0u
+              : static_cast<uint64_t>(budget_ms) - elapsed_ms;
+      const uint32_t slice_ms =
+          poll_ms == 0
+              ? 0u
+              : static_cast<uint32_t>(std::min<uint64_t>(poll_ms, left_ms));
+      exit = waiter_->waitExit(sess.pid, sess.process_handle, slice_ms);
+      if (exit == ProcessExitWait::Exited)
+        break;  // early exit -> return promptly, never drain the budget
+      if (slice_ms == 0)
+        break;  // a 0-timeout check that saw no exit: no budget to poll
+    }
+  }
   if (exit == ProcessExitWait::Exited) {
     r.ok = true;
     // ok = true => error_code / safe_message empty (PROTOCOL §11).
