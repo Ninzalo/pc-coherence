@@ -154,9 +154,63 @@ struct ZeroFrameWatchdogState {
 inline ZeroFrameWatchdogAction decideZeroFrameWatchdog(
     ZeroFrameWatchdogState& st, const ZeroFrameWatchdogFacts& f,
     const ZeroFrameWatchdogConfig& cfg) {
-  (void)st;
-  (void)f;
-  (void)cfg;
+  // Terminal state: never re-arm after give-up (honest degradation —
+  // the session is kept, nothing is killed).
+  if (st.stage >= kZeroFrameStageGivenUp)
+    return ZeroFrameWatchdogAction::kNone;
+
+  // A window that delivered frames is NEVER escalated. The arrival
+  // counter is monotonic (a WGC-level FrameArrived count), so this
+  // disarms permanently for the surface's lifetime — a healthy or
+  // previously-healthy window does zero watchdog work from here on.
+  if (f.frames_arrived >= 1) return ZeroFrameWatchdogAction::kNone;
+
+  // Skip rules (no state change — the window is in a state where
+  // zero frames is expected or owned by another mechanism):
+  //   - invisible: hidden/destroyed windows belong to the registry
+  //     Remove path, not to the watchdog;
+  //   - iconic (minimized): a minimized window legitimately produces
+  //     no composite, and re-foregrounding it would steal the user's
+  //     focus for an expected zero;
+  //   - paused cadence (fps==0 = an explicit client pause): zero
+  //     frames is the CONFIGURED state, not a defect.
+  if (!f.window_visible || f.window_iconic || !f.cadence_active)
+    return ZeroFrameWatchdogAction::kNone;
+
+  // Note: window_cloaked is deliberately NOT read here — the
+  // 2026-12-13 live evidence inverted the cloak/delivery correlation
+  // (census-only; see the header note).
+
+  if (st.stage == kZeroFrameStageWatching) {
+    if (f.now_us >= f.start_us + cfg.first_threshold_us) {
+      st.stage = kZeroFrameStageReActivated;
+      st.stage_fired_us = f.now_us;
+      return ZeroFrameWatchdogAction::kReActivate;
+    }
+    return ZeroFrameWatchdogAction::kNone;
+  }
+
+  if (st.stage == kZeroFrameStageReActivated) {
+    // The second bounded window is measured from the STAGE-1 FIRE
+    // (not from the surface start): a stalled clock cannot cascade
+    // stages — every stage gets its own full window.
+    if (f.now_us >= st.stage_fired_us + cfg.stage_window_us) {
+      st.stage = kZeroFrameStageRefreshed;
+      st.stage_fired_us = f.now_us;
+      return ZeroFrameWatchdogAction::kRefreshSession;
+    }
+    return ZeroFrameWatchdogAction::kNone;
+  }
+
+  // st.stage == kZeroFrameStageRefreshed: the give-up window is
+  // measured from the STAGE-2 FIRE (it spans the refresh: the fresh
+  // surface gets its own bounded window to deliver before the final
+  // census).
+  if (f.now_us >= st.stage_fired_us + cfg.stage_window_us) {
+    st.stage = kZeroFrameStageGivenUp;
+    st.stage_fired_us = f.now_us;
+    return ZeroFrameWatchdogAction::kGiveUp;
+  }
   return ZeroFrameWatchdogAction::kNone;
 }
 

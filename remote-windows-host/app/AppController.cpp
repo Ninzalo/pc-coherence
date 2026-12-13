@@ -1608,6 +1608,15 @@ int AppController::runGui(const Options& opts) {
   // teardown), then the signaling server; the capture manager +
   // source tear down last via scope destruction (reverse construction
   // order).
+  // FIX-UWP-ZERO-FRAME-WATCHDOG (H-MEDIA): stop the zero-frame
+  // escalation worker BEFORE the capture manager is destroyed by scope
+  // teardown (capture_mgr at :1297 is destroyed BEFORE capture_source
+  // at :1277 — reverse construction order). The worker's stage-2
+  // action calls the consumer (the manager) through the existing
+  // bounded SourceClosed recycle path; stopping it here guarantees no
+  // escalation can call into a dying consumer. ~WgcCaptureSource runs
+  // the same call as a standalone-use backstop.
+  capture_source.stopEscalationWorker();
   pairing_pipe.stop();
   media_server.stop();
   window_source.stop();

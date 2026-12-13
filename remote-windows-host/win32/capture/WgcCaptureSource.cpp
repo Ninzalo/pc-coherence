@@ -95,6 +95,11 @@
 // (portable + unit-testable; the call site static_asserts the
 // constants against the SDK macros).
 #include "core/cadence_redraw.hpp"
+// FIX-UWP-ZERO-FRAME-WATCHDOG (H-MEDIA): the zero-frame watchdog
+// decision (portable + fake-clock testable; this .cpp collects the raw
+// facts — WGC counters + IsWindowVisible/IsIconic/DWMWA_CLOAKED — and
+// executes the bounded two-stage escalation).
+#include "core/zero_frame_watchdog.hpp"
 
 #include <chrono>
 #include <cinttypes>
@@ -102,6 +107,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <utility>
@@ -168,6 +174,25 @@ constexpr std::chrono::seconds kConsentDeadline{2};
 // thread) is the safe outcome.
 constexpr uint64_t kSurfaceWorkerJoinTimeoutMs = 5000;
 
+// FIX-UWP-ZERO-FRAME-WATCHDOG: adapter-side bounds for the zero-frame
+// escalation (the decision itself — thresholds, stage sequencing,
+// give-up — is the portable component core/zero_frame_watchdog.hpp,
+// fake-clock testable). The escalation queue is BOUNDED: the decision
+// latches each stage per window (at most 2 enqueues per window per
+// capture session), so the bound only bites when MANY windows are
+// zero-frame at once — then the overflow drop is logged (structured,
+// ids/counters only) and the stage simply does not fire (degraded but
+// bounded; the next window re-evaluates). The stage-1 foreground
+// escalation mirrors the un-cloak worker's attempt shape (2 attempts,
+// 200 ms apart — the foreground-lock races settle as the foreground
+// changes); it runs ONLY on the dedicated escalation worker, never on
+// the cadence thread (ShowWindow/SetForegroundWindow cross threads and
+// can block on a hung owner: the wedge class — the un-cloak-worker
+// precedent).
+constexpr size_t kMaxPendingEscalations = 16;
+constexpr int kStage1ForegroundAttempts = 2;
+constexpr int kStage1AttemptGapMs = 200;
+
 uint64_t monotonicUs() {
   return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::microseconds>(
@@ -212,6 +237,56 @@ HWND ParseHwndToken(const std::string& token) {
   unsigned long long v = std::strtoull(token.c_str() + 2, nullptr, 16);
   if (errno != 0 || v == 0) return nullptr;
   return reinterpret_cast<HWND>(static_cast<std::uintptr_t>(v));
+}
+
+// FIX-UWP-ZERO-FRAME-WATCHDOG stage 1: the stronger-than-plain
+// re-activation. Sequence identical to the in-repo un-cloak precedent
+// (win32/windows/Win32WindowControl.cpp setForeground: no-op when
+// already foreground, direct SetForegroundWindow, then the
+// AttachThreadInput foreground-lock escalation) — a FILE-LOCAL copy
+// (same pattern as the start-line cloak read) keeps the H-MEDIA
+// target free of a new dependency on win32/windows. Why not the
+// activation manager: win32/catalog/Win32Launcher.cpp uses
+// IApplicationActivationManager::ActivateApplication(aumid, nullptr,
+// AO_NONE, &pid) exactly ONCE at launch — "the activation surface is
+// exactly 'launch this catalog app'" (no args, no options); re-
+// activation through the shell would need an HWND→AUMID map the
+// capture adapter does not have and would widen that documented
+// surface. The foreground transition IS the activation signal that
+// gives a background UWP/XAML window the reason to produce its first
+// composite (DWM composites a foregrounded window — the mechanism the
+// cloak fix relies on). Graceful-only: no force-kill, no window
+// destruction, no process manipulation. Returns true when the window
+// is foreground afterwards.
+bool escalateForeground(HWND target) {
+  HWND fg = GetForegroundWindow();
+  if (fg == target) return true;  // already foreground: no-op, cheap
+  if (SetForegroundWindow(target)) return true;
+  // Foreground-lock escalation: attach this thread's input to the
+  // current foreground window's thread, set the foreground, detach.
+  const DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+  const DWORD self_tid = GetCurrentThreadId();
+  if (fg_tid && fg_tid != self_tid &&
+      AttachThreadInput(fg_tid, self_tid, TRUE)) {
+    const BOOL ok = SetForegroundWindow(target);
+    AttachThreadInput(fg_tid, self_tid, FALSE);
+    if (ok) return true;
+  }
+  return false;
+}
+
+// FIX-UWP-ZERO-FRAME-WATCHDOG: stable census tokens (structured log
+// fields only — ids / typed tokens / counts / timestamps; never window
+// titles or contents).
+const char* watchdogActionToken(remotewindows::core::ZeroFrameWatchdogAction a) {
+  using remotewindows::core::ZeroFrameWatchdogAction;
+  switch (a) {
+    case ZeroFrameWatchdogAction::kNone: return "none";
+    case ZeroFrameWatchdogAction::kReActivate: return "re_activate";
+    case ZeroFrameWatchdogAction::kRefreshSession: return "refresh_session";
+    case ZeroFrameWatchdogAction::kGiveUp: return "give_up";
+  }
+  return "unknown";
 }
 
 }  // namespace
@@ -275,6 +350,13 @@ struct WgcCaptureSource::Surface {
   std::function<uint32_t()> fps_live = nullptr;
   std::thread cadence;
   std::atomic<uint64_t> frame_requests{0};
+  // FIX-UWP-ZERO-FRAME-WATCHDOG: the watchdog anchor — monotonic stamp
+  // taken when the cadence thread starts (the surface is live; the
+  // [wgc] start line has been logged). The first escalation threshold
+  // is measured from here. Plain uint64 written ONCE before the
+  // cadence thread spawn and read-only afterwards (happens-before via
+  // the thread creation).
+  uint64_t watchdog_start_us = 0;
   std::atomic<bool> stopping{false};
   // HI-BOX-WGC-THREAD-FIX: set by the frame handler's OWN error path
   // (mid-frame exception) before it stops the surface, so reportOnce's
@@ -339,11 +421,60 @@ struct WgcCaptureSource::Impl {
   // it under them is the UAF class). Process-lifetime, mirrors
   // CaptureSessionManager::leaked_sessions.
   std::vector<std::unique_ptr<Surface>>* leaked_surfaces = nullptr;
+
+  // FIX-UWP-ZERO-FRAME-WATCHDOG: per-window watchdog state, keyed by
+  // the registry UUID window_id. Written by the cadence thread (the
+  // SOLE decision driver — the state machine is single-threaded by
+  // design; watchdog_mu only guards the map structure against
+  // concurrent stopSurface erase / escalation-worker reads). The state
+  // SURVIVES a stage-2 capture-session refresh (the internal retire
+  // inside startSurface does NOT come through the public stopSurface —
+  // the escalation sequence must not re-arm itself through the refresh
+  // it triggered) and is erased by the public stopSurface (a future
+  // re-share is a NEW capture session: re-arm).
+  std::mutex watchdog_mu;
+  std::map<std::string, core::ZeroFrameWatchdogState> watchdog_states;
+
+  // FIX-UWP-ZERO-FRAME-WATCHDOG: the dedicated escalation worker. The
+  // cadence thread DECIDES (cheap, non-blocking) and HANDS OFF via the
+  // bounded queue below; the worker EXECUTES the escalation actions —
+  // the Win32 foreground calls (ShowWindow/SetForegroundWindow/
+  // AttachThreadInput cross threads and can block on a hung owner: the
+  // wedge class) and the stage-2 consumer call. In-repo precedent: the
+  // app layer's un-cloak worker (AppController ProductionWindowSink —
+  // "Called ONLY from the app layer's dedicated un-cloak worker —
+  // never the dispatch worker"). Bounded queue: the decision latches
+  // each stage per window (<= 2 enqueues per window per session), so
+  // the bound only bites with many simultaneous zero-frame windows —
+  // then the drop is logged and the stage simply does not fire.
+  struct EscalationRequest {
+    std::string window_id;
+    int stage;  // 1 = re-activate, 2 = session refresh
+  };
+  std::thread escalation_worker;
+  std::mutex esc_mu;
+  std::condition_variable esc_cv;
+  std::deque<EscalationRequest> esc_queue;
+  std::atomic<bool> esc_stopping{false};
 };
 
-WgcCaptureSource::WgcCaptureSource() : impl_(std::make_unique<Impl>()) {}
+WgcCaptureSource::WgcCaptureSource() : impl_(std::make_unique<Impl>()) {
+  // FIX-UWP-ZERO-FRAME-WATCHDOG: the dedicated escalation worker
+  // starts here — inert until the cadence thread's watchdog enqueues
+  // (the only producer). Same lifecycle shape as the app layer's
+  // un-cloak worker ("inert until queueUncloak delivers").
+  impl_->escalation_worker = std::thread([this] { escalationWorkerLoop(); });
+}
 
 WgcCaptureSource::~WgcCaptureSource() {
+  // FIX-UWP-ZERO-FRAME-WATCHDOG: stop the escalation worker FIRST —
+  // its stage-2 action calls into the consumer (the manager), and its
+  // stage-1/2 re-validation touches the surface map; stopping it before
+  // the surface sweep keeps the destructor's map iteration stable and
+  // guarantees no escalation call can race the manager's destruction
+  // (AppController's explicit teardown calls stopEscalationWorker()
+  // even earlier — this is the standalone-use backstop).
+  stopEscalationWorker();
   // Stop every live surface (joins workers, releases WGC objects).
   std::vector<std::unique_ptr<Surface>> victims;
   {
@@ -749,6 +880,249 @@ void WgcCaptureSource::leakSurface(std::unique_ptr<Surface>&& v) {
   impl_->leaked_surfaces->push_back(std::move(v));
 }
 
+// ------------------------------------------------- zero-frame watchdog
+//
+// FIX-UWP-ZERO-FRAME-WATCHDOG (H-MEDIA, 2026-12-13): the adapter half
+// of the UWP arrived=0 fix. Live evidence: background-launched UWP/
+// XAML windows delivered arrived=0 for 90+ s on a healthy session
+// (frame_req=5587/7734) while non-UWP controls streamed 55539/12965
+// frames — the existing null-frame path (kNullFrameThreshold=30)
+// CANNOT catch this class (it runs INSIDE FrameArrived; a window that
+// never delivers never fires the handler), and DWMWA_CLOAKED does not
+// predict delivery on the 26200 build (evidence inverted). Shape:
+//   - the CADENCE thread DECIDES (watchdogTick below — cheap,
+//     non-blocking, zero-work when arrived>=1) using the portable
+//     decision component (core/zero_frame_watchdog.hpp, fake-clock
+//     testable);
+//   - the DEDICATED ESCALATION WORKER EXECUTES (the Win32 foreground
+//     calls and the stage-2 consumer call can block on a hung owner —
+//     the wedge class — so they NEVER run on the cadence thread; the
+//     un-cloak-worker precedent);
+//   - stage 1 = the stronger re-activation (escalateForeground: the
+//     un-cloak precedent's AttachThreadInput+SetForegroundWindow
+//     escalation, file-local copy); stage 2 = the capture-session
+//     refresh through the EXISTING bounded recycle path (the
+//     manager's SourceClosed coalesced recreate — no hand-rolled
+//     teardown); after two failed escalations = give up, log the
+//     final census, KEEP the session (honest degradation, nothing
+//     killed). At most TWO escalations per capture session; the stage
+//     latch in the portable state never re-arms after give-up.
+
+void WgcCaptureSource::watchdogTick(Surface& s, bool cadence_active) {
+  // ZERO WORK in the healthy / non-defect cases (one atomic load +
+  // one bool): a surface that delivered frames is NEVER escalated (the
+  // arrival counter is monotonic), a stopping surface is out of
+  // scope, and a paused cadence (fps==0 = an explicit client pause)
+  // has zero frames as its CONFIGURED state.
+  if (s.stopping.load() || s.frames_arrived.load() > 0 || !cadence_active)
+    return;
+
+  // RAW facts — the thin win32 collector (the decision is the
+  // portable component). IsWindowVisible / IsIconic are cheap cached
+  // window-state reads; the cloak read is the same non-blocking
+  // DwmGetWindowAttribute(DWMWA_CLOAKED) call the start line uses.
+  // NO lock is held across any of them.
+  core::ZeroFrameWatchdogFacts f;
+  f.now_us = monotonicUs();
+  f.start_us = s.watchdog_start_us;
+  f.frames_arrived = s.frames_arrived.load();
+  f.frame_requests = s.frame_requests.load();
+  f.window_visible = s.hwnd ? IsWindowVisible(s.hwnd) != FALSE : false;
+  f.window_iconic = s.hwnd ? IsIconic(s.hwnd) != FALSE : false;
+  DWORD cloak = 0;
+  const HRESULT cloak_hr =
+      s.hwnd ? DwmGetWindowAttribute(s.hwnd, DWMWA_CLOAKED, &cloak,
+                                     sizeof(cloak))
+             : E_FAIL;
+  f.window_cloaked = SUCCEEDED(cloak_hr) && cloak != 0;
+  f.cadence_active = cadence_active;
+
+  // The decision. The per-window state is single-threaded by design
+  // (the cadence thread is the SOLE driver); watchdog_mu only guards
+  // the map structure against the concurrent stopSurface erase — and
+  // is NEVER held across a Win32 call or the consumer call.
+  core::ZeroFrameWatchdogAction action =
+      core::ZeroFrameWatchdogAction::kNone;
+  unsigned new_stage = 0;
+  {
+    std::lock_guard<std::mutex> lk(impl_->watchdog_mu);
+    core::ZeroFrameWatchdogState& st = impl_->watchdog_states[s.window_id];
+    action = core::decideZeroFrameWatchdog(st, f,
+                                           core::ZeroFrameWatchdogConfig{});
+    new_stage = st.stage;
+  }
+  if (action == core::ZeroFrameWatchdogAction::kNone) return;
+
+  // CENSUS log — on EVERY firing tick AND at give-up (the give-up
+  // line IS the final census). Structured fields ONLY: the registry
+  // UUID window_id, the typed action token, counts, the window-state
+  // bits (DWMWA_CLOAKED / IsWindowVisible / IsIconic), elapsed ms,
+  // timestamps — NEVER window titles or contents. This settles the
+  // re-cloak question on the next live run. At most 3 lines per
+  // window per capture session (the decision latches each stage).
+  const uint64_t elapsed_ms =
+      f.now_us >= f.start_us ? (f.now_us - f.start_us) / 1000 : 0;
+  char census[320];
+  std::snprintf(census, sizeof(census),
+                "action=%s stage=%u arrived=%llu frame_req=%llu "
+                "elapsed_ms=%llu cloaked=%s visible=%s iconic=%s",
+                watchdogActionToken(action), new_stage,
+                static_cast<unsigned long long>(f.frames_arrived),
+                static_cast<unsigned long long>(f.frame_requests),
+                static_cast<unsigned long long>(elapsed_ms),
+                f.window_cloaked ? "true" : "false",
+                f.window_visible ? "true" : "false",
+                f.window_iconic ? "true" : "false");
+  diagLog("zero_frame_watchdog", s.window_id.c_str(), census, f.now_us);
+
+  // Hand off to the dedicated escalation worker (bounded,
+  // NON-blocking: a deque push + a notify). Give-up needs no hand-off
+  // — the census line above IS the terminal action; the session is
+  // kept.
+  if (action == core::ZeroFrameWatchdogAction::kGiveUp) return;
+  const int stage = action == core::ZeroFrameWatchdogAction::kReActivate ? 1
+                                                                         : 2;
+  std::lock_guard<std::mutex> lk(impl_->esc_mu);
+  if (impl_->esc_queue.size() >= kMaxPendingEscalations) {
+    // Bounded-queue overflow: the stage does not fire (the state has
+    // already latched — degraded but bounded: no spin, no unbounded
+    // queue). Logged at most once per window per stage (the latch
+    // guarantees <= 2 enqueue attempts per window per session).
+    char overflow[160];
+    std::snprintf(overflow, sizeof(overflow),
+                  "action=%s stage=%d dropped reason=esc_queue_full "
+                  "queue=%zu",
+                  watchdogActionToken(action), stage,
+                  impl_->esc_queue.size());
+    diagLog("zero_frame_watchdog", s.window_id.c_str(), overflow, f.now_us);
+    return;
+  }
+  impl_->esc_queue.push_back({s.window_id, stage});
+  impl_->esc_cv.notify_one();
+}
+
+void WgcCaptureSource::escalationWorkerLoop() {
+  for (;;) {
+    Impl::EscalationRequest req;
+    {
+      std::unique_lock<std::mutex> lk(impl_->esc_mu);
+      impl_->esc_cv.wait(lk, [this] {
+        return impl_->esc_stopping.load() || !impl_->esc_queue.empty();
+      });
+      if (impl_->esc_stopping.load()) return;  // discard pending items
+      req = std::move(impl_->esc_queue.front());
+      impl_->esc_queue.pop_front();
+    }  // esc_mu released BEFORE the action — never held across a
+       // Win32 call or the consumer call.
+    if (req.stage == 1)
+      runStage1ReActivate(req.window_id);
+    else
+      runStage2Refresh(req.window_id);
+  }
+}
+
+void WgcCaptureSource::runStage1ReActivate(const std::string& window_id) {
+  for (int attempt = 0; attempt < kStage1ForegroundAttempts; ++attempt) {
+    if (attempt > 0)
+      std::this_thread::sleep_for(
+          std::chrono::milliseconds(kStage1AttemptGapMs));
+    // Re-validate under impl_->mu: copy the HWND VALUE + the arrival
+    // count; NEVER hold impl_->mu across the (potentially blocking)
+    // Win32 calls below (house rule: no lock held across a Win32 call
+    // that can block). The surface may have been retired/stopped
+    // between the decision and the execution — then the escalation is
+    // a no-op. The HWND value is re-checked with IsWindow right
+    // before the calls (the un-cloak worker's queued-token exposure
+    // class: a destroyed window's handle could be reused — bounded,
+    // documented, and strictly narrower than the precedent's).
+    HWND hwnd = nullptr;
+    uint64_t arrived = 0;
+    {
+      std::lock_guard<std::mutex> mu(impl_->mu);
+      if (impl_->esc_stopping.load()) return;
+      auto it = impl_->surfaces.find(window_id);
+      if (it == impl_->surfaces.end()) return;  // retired/stopped
+      if (it->second->stopping.load()) return;  // tearing down
+      hwnd = it->second->hwnd;
+      arrived = it->second->frames_arrived.load();
+    }
+    if (arrived >= 1) {
+      // Frames arrived between the decision and the execution: the
+      // window IS delivering — the escalation is no longer needed.
+      diagLog("zero_frame_escalation", window_id.c_str(),
+              "stage=1 aborted reason=frames_arrived", monotonicUs());
+      return;
+    }
+    if (!hwnd || !IsWindow(hwnd)) {
+      diagLog("zero_frame_escalation", window_id.c_str(),
+              "stage=1 aborted reason=window_gone", monotonicUs());
+      return;
+    }
+    // The un-cloak precedent's attempt shape: IsIconic-gated
+    // SW_RESTORE (a MAXIMIZED window must NOT be un-maximized — the
+    // user's layout is not ours to change) + the foreground
+    // escalation. Bounded: kStage1ForegroundAttempts attempts,
+    // kStage1AttemptGapMs apart (the foreground-lock races settle as
+    // the foreground changes), on THIS dedicated worker only.
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    const bool foreground = escalateForeground(hwnd);
+    char extra[128];
+    std::snprintf(extra, sizeof(extra), "stage=1 attempt=%d foreground=%s",
+                  attempt, foreground ? "ok" : "failed");
+    diagLog("zero_frame_escalation", window_id.c_str(), extra, monotonicUs());
+  }
+}
+
+void WgcCaptureSource::runStage2Refresh(const std::string& window_id) {
+  core::IFrameConsumer* consumer = nullptr;
+  {
+    std::lock_guard<std::mutex> mu(impl_->mu);
+    if (impl_->esc_stopping.load()) return;
+    auto it = impl_->surfaces.find(window_id);
+    // Clean-stop guard (mirrors reportOnce): a surface that is gone or
+    // already stopping is being torn down by the manager/registry —
+    // the refresh must NOT race it.
+    if (it == impl_->surfaces.end() || it->second->stopping.load() ||
+        !it->second->consumer)
+      return;
+    consumer = it->second->consumer;
+  }  // impl_->mu released BEFORE the consumer call.
+  // The refresh goes through the manager's EXISTING bounded recycle
+  // path: onSourceError(SourceClosed) -> the session is marked Ended
+  // -> the coalesced recreate (bounded by max_recreate_attempts +
+  // recreate_coalesce_ms + the bounded worker joins / leak model). NO
+  // hand-rolled teardown. SourceClosed is the only existing error
+  // token that triggers the bounded recreate (SourceUnavailable ends
+  // WITHOUT retry); the watchdog's own census line carries the true
+  // reason (zero_frames), so the transcript stays honest. The
+  // consumer pointer is valid for the call: AppController's explicit
+  // teardown stops this worker BEFORE the capture manager is destroyed
+  // (see the stopEscalationWorker call in run()'s teardown sequence).
+  diagLog("zero_frame_escalation", window_id.c_str(),
+          "stage=2 refresh=requested via=source_closed_bounded_recreate "
+          "reason=zero_frames",
+          monotonicUs());
+  consumer->onSourceError(window_id, core::CaptureError::SourceClosed);
+}
+
+void WgcCaptureSource::stopEscalationWorker() {
+  {
+    std::lock_guard<std::mutex> lk(impl_->esc_mu);
+    impl_->esc_stopping.store(true);
+  }
+  impl_->esc_cv.notify_all();
+  // The join is unbounded-by-design like every existing thread join in
+  // this codebase (the un-cloak worker precedent: "a wedged
+  // ShowWindow blocks shutdown exactly like every existing thread
+  // join in this codebase (the liveness markers localize it)"). The
+  // worker's actions are bounded in COUNT (2 foreground attempts,
+  // 1 refresh) and its stage-2 call is bounded by the manager's own
+  // joins (kSurfaceWorkerJoinTimeoutMs + the 10 s start wait); a
+  // permanently wedged OS-internal step exposes the SAME destructor
+  // exposure as the pre-existing workers — no regression.
+  if (impl_->escalation_worker.joinable()) impl_->escalation_worker.join();
+}
+
 void WgcCaptureSource::surfaceWorker(Surface& s) {
   core::CaptureError err;
   bool init_ok = true;
@@ -809,7 +1183,12 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
     // surface without a restart (0 = paused: the thread stays alive,
     // re-checking at 100 Hz, until stop).
     if (!s.stopping.load()) {
-      s.cadence = std::thread([&s] {
+      // FIX-UWP-ZERO-FRAME-WATCHDOG: the watchdog anchor — stamped
+      // here (the surface is live, the [wgc] start line is out) so the
+      // first escalation threshold is measured from the session start,
+      // not from the first cadence tick.
+      s.watchdog_start_us = monotonicUs();
+      s.cadence = std::thread([&s, this] {
         for (;;) {
           uint32_t fps = 0;
           if (s.fps_live) {
@@ -819,6 +1198,16 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
               fps = 0;  // resolver fault → event-driven this tick
             }
           }
+          // FIX-UWP-ZERO-FRAME-WATCHDOG: the zero-frame watchdog tick
+          // (after the fps read and BEFORE the fps==0 branch, so it
+          // also runs while the cadence is paused / event-driven — the
+          // decision skips a paused cadence via the cadence_active
+          // fact). The cadence thread is the deliberate host: it is
+          // per-surface, alive for the whole surface lifetime, and NOT
+          // a WGC callback thread (the frame handler only bumps
+          // atomics). The tick is zero-work whenever the surface
+          // delivered frames (one atomic load).
+          watchdogTick(s, fps > 0);
           if (fps == 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             if (s.stopping.load()) break;
@@ -1116,6 +1505,19 @@ core::CaptureError WgcCaptureSource::stopSurface(
   // capture.unshare_queued present in host.log) localizes the block
   // between the manager queue and the adapter.
   diagLog("stop_enter", window_id.c_str(), "", monotonicUs());
+  // FIX-UWP-ZERO-FRAME-WATCHDOG: clear the per-window watchdog state —
+  // a public stop ENDS this capture session; a future re-share (and
+  // the geometry-driven restart, which re-enters through here) is a
+  // NEW session and re-arms the watchdog. NOTE the deliberate
+  // asymmetry: the stage-2 refresh's internal retire (inside
+  // startSurface) does NOT come through here — the escalation sequence
+  // survives the refresh it triggered (it must never re-arm itself
+  // through its own remedy). watchdog_mu is taken alone (never nested
+  // with impl_->mu — no lock-order interaction).
+  {
+    std::lock_guard<std::mutex> lk(impl_->watchdog_mu);
+    impl_->watchdog_states.erase(window_id);
+  }
   std::unique_ptr<Surface> victim;
   {
     std::lock_guard<std::mutex> mu(impl_->mu);

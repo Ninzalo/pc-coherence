@@ -143,6 +143,18 @@ class WgcCaptureSource : public core::ICaptureSurfaceSource {
   // Returns false when no (live) surface exists for window_id.
   bool frameStats(const std::string& window_id, FrameStats& out) const;
 
+  // FIX-UWP-ZERO-FRAME-WATCHDOG (H-MEDIA, 2026-12-13): stop the
+  // dedicated zero-frame escalation worker (idempotent). The app layer
+  // calls this in run()'s EXPLICIT teardown sequence — BEFORE the
+  // capture manager is destroyed — so no stage-2 escalation can call
+  // into a dying consumer (the ~WgcCaptureSource backstop runs it too,
+  // but only after the surface sweep; the explicit call is the one
+  // that guarantees the manager's lifetime). Bounded in COUNT (see
+  // the .cpp); the join itself follows every existing thread-join
+  // precedent in this codebase (a wedged OS-internal step blocks
+  // shutdown exactly like the pre-existing workers — no regression).
+  void stopEscalationWorker();
+
  private:
   struct Surface;  // per-window WGC state (defined in the .cpp)
   struct Impl;
@@ -175,6 +187,25 @@ class WgcCaptureSource : public core::ICaptureSurfaceSource {
   // stream never unregistered, [wgc] session leaked).
   bool joinWorkerBounded(Surface& s, const char* join_site);
   void leakSurface(std::unique_ptr<Surface>&& v);
+
+  // FIX-UWP-ZERO-FRAME-WATCHDOG: the zero-frame watchdog. The cadence
+  // thread DECIDES (watchdogTick — cheap, non-blocking, zero-work when
+  // arrived>=1; the portable decision lives in
+  // core/zero_frame_watchdog.hpp, fake-clock testable) and HANDS OFF
+  // via a bounded queue; the dedicated escalation worker EXECUTES (the
+  // Win32 foreground calls and the stage-2 consumer call can block on
+  // a hung owner — the wedge class — so they NEVER run on the cadence
+  // thread; the app layer's un-cloak-worker precedent). Stage 1 =
+  // stronger re-activation (AttachThreadInput+SetForegroundWindow, the
+  // un-cloak precedent's escalation); stage 2 = capture-session refresh
+  // through the EXISTING bounded recycle path (the manager's
+  // SourceClosed coalesced recreate). Thread-safety: the per-window
+  // state machine is SINGLE-THREADED BY DESIGN — the cadence thread is
+  // its sole driver; watchdog_mu only guards the map structure.
+  void watchdogTick(Surface& s, bool cadence_active);
+  void escalationWorkerLoop();
+  void runStage1ReActivate(const std::string& window_id);
+  void runStage2Refresh(const std::string& window_id);
 };
 
 }  // namespace remotewindows::win32
