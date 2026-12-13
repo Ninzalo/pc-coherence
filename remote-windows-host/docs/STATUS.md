@@ -10,6 +10,57 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
+## FIX-CLOSEAPP-WAIT — close_app false negative on slow (UWP-class) process exit: bounded polling exit wait — FIX child, branch `agent/H-APPS/FIX-CLOSEAPP-WAIT` (base `877ce24faa525b4a62655092158f45474d6e8792`, UNMERGED — pending INTEGRATION review, 2026-12-13)
+
+**Defect (live evidence, 2026-12-13 E2E battery, stock Win11 25H2, image `877ce24`):**
+- `close_app` for packaged Calculator returned `CLOSE_APP_RESULT error_code=close_refused ok=0 safe_message 'The application did not close within the expected time'` in ~380-390 ms in BOTH live runs.
+- Host log verbatim: `2026-12-13T04:30:11Z INFO event=session.close_app app_id=app-887e15b0dbc5d2a6 state=failed result=close_refused`.
+- The close ACTUALLY SUCCEEDED: `WINDOW_REMOVE reason=closed` at +2.3 s and +2.7 s after the refusal, `APP_STATUS state=closed`, the CalculatorApp process exit verified by tasklist, teardown clean (`[wgc] stop err=none`, `unshare_queued remove_reason=closed`, `window_released`), and a second launch worked without restarting the host.
+
+**Root cause (code-traced by the 2026-12-13 DIAG child):** `AppCloseService::Config::close_wait_ms` defaults to 300 (ms) and the process-exit wait was a single `IProcessWaiter::waitExit` call spending only the close-wait REMAINDER (~300 ms), while UWP/packaged apps take ~2-3 s to exit after WM_CLOSE. The exit wait expired before the app exited → false-negative `close_refused`. The ~381-390 ms round trip matches the 300 ms wait plus overhead exactly.
+
+**Fix (host-internal, core-only; H-APPS owns `core/app_close_service`):** the process-exit wait is now a BOUNDED POLLING loop — short slices (`Config::exit_poll_interval_ms`, default 200 ms) up to a bounded total budget (`Config::exit_wait_budget_ms`, default 4000 ms — covers the observed 2-3 s UWP exit latency with >= ~1.2 s margin; 3000 was too tight against the observed worst case, 5000 would lengthen the honest-failure block for no observed benefit). Success returns as soon as the process exit is observed (early exit — a typical close never pays the full budget). Every bound preserved: each seam call is capped at one slice (the seam contract "return within timeout_ms" holds per call); the loop is bounded by BOTH the wall-clock budget AND the call count (ceil(budget/interval) >= 1), so an instantly-returning seam cannot spin; an unobserved exit is NEVER ok; a process genuinely still alive after the full budget still reports `close_refused` (honest failure). No force-kill added (v1 graceful-only by design; the plan forbids force-closing applications). Wire schema and error codes unchanged — `protocol/` byte-identical (proto sha256 `48d844c6` before and after). No app-layer edit needed: `AppController` constructs the service with the default `Config`, so the new defaults apply automatically. The window-decision path (`requestClose`, `close_wait_ms`) is intentionally unchanged.
+
+**TDD evidence (RED — fix hunk reverted, verbatim):** new tests use the default `Config` only, so they compile against the reverted fix hunk (a test failure, not a compile error):
+```
+[ RUN      ] AppCloseService.ProcessExitingAfterLegacyWaitStillSucceeds
+app_close_service_test.cpp:533: Failure
+Value of: r.ok
+  Actual: false
+Expected: true
+app_close_service_test.cpp:539: Failure
+Expected equality of these values:
+  timed.timeouts.size()
+    Which is: 1
+  6u
+    Which is: 6
+[  FAILED  ] AppCloseService.ProcessExitingAfterLegacyWaitStillSucceeds (0 ms)
+[ RUN      ] AppCloseService.EarlyExitReturnsPromptlyWithoutDrainingBudget
+app_close_service_test.cpp:558: Failure
+Value of: r.ok
+  Actual: false
+Expected: true
+app_close_service_test.cpp:564: Failure
+Expected equality of these values:
+  timed.waited_ms
+    Which is: 300
+  600u
+    Which is: 600
+[  FAILED  ] AppCloseService.EarlyExitReturnsPromptlyWithoutDrainingBudget (0 ms)
+[ RUN      ] AppCloseService.StuckProcessIsRefusedAfterBoundedPolling
+app_close_service_test.cpp:588: Failure
+Expected: (w.timeout_ms) <= (200u), actual: 300 vs 200
+[  FAILED  ] AppCloseService.StuckProcessIsRefusedAfterBoundedPolling (0 ms)
+[==========] 3 tests from 1 test suite ran. (0 ms total)
+[  PASSED  ] 0 tests.
+[  FAILED  ] 3 tests
+```
+Pre-fix the single ~300 ms wait expires before a 1.2 s virtual exit → the live false-negative shape (`r.ok=false`/`close_refused` despite a successful close). Fix restored → suite green.
+
+**Suite (Mac, 2026-12-13):** `cmake --build remote-windows-host/build -j` clean; `ctest --test-dir remote-windows-host/build --output-on-failure`: **462/462 passed, 0 failed** (459 baseline + 3 new; `app_close_service_test` 25/25). Two existing tests that pinned the legacy single-wait shape were updated to the new bounded-polling accounting (`CloseRefusedWhenProcessSurvivesTheWait`, `CloseWaitBudgetIsNeverExceeded`) — their refusal/budget intent is preserved and strengthened. Win32 app targets NOT RUN (do not compile on macOS; the diff touches no win32/ files — the fix is portable core).
+
+**Pending follow-up:** the live re-gate — `close_app` succeeding on packaged Calculator within the wait (no host restart) — is a pending follow-up for the batched live gate after integration. Caveat: if any part of the live refusal came from the window-DECISION path (window still alive at +300 ms → `requestClose` Refused before the exit wait starts), this fix does not change that path by design; the re-gate will confirm.
+
 ## HI-BOX-WGC-CLOAK-FIX — INTEGRATION MERGE RECORD: MERGED (FF) @ `85e76af5f6b95d86760fdc1b492ec3ea25045109` (2026-12-11)
 
 **MERGED (FF) to main @ `85e76af5f6b95d86760fdc1b492ec3ea25045109`** — independent INTEGRATION review +
