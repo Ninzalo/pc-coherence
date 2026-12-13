@@ -11,11 +11,16 @@ import VideoToolbox
 /// LATENCY (the access unit's feed to the pipeline → its presentation,
 /// ms).
 ///
-/// Thread safety: `noteArrival` is called on the main thread (feed),
-/// `noteDecoded` on the VideoToolbox output-handler thread, and
-/// `notePresented`/`noteDropped`/`noteFailed`/`snapshot` on the main
-/// thread — every mutation takes the lock (content-free: timestamps
-/// and counters only, never pixels or payloads).
+/// Thread safety: `noteArrival` is called on the decode FEED thread
+/// (task FIX-DECODE-OFF-MAIN: the feed runs on a dedicated background
+/// SERIAL queue, NOT the main thread — VT backpressure must never
+/// block the main runloop), `noteDecoded` on the VideoToolbox
+/// output-handler thread, `noteDropped`/`notePresented` on the main
+/// thread (the presentation hop), `noteFailed` on EITHER the decode
+/// feed thread (pre-decode rejections) or the main thread (resolution
+/// path), and `snapshot` on any thread — every mutation takes the lock
+/// (content-free: timestamps and counters only, never pixels or
+/// payloads).
 ///
 /// Accounting (in feed order — the VT session resolves fed frames in
 /// order): each fed access unit `noteArrival`-pushes its arrival
@@ -70,7 +75,8 @@ public final class FrameMetricsTracker {
         self.windowMs = windowMs
     }
 
-    /// One access unit was FED to the decoder (arrival; main thread).
+    /// One access unit was FED to the decoder (arrival; the decode
+    /// feed thread — task FIX-DECODE-OFF-MAIN).
     public func noteArrival(atMs: Int64) {
         lock.lock(); defer { lock.unlock() }
         arrivals.append(atMs)
@@ -376,7 +382,16 @@ public final class VideoPipeline {
     /// which MUST be a keyframe, §9.5; no mid-GOP resume). The old
     /// `VTDecompressionSession`s are released; the sinks are NOT
     /// closed (unlike `remove`, which tears the window down).
-    /// Main thread, like `feed`.
+    ///
+    /// Thread contract (task FIX-DECODE-OFF-MAIN): `resetDecoders`
+    /// takes the pipeline lock and releases the OLD sessions OUTSIDE
+    /// it, so it is safe to call while a feed is in flight on the
+    /// decode queue — a decode completion that lands after the reset
+    /// settles on the OLD (released) session it was fed against (the
+    /// output handler captures the fed `StreamSession`, never
+    /// re-looks-up by windowID). Called from the main thread (the
+    /// media reconnect path); unlike `feed`, it touches no VT session
+    /// beyond releasing it.
     public func resetDecoders() {
         lock.lock()
         let old = sessions
@@ -387,9 +402,24 @@ public final class VideoPipeline {
         for session in old.values { releaseSession(session) }
     }
 
-    // MARK: Feed (called on the main thread, from MediaChannel.onFrame)
+    // MARK: Feed (called on the decode feed thread — a dedicated
+    // background SERIAL queue owned by the caller, task
+    // FIX-DECODE-OFF-MAIN; NOT the main thread)
 
     /// Feed one decrypted H.264 Annex-B access unit to the stream.
+    ///
+    /// Thread contract (task FIX-DECODE-OFF-MAIN): `feed` is designed
+    /// to be called from a SINGLE dedicated background serial queue
+    /// (AppController's `decodeQueue`), NOT from the main thread —
+    /// `VTDecompressionSessionDecodeFrame` applies synchronous
+    /// backpressure (it blocked the feeding thread 7-24 s per frame
+    /// under the slow AppleAVD HW decoder), so a main-thread feed
+    /// freezes the main runloop. All pipeline state is guarded by the
+    /// pipeline lock + the per-tracker metrics locks (no lock is held
+    /// across the DecodeFrame call), so an off-main feed is safe;
+    /// frame ORDERING is the caller's responsibility — the serial
+    /// queue preserves it. Presentation stays on the main thread (the
+    /// output handler's `noteDecode` hop).
     public func feed(windowID: String, payload: Data, isKeyframe: Bool,
                      frameSeq: UInt32) {
         lock.lock()

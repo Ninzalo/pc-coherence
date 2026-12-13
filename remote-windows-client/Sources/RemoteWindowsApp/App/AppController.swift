@@ -69,6 +69,20 @@ final class AppController: NSObject, NSWindowDelegate,
     // render pipeline. Video windows are real NSWindows owned by the
     // pipeline (one per host window_id).
     private let pipeline = VideoPipeline()
+    /// Dedicated background SERIAL queue for the video DECODE FEED
+    /// (task FIX-DECODE-OFF-MAIN, P0): `VTDecompressionSessionDecodeFrame`
+    /// applies SYNCHRONOUS BACKPRESSURE — it blocked the feeding thread
+    /// 7-24 s per frame under the slow AppleAVD HW decoder in this
+    /// environment (~0.1-1.4 fps). Pre-fix the feed was dispatched onto
+    /// the MAIN thread, so those blocks froze the main runloop (UI
+    /// freeze + decode collapse + latency + the E2E harness "hang").
+    /// SERIAL = frame ordering into the VT session is preserved (the
+    /// channel delivers frames in order; a concurrent queue would
+    /// reorder them). Presentation/render is NOT on this queue — the
+    /// pipeline's output handler still hops noteDecode ->
+    /// `VideoFrameSink.present` (CAMetalLayer) onto the main thread.
+    private let decodeQueue = DispatchQueue(label: "remotewindows.video.decode",
+                                            qos: .userInitiated)
     private var streamState: MediaStreamState?
     /// Media-channel AUTO-RECONNECT (task RW-C-015, the client half of
     /// the Host's merged RW-H-023): when the media channel (47988)
@@ -1985,9 +1999,18 @@ final class AppController: NSObject, NSWindowDelegate,
             }
         }
         channel.onFrame = { [weak self] frame in
-            // Arrives on the channel's queue — hop to the main thread
-            // (decode/render are main-thread UI work).
-            DispatchQueue.main.async {
+            // Arrives on the channel's queue — feed decode on the
+            // DEDICATED BACKGROUND SERIAL DECODE QUEUE (task
+            // FIX-DECODE-OFF-MAIN, P0). Pre-fix this hopped onto the
+            // MAIN thread: VTDecompressionSessionDecodeFrame applies
+            // synchronous backpressure (7-24 s blocks per frame under
+            // the slow AppleAVD HW decoder), which FROZE THE MAIN
+            // RUNLOOP — UI freeze + decode collapse + latency + the
+            // harness "hang". The serial queue preserves frame
+            // ordering; presentation/render stays on the main thread
+            // (the pipeline's output handler hops noteDecode ->
+            // VideoFrameSink.present onto main — unchanged).
+            self?.decodeQueue.async {
                 self?.pipeline.feed(windowID: frame.windowID,
                                     payload: frame.payload,
                                     isKeyframe: frame.isKeyframe,

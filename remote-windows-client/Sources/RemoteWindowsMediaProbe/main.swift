@@ -238,6 +238,14 @@ private final class Shared {
 private func run(opts: ProbeOptions) -> Int32 {
     let startWall = Date()
     let pipeline = VideoPipeline()
+    // Dedicated background SERIAL decode queue (task FIX-DECODE-OFF-MAIN,
+    // P0): mirrors the production AppController fix. VTDecompression
+    // DecodeFrame applies synchronous backpressure (7-24 s blocks per
+    // frame under the slow AppleAVD HW decoder); feeding on the MAIN
+    // thread froze the probe's runloop. SERIAL preserves frame ordering;
+    // the probe still pumps the main run loop for its reporting.
+    let decodeQueue = DispatchQueue(label: "mediaprobe.video.decode",
+                                    qos: .userInitiated)
     let timing = FrameTiming()
     let shared = Shared()
 
@@ -255,9 +263,11 @@ private func run(opts: ProbeOptions) -> Int32 {
             // observed FPS + jitter. Frame payloads are NEVER logged.
             timing.note(receivedAtMs: Date().timeIntervalSince(startWall) * 1000,
                         isKeyframe: frame.isKeyframe)
-            // Decode on the main thread (the production path's
-            // contract; the probe pumps the main run loop).
-            DispatchQueue.main.async {
+            // Feed decode on the dedicated background SERIAL queue
+            // (NOT the main thread — task FIX-DECODE-OFF-MAIN): VT
+            // backpressure blocks the feeding thread, never the run
+            // loop the probe reports from.
+            decodeQueue.async {
                 pipeline.feed(windowID: frame.windowID,
                               payload: frame.payload,
                               isKeyframe: frame.isKeyframe,
