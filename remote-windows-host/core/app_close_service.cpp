@@ -139,19 +139,35 @@ protocol::CloseAppResult AppCloseService::handle(
     r.safe_message = safeMessageFor(r.error_code);
     return r;
   }
-  if (co == WindowCloseOutcome::Refused) {
-    // The window is still alive after the bounded decision wait: the
-    // app kept it (e.g. a modal dialog is up on the PC). The app is
-    // still running; the client may retry later or the user answers
-    // the dialog on the PC.
-    r.error_code = "close_refused";
-    r.safe_message = safeMessageFor(r.error_code);
-    return r;
-  }
+  // FIX-CLOSEAPP-DECISION-WAIT (2026-12-13): a Refused window
+  // decision is NO LONGER terminal — it FALLS THROUGH to the bounded
+  // process-exit wait below. The bounded decision wait
+  // (requestClose at close_wait_ms=300) only reports whether the
+  // WINDOW was destroyed within that slice; a UWP/packaged window
+  // routinely survives it (live evidence, gate record a67092f:
+  // packaged Calculator closed with WINDOW_REMOVE reason=closed at
+  // +3314 ms while the decision path refused at ~345 ms — a false
+  // negative). The authoritative "did the app actually exit?" check
+  // (PROTOCOL §11: ok = the app exited) is the exit-wait, so a
+  // Refused decision consults it: process exits within the exit
+  // budget -> ok (the slow-close false negative is gone; a modal
+  // dialog answered on the PC within the budget also resolves ok);
+  // process genuinely still alive after the full budget ->
+  // close_refused (honest). Unified worst case for BOTH decision
+  // outcomes: close_wait_ms (300, unchanged — prompt closes stay
+  // prompt) + exit_wait_budget_ms (4000) => <= ~4.3 s total.
+  // NOTE: the window_action REQUEST_CLOSE path (core/window_control)
+  // keeps its own fast-refusal semantics — there the registry's
+  // window_remove is the authoritative async close signal, a
+  // different contract; this change touches close_app only.
+  // (WindowCloseOutcome::Failed above stays terminal: nothing was
+  // ever sent to the app.)
 
-  // The window closed within the wait. ok = the APP ACTUALLY EXITED
-  // (PROTOCOL §11), so wait for the process — with a BOUNDED POLLING
-  // wait (FIX-CLOSEAPP-WAIT, 2026-12-13).
+  // ok = the APP ACTUALLY EXITED (PROTOCOL §11), so wait for the
+  // process — with a BOUNDED POLLING wait (FIX-CLOSEAPP-WAIT,
+  // 2026-12-13). The window closed within the decision slice
+  // (Closed), or the decision was Refused and the fall-through
+  // above gives the exit-wait the authoritative say.
   //
   // UWP/packaged apps take ~2-3 s to exit after WM_CLOSE (live
   // evidence 2026-12-13: packaged Calculator exited at +2.3-2.7 s

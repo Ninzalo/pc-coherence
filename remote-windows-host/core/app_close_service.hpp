@@ -28,9 +28,14 @@
 //                   LaunchService::sweep)
 //   close_refused - the app did not exit within the Host's bounded
 //                   exit-wait budget (Config::exit_wait_budget_ms;
-//                   e.g. a modal dialog is up on the PC, or the
-//                   process survived the full budget); the app is
-//                   still running
+//                   e.g. a modal dialog is up on the PC and was not
+//                   answered, or the process survived the full
+//                   budget); the app is still running. FIX-CLOSEAPP-
+//                   DECISION-WAIT: a Refused WINDOW decision is no
+//                   longer terminal — it falls through to the
+//                   exit-wait (the authoritative "did the app
+//                   actually exit?" check), so a slow-closing window
+//                   whose process exits within the budget reports ok
 //   close_failed  - internal failure while performing the close (no
 //                   live window to close, WM_CLOSE post failed)
 //
@@ -58,6 +63,10 @@
 //     observed exit, because UWP/packaged apps take ~2-3 s to exit
 //     after WM_CLOSE and the legacy single ~300 ms wait reported a
 //     false-negative close_refused.
+//     FIX-CLOSEAPP-DECISION-WAIT (2026-12-13): this exit-wait is now
+//     ALSO the authority after a Refused window decision — the
+//     decision path no longer early-returns close_refused, so the
+//     exit-wait is reachable for slow-closing (UWP-class) windows.
 //   - ProcessProbe is the point-in-time liveness check before the
 //     close (an access-restricted / unverifiable process is NEVER
 //     reported dead — no false not_running).
@@ -119,9 +128,14 @@ class AppCloseService {
     // post — passed to IWindowControl::requestClose as the
     // window-decision wait. Default 300ms: fast apps close their
     // window within tens of ms; a modal unsaved-data prompt must
-    // never block the worker. (A default *member* initializer would
-    // not be visible from the in-class default argument below —
-    // complete-class context.)
+    // never block the worker. FIX-CLOSEAPP-DECISION-WAIT: a Refused
+    // outcome at the end of this slice is no longer terminal — the
+    // service falls through to the bounded exit-wait (the
+    // authoritative exit check), so this slice stays a prompt fast
+    // path and the slow-close budget lives in exit_wait_budget_ms,
+    // not here. (A default *member* initializer would not be visible
+    // from the in-class default argument below — complete-class
+    // context.)
     uint32_t close_wait_ms;
     // FIX-CLOSEAPP-WAIT (2026-12-13): total BOUNDED budget for the
     // process-exit wait, consumed in short slices of
