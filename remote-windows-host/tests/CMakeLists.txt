@@ -120,6 +120,22 @@ set(RWH_TESTS
   # runner is its compile gate; the real-cadence WGC test in
   # win32_wgc_capture_test.cpp verifies the live path interactively).
   cadence_redraw_test
+  # FIX-PROCESSWAITER-SYNCHRONIZE (H-CATALOG, 2026-12-13): portable
+  # regression guard for the close_app bounded exit-wait process access
+  # mask (core/exit_wait_access.hpp — house pattern cf.
+  # cadence_redraw_test). The 2026-12-13 live gate (DESKTOP-PC session
+  # 1): the pid-fallback OpenProcess in
+  # win32/catalog/Win32ProcessWaiter.cpp used
+  # PROCESS_QUERY_LIMITED_INFORMATION (0x1000) ONLY — a handle without
+  # SYNCHRONIZE is not waitable, every WaitForSingleObjectEx slice
+  # failed instantly (WAIT_FAILED -> StillRunning), and the 4 s exit-wait
+  # budget drained in ~20 ms -> false close_refused @~320 ms for a LIVE
+  # packaged app. The portable close_app suite could NOT catch this —
+  # its fake IProcessWaiter cannot observe the real seam's access mask
+  # (505/505 passed with the bug present). These tests pin the mask on
+  # the Mac suite; the win32 seam itself is NOT RUN on macOS by design
+  # (the Windows runner is its compile gate).
+  exit_wait_access_test
   # FIX-UWP-ZERO-FRAME-WATCHDOG (H-MEDIA, 2026-12-13): the portable
   # zero-frame watchdog decision (core/zero_frame_watchdog.hpp —
   # fake-clock testable, house pattern cf. power_privilege_decision_test).
