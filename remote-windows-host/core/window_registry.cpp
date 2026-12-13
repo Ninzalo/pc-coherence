@@ -47,6 +47,12 @@ void WindowRegistry::registerSession(const std::string& session_id,
     // pid set but KEEPS the established anchor + members — a wipe
     // would undo the deterministic launch-flow anchor (Fix 1) and let
     // the anchor heuristic re-claim a different window (double-Main).
+    // FIX-PACKAGED-LINEAGE-ATTRIBUTION: a CHANGED primary_pid also
+    // invalidates the cached lineage scope (the scope is rooted at
+    // the primary pid). The per-batch re-registration carries the
+    // SAME pid and must NOT thrash the cache.
+    if (it->second.primary_pid != primary_pid)
+      lineage_scopes_.erase(session_id);
     it->second.primary_pid = primary_pid;
     it->second.known_pids = known_pids;
     return;
@@ -153,6 +159,52 @@ bool WindowRegistry::anchorSessionPrimaryWindow(
       sit->second.anchor_window_id = rec.window_id;
       sit->second.member_hwnds.push_back(rec.hwnd);
       rec.role = WindowRole::Main;
+      refreshModality(rec.hwnd, out);
+      emitReannounce(rec, out);
+      return true;
+    }
+  }
+
+  // FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13: the LINEAGE passes —
+  // a window owned by a BOUNDED DESCENDANT process of the primary pid
+  // (activation target -> child/UI process pattern) can claim the
+  // anchor when the exact-pid passes found NO candidate. The packaged
+  // AppX case (live evidence 2026-12-13): ActivateApplication's pid
+  // is a broker/bootstrapper and the visible window lives in a child
+  // process — the session registered the activation pid, the exact-
+  // pid passes could never match, and the window was rejected at the
+  // share gate with "session_empty" for ~24 minutes (~700 scan
+  // batches) while the deterministic anchor sweep re-ran every batch.
+  // Same surface/geometry/visibility rules as the exact-pid passes,
+  // same 3-pass composited preference, same deterministic HWND order;
+  // the exact-pid passes ALWAYS run first (the primary pid's own
+  // window is the stronger claim) and the session must be anchorless
+  // (cardinality unchanged: one session anchors at most one window).
+  for (int pass = 0; pass < 3; pass++) {
+    for (auto& [hwnd, rec] : by_hwnd_) {
+      if (rec.surface_kind != WindowSurfaceKind::IndependentTopLevel) continue;
+      if (rec.width_px == 0 || rec.height_px == 0) continue;
+      if (pass == 0 && (!rec.visible || rec.minimized || rec.cloaked)) continue;
+      if (pass == 1 && (!rec.visible || rec.minimized)) continue;
+      // FIX-PACKAGED-LINEAGE-ATTRIBUTION cardinality: a window that
+      // ALREADY carries a session (any session — exact-pid anchor,
+      // ADR-0006 evidence, or an earlier lineage claim) is NEVER
+      // claimed by the lineage passes. One window attributes to at
+      // most ONE session. (The exact-pid passes above keep their
+      // pre-fix semantics UNCHANGED — they may still claim a session
+      // member window as the anchor; that is the documented
+      // "the anchor is claimed even if weakly-correlated members
+      // arrived first" behavior.)
+      if (!rec.app_session_id.empty()) continue;
+      uint32_t depth = 0;
+      if (!lineageDepthOf(session_id, sit->second, rec.pid, &depth)) continue;
+
+      rec.app_session_id = session_id;
+      sit->second.anchor_window_id = rec.window_id;
+      sit->second.member_hwnds.push_back(rec.hwnd);
+      rec.role = WindowRole::Main;
+      recordLineageAttribution(session_id, rec.window_id,
+                               sit->second.primary_pid, rec.pid, depth);
       refreshModality(rec.hwnd, out);
       emitReannounce(rec, out);
       return true;
@@ -620,6 +672,16 @@ std::string WindowRegistry::correlateWithSession(WindowRecord& rec) {
       return sid;
     }
   }
+  // FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13: NOTE — the lineage
+  // anchor fallback is deliberately NOT a pass HERE. This function is
+  // byte-identical to the pre-fix behavior (exact-pid anchor
+  // heuristic + ADR-0006 evidence rules only): the lineage claim lives
+  // in anchorSessionPrimaryWindow (the per-batch deterministic anchor
+  // sweep the launch flow runs for every anchorless session), whose
+  // exact-pid passes run BEFORE the lineage passes in every batch —
+  // so an exact-pid window always wins the anchor over a descendant-
+  // owned window of the same session, and first-sight ordering can
+  // never let a lineage candidate preempt the exact-pid path.
   return {};
 }
 
@@ -664,9 +726,21 @@ void WindowRegistry::reanchorHiddenSessionAnchors(
     // same criteria as the anchor-claim heuristic).
     // HI-BOX-WGC-CLOAK-FIX: candidates must be COMPOSITED — a cloaked
     // candidate delivers 0 frames and must not take the anchor.
+    // FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13: the candidate set
+    // extends to bounded DESCENDANT pids (lineageDepthOf — false
+    // without a provider, so the unset-seam behavior is unchanged): a
+    // hidden lineage anchor migrates to a composited descendant window
+    // exactly as a hidden exact-pid anchor does. Without this, a
+    // hidden descendant window that claimed the anchor (the documented
+    // hidden-only fallback) could NEVER hand over to the app's visible
+    // window — the V3 hidden-anchor class resurfacing through the
+    // lineage path.
     const std::string* cand_hwnd = nullptr;
     for (const auto& [h, r] : by_hwnd_) {
-      if (r.pid != s.primary_pid) continue;
+      if (r.pid != s.primary_pid) {
+        uint32_t d = 0;
+        if (!lineageDepthOf(sid, s, r.pid, &d)) continue;
+      }
       if (r.surface_kind != WindowSurfaceKind::IndependentTopLevel) continue;
       if (r.width_px == 0 || r.height_px == 0) continue;
       if (!r.visible || r.minimized) continue;
@@ -845,10 +919,81 @@ WindowRegistry::drainCorroboratedKeeps() {
   return out;
 }
 
+// --------------------------------------------- process lineage (FIX-
+// PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13; contract: window_registry.hpp
+// + core/process_lineage.hpp)
+
+void WindowRegistry::setProcessTreeProvider(ProcessTreeProvider provider) {
+  std::lock_guard<std::mutex> lk(mu_);
+  process_tree_provider_ = std::move(provider);
+}
+
+std::vector<WindowRegistry::LineageAttribution>
+WindowRegistry::drainLineageAttributions() {
+  std::lock_guard<std::mutex> lk(mu_);
+  std::vector<LineageAttribution> out;
+  out.swap(lineage_attributions_);
+  return out;
+}
+
+void WindowRegistry::refreshLineageMap() {
+  ++lineage_epoch_;
+  lineage_map_.clear();
+  if (process_tree_provider_) lineage_map_ = process_tree_provider_();
+  // Bound the scope cache: an eviction costs one bounded BFS on next
+  // use (the cache is an optimization, never a correctness input), so
+  // a long-running host with many launch sessions cannot grow it
+  // without bound.
+  constexpr size_t kMaxLineageScopeCache = 256;
+  if (lineage_scopes_.size() > kMaxLineageScopeCache) lineage_scopes_.clear();
+}
+
+bool WindowRegistry::lineageDepthOf(const std::string& session_id,
+                                    const Session& s, uint32_t pid,
+                                    uint32_t* depth) {
+  if (!process_tree_provider_ || lineage_map_.empty()) return false;
+  // The activation pid itself is the EXACT-pid path's domain (and the
+  // scope never contains the root); pid 0 is never a real process.
+  if (pid == 0 || pid == s.primary_pid) return false;
+  LineageScopeCache& cache = lineage_scopes_[session_id];
+  if (cache.epoch != lineage_epoch_) {
+    cache.epoch = lineage_epoch_;
+    cache.scope = buildProcessLineageScope(s.primary_pid, lineage_map_, {});
+  }
+  auto it = cache.scope.depth_of.find(pid);
+  if (it == cache.scope.depth_of.end()) return false;
+  if (depth) *depth = it->second;
+  return true;
+}
+
+void WindowRegistry::recordLineageAttribution(const std::string& session_id,
+                                              const std::string& window_id,
+                                              uint32_t activation_pid,
+                                              uint32_t owner_pid,
+                                              uint32_t depth) {
+  // Bounded (oldest dropped — the corroborated-keeps pattern): an
+  // undrained registry cannot grow without bound.
+  constexpr size_t kMaxLineageAttributions = 256;
+  if (lineage_attributions_.size() >= kMaxLineageAttributions)
+    lineage_attributions_.erase(lineage_attributions_.begin());
+  lineage_attributions_.push_back(
+      {session_id, window_id, activation_pid, owner_pid, depth});
+}
+
 std::vector<RegistryNotification> WindowRegistry::reconcile(
     const std::vector<NativeWindowInfo>& scan, EventSequence scan_started_at) {
   std::vector<RegistryNotification> out;
   std::lock_guard<std::mutex> lk(mu_);
+
+  // FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13: ONE process-tree
+  // snapshot per scan batch (the wedge-hazard bound: never per
+  // window — the per-window lineage check is a bounded in-memory
+  // lookup against the cached map). Event-only batches reuse the last
+  // scan's map: process lineage is stable on the scan cadence, and
+  // the per-batch deterministic anchor sweep + the next scan guarantee
+  // convergence (a window first sighted in an event batch attributes
+  // by the next reconcile at the latest).
+  refreshLineageMap();
 
   std::set<std::string> seen;
   for (const auto& info : scan) {

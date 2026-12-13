@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "core/process_lineage.hpp"
 #include "core/protocol_types.hpp"
 #include "core/window_relationships.hpp"
 
@@ -407,6 +408,46 @@ class WindowRegistry {
   // non-blocking handle validation (it sends no messages).
   void setLivenessProbe(LivenessProbe probe);
 
+  // FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13: the process-tree
+  // seam for packaged-lineage anchor correlation (see
+  // core/process_lineage.hpp for the full contract). When set,
+  // anchorSessionPrimaryWindow (the per-batch deterministic anchor
+  // sweep) gains a LINEAGE fallback AFTER its exact-pid passes: a
+  // window owned by a bounded DESCENDANT process of the session's
+  // primary_pid (activation target -> child/UI process pattern — the
+  // packaged AppX broker/bootstrapper case where the
+  // ActivateApplication pid is NOT the window-owner pid) can claim
+  // the session anchor under the SAME IndependentTopLevel +
+  // non-zero-geometry + visibility/skip rules as the exact-pid path.
+  // correlateWithSession is UNCHANGED (exact-pid + ADR-0006 evidence
+  // only), so an exact-pid window always wins the anchor over a
+  // descendant-owned window of the same session. Unset (default) =
+  // the pre-fix behavior (exact-pid anchoring only). The provider is
+  // called AT MOST ONCE PER reconcile() BATCH (the map is cached; the
+  // per-window lineage check is a bounded in-memory lookup — never a
+  // per-window process enumeration).
+  void setProcessTreeProvider(ProcessTreeProvider provider);
+
+  // One window attributed to a session by process lineage
+  // (drainLineageAttributions). An attribution happens ONCE per
+  // (window, session) — the record carries the session id, the
+  // window uuid, the session's activation pid, the window's owner
+  // pid, and the lineage depth (1 = direct child). The app layer
+  // logs these as window.lineage_attributed (session id, app_id,
+  // activation pid, window-owner pid, depth — NEVER titles).
+  struct LineageAttribution {
+    std::string session_id;
+    std::string window_id;
+    uint32_t activation_pid = 0;
+    uint32_t owner_pid = 0;
+    uint32_t depth = 0;
+  };
+
+  // Lineage attributions since the last drain. Bounded (256 entries,
+  // oldest dropped — the corroborated-keeps pattern): an undrained
+  // registry cannot grow without bound.
+  std::vector<LineageAttribution> drainLineageAttributions();
+
   // One window kept by corroboration (drainCorroboratedKeeps).
   struct CorroboratedKeep {
     std::string window_id;
@@ -520,6 +561,28 @@ class WindowRegistry {
   SharedSession toSharedSession(const std::string& session_id,
                                 const Session& s) const;
 
+  // FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13: refresh the cached
+  // process-tree map — ONE provider call per reconcile() batch (the
+  // wedge-hazard bound: never per window) — and advance the lineage
+  // epoch, which invalidates the per-session scope cache. Called at
+  // the top of reconcile() under mu_.
+  void refreshLineageMap();
+  // Depth of `pid` in the bounded descendant scope of the session's
+  // primary_pid (lazy per-epoch build from the cached map — at most
+  // one bounded BFS per session per batch). False when no provider is
+  // set, the cached map is empty, `pid` is the activation pid itself
+  // (the exact-pid path's domain), or the pid is beyond the depth/
+  // node bounds. Fills `depth` (1 = direct child) when true.
+  bool lineageDepthOf(const std::string& session_id, const Session& s,
+                      uint32_t pid, uint32_t* depth);
+  // Record one lineage attribution for the app layer's
+  // window.lineage_attributed log (bounded drain buffer; oldest
+  // dropped — the corroborated-keeps pattern).
+  void recordLineageAttribution(const std::string& session_id,
+                                const std::string& window_id,
+                                uint32_t activation_pid, uint32_t owner_pid,
+                                uint32_t depth);
+
   mutable std::mutex mu_;
   std::map<std::string, WindowRecord> by_hwnd_;
   std::map<std::string, std::string> id_to_hwnd_;
@@ -536,6 +599,22 @@ class WindowRegistry {
   LivenessProbe liveness_probe_;
   std::set<std::string> corroborated_kept_hwnds_;
   std::vector<CorroboratedKeep> corroborated_keeps_;
+  // FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13 (see
+  // setProcessTreeProvider): the process-tree seam (empty = pre-fix
+  // behavior), the per-batch map cache (ONE provider call per
+  // reconcile() batch), the lineage epoch (bumped per batch; the
+  // scope cache is epoch-tagged and lazily rebuilt), and the bounded
+  // lineage-attribution drain buffer.
+  ProcessTreeProvider process_tree_provider_;
+  ProcessTreeMap lineage_map_;
+  uint64_t lineage_epoch_ = 0;
+  struct LineageScopeCache {
+    // Never matches a real epoch until built (~0 = "not built").
+    uint64_t epoch = ~0ULL;
+    ProcessLineageScope scope;
+  };
+  std::map<std::string, LineageScopeCache> lineage_scopes_;
+  std::vector<LineageAttribution> lineage_attributions_;
 };
 
 }  // namespace remotewindows::core

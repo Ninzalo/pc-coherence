@@ -133,6 +133,21 @@ set(RWH_TESTS
   # actions) is NOT RUN on macOS by design (the Windows runner is its
   # compile gate).
   zero_frame_watchdog_test
+  # FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13 (H-FOUND): the portable
+  # process-lineage decision (core/process_lineage.hpp) + the registry's
+  # lineage anchor fallback. The 2026-12-13 live battery: packaged
+  # (AppX) Notepad launched via ActivateApplication NEVER had its window
+  # attributed to the launch session — the activation pid is a
+  # broker/bootstrapper and the window lives in a child process, so the
+  # exact-pid anchor heuristic could never match (session_empty gate
+  # rejections for ~24 min / ~700 scan batches; window-owner pid 6628 vs
+  # the session's activation pid). The decision (bounded depth/node
+  # descendant scope over an injected pid->parent map) is pure
+  # fake-tree testable; the Win32 adapter
+  # (win32/catalog/Win32ProcessTree.cpp) is NOT RUN on macOS by design
+  # (the Windows runner is its compile gate; house pattern cf.
+  # zero_frame_watchdog_test).
+  process_lineage_test
   # HI-BOX-GEOMETRY-AND-TRAY-FIX (#10, app/resources): the tray status
   # format regression pin — the REAL en-US.rc IDS_STATUS_FORMAT must use
   # wsprintf-compatible ordered conversions (%u x3), never positional
