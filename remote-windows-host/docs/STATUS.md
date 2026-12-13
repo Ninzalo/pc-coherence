@@ -10,6 +10,60 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
+## FIX-UWP-ZERO-FRAME-WATCHDOG — zero-frame watchdog for background-launched UWP/XAML windows (arrived=0): bounded two-stage escalation + cloak census — FIX child, branch `agent/H-MEDIA/UWP-ZERO-FRAME-WATCHDOG` (base `8724ea555526464f6aacb7d8cf10a748e247cd7f`, RED `529833a73450054c175d9487b3dfc0ec8064b557`, fix `d26657d1fe4f924580096222dc723368a6e8093f`, 2026-12-13)
+
+**Defect (live evidence, 2026-12-13 DIAG battery, stock Win11 25H2 build 26200, image `877ce24`; full transcript `~/.hermes/cache/delegation/live/deleg_74232e89/task-0.log`):**
+- Background-launched UWP/XAML windows (Calculator via `ActivateApplication` AO_NONE) delivered ZERO WGC frames despite a healthy capture session: `share_ok` fired, `[wgc] start` logged, the cadence thread ticked (~30-60 frame_req/s), yet `arrived` stayed 0 for 90+ s.
+- Host log verbatim (`[wgc] stop` lines): window `67461b5e` `err=none size=1024x800 arrived=0 wait_ok=0 null=0 size_skip=0 qi_fail=0 copy_fail=0 emitted=0 handler_err=0 frame_req=5587`; window `541e31af` `arrived=0 ... frame_req=7734`; window `f0e451de` `arrived=4 ... frame_req=6713` (its 4 frames arrived ~20.5 s after announce, coincident with a 21 s startup stall).
+- CONTROLS: non-UWP targets in the same build/run delivered `arrived=55539` and `arrived=12965` frames — WGC infra, frame pool, encoder all work; the failure is UWP/XAML-specific.
+- The merged cloak fix executed correctly for all three windows (`window.uncloak` results: still_cloaked / uncloaked / already_composited) and `DWMWA_CLOAKED` at `[wgc] start` does NOT predict delivery on this build (evidence inverted: the still-cloaked window delivered 4 frames; the un-cloaked ones delivered 0).
+
+**Root cause (DIAG verdict, medium confidence — the exact OS-level trigger is UNPROVEN):** the UWP delivery model (initial composite + in-process content change only; cross-process `RedrawWindow` invalidation is a documented no-op for UWP/XAML) meets a background-launched UWP window that never produces a capturable composite; production has no mechanism to force the initial composite. The existing null-frame path (`kNullFrameThreshold=30`) CANNOT catch this class: it runs INSIDE the `FrameArrived` handler, and a window that never delivers never fires the handler. So the fix is a class-immune watchdog + census instrumentation, NOT a guess at one trigger.
+
+**Fix shape (H-MEDIA; portable decision + thin win32 adapter):**
+- NEW portable decision component `core/zero_frame_watchdog.hpp` (house pattern cf. `core/power_privilege_decision.hpp`): raw facts in (injected monotonic clock, WGC arrival/request counters, `IsWindowVisible` / `IsIconic` / `DWMWA_CLOAKED`), typed action out — `kReActivate` / `kRefreshSession` / `kGiveUp` (terminal, never re-arm). Fake-clock testable on any host; the Win32 adapter is a thin raw-fact collector + actor.
+- **Threshold justification (15 s first, two bounded 15 s stage windows):** healthy delivery starts within ~one frame interval (30 fps cadence = 33 ms; probe-verified first frame at 26 ms; the live non-UWP controls streamed 55539/12965 frames with no stall) — 15 s is ~450x the healthy first-frame time. The only observed legitimate stall is the ~20.5 s first-frame delay (run 1): at 15 s that window receives exactly ONE harmless stage-1 re-activation, and its 20.5 s arrival DISARMS the watchdog (`arrived>=1`) before the 30 s stage-2 deadline — a healthy-but-slow window never reaches a session refresh. True zero (run 2: 90+ s) completes the full sequence by 45 s (stage 1 @15 s, stage 2 @30 s, final census @45 s). The lower end of the sanctioned 8-15 s range (e.g. 8 s) would increase false-positive pressure on the 20.5 s stall (stage 2 at 16 s would refresh a surface about to deliver); the upper end would push detection toward the 90 s observation. House family: the manager's `encoder_stall_watchdog_ms` default is 10 s.
+- **Thread placement (deliberate):** the CADENCE thread DECIDES (`watchdogTick` — per-surface, alive for the whole surface lifetime, NOT a WGC callback thread; the frame handler only bumps atomics; zero-work when `arrived>=1` — one atomic load). A DEDICATED escalation worker EXECUTES (`ShowWindow`/`SetForegroundWindow`/`AttachThreadInput` cross threads and can block on a hung owner — the wedge class — so they never run on the cadence thread; in-repo precedent: the app layer's un-cloak worker, "Called ONLY from the app layer's dedicated un-cloak worker — never the dispatch worker"). Hand-off is a bounded queue + cv notify (non-blocking push; overflow logged + dropped — the stage latch bounds enqueues to <=2 per window per session, so the bound only bites with many simultaneous zero-frame windows).
+- **Stage 1** = stronger re-activation: `escalateForeground` (file-local copy of the un-cloak precedent's `SetForegroundWindow` -> `AttachThreadInput` foreground-lock escalation; `IsIconic`-gated `SW_RESTORE` — never un-maximize a user's window). NOT the activation manager: `win32/catalog/Win32Launcher.cpp` uses `IApplicationActivationManager::ActivateApplication(aumid, nullptr, AO_NONE, &pid)` exactly once at launch ("the activation surface is exactly 'launch this catalog app'"); re-activation through the shell would need an HWND->AUMID map the capture adapter does not have and would widen that documented surface. The foreground transition IS the activation signal that gives a background UWP window the reason to produce its first composite (DWM composites a foregrounded window — the mechanism the cloak fix relies on). Graceful-only: no force-kill, no window destruction, no process manipulation. Bounded: 2 attempts, 200 ms apart, on the dedicated worker only.
+- **Stage 2** = capture-session refresh through the EXISTING bounded recycle path: `IFrameConsumer::onSourceError(window_id, SourceClosed)` -> the manager's coalesced recreate (bounded by `max_recreate_attempts`=3 + `recreate_coalesce_ms` + the bounded worker joins / leak model). NO hand-rolled teardown; NO `core/capture_session_manager` edit (the existing public seam was sufficient). After two failed escalations: give up, log the final census, KEEP the session (honest degradation, nothing killed).
+- **State lifecycle:** the per-window state machine is SINGLE-THREADED BY DESIGN (the cadence thread is its sole driver; `watchdog_mu` only guards the map structure, never held across a Win32 call or the consumer call). The state SURVIVES the stage-2 refresh (the internal retire inside `startSurface` does not re-arm the sequence through the refresh it triggered) and is erased by the public `stopSurface` (a future re-share / geometry-driven restart is a NEW session: re-arm). Skips: `arrived>=1` (never escalate a delivering window), invisible, iconic (minimized — re-foregrounding would steal focus for an expected zero), paused cadence (fps==0 = explicit client pause: zero frames is the CONFIGURED state). The cloak state is CENSUS-ONLY (never gates the decision — the live evidence inverted the correlation).
+- **Census log** (on every firing tick AND at give-up; structured fields only — the registry UUID `window_id`, NEVER window titles): `[wgc] zero_frame_watchdog window_id=<uuid> action=<re_activate|refresh_session|give_up> stage=<0-3> arrived=<n> frame_req=<n> elapsed_ms=<n> cloaked=<true|false> visible=<true|false> iconic=<true|false> ts_us=<n>`. Stage execution lines: `[wgc] zero_frame_escalation window_id=<uuid> stage=1 attempt=<n> foreground=ok|failed` / `stage=2 refresh=requested via=source_closed_bounded_recreate reason=zero_frames`. At most 3 census lines per window per capture session (the decision latches each stage). This settles the re-cloak question live on the next run.
+- The existing un-cloak worker is UNTOUCHED (it executed correctly; the watchdog complements it). The crop path is untouched. `protocol/` and `remote-windows-client/` byte-untouched (proto sha256 `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f` verified before and after). No new external dependencies.
+
+**Wiring (minimal, flagged for integrator adjudication):** `app/AppController.cpp` — ONE line: `capture_source.stopEscalationWorker()` in `run()`'s explicit teardown, BEFORE the capture manager is destroyed by scope teardown (`capture_mgr` at :1297 is destroyed BEFORE `capture_source` at :1277 — reverse construction order), so a stage-2 escalation can never call into a dying consumer. `~WgcCaptureSource` runs the same call as a standalone-use backstop.
+
+**TDD evidence (RED — decision body stubbed to the pre-fix no-escalation behavior = the reverted fix hunk, verbatim; suite committed against the stub, fix commit restores the body):**
+```
+[ RUN      ] ZeroFrameWatchdog.Stage1FiresExactlyAtTheFirstThreshold
+zero_frame_watchdog_test.cpp:91: Failure
+Expected equality of these values:
+  decideZeroFrameWatchdog(st, f, cfg)
+    Which is: 4-byte object <00-00 00-00>
+  ZeroFrameWatchdogAction::kReActivate
+    Which is: 4-byte object <01-00 00-00>
+zero_frame_watchdog_test.cpp:92: Failure
+Expected equality of these values:
+  st.stage
+    Which is: '\0'
+  kZeroFrameStageReActivated
+    Which is: '\x1' (1)
+[  FAILED  ] ZeroFrameWatchdog.Stage1FiresExactlyAtTheFirstThreshold (0 ms)
+...
+45% tests passed, 6 tests failed out of 11
+The following tests FAILED:
+	427 - ZeroFrameWatchdog.Stage1FiresExactlyAtTheFirstThreshold (Failed)
+	428 - ZeroFrameWatchdog.Stage2FiresAfterTheSecondBoundedWindow (Failed)
+	429 - ZeroFrameWatchdog.GiveUpFiresOnceAndNeverReArms (Failed)
+	434 - ZeroFrameWatchdog.CloakedStateIsCensusOnlyNeverGates (Failed)
+	435 - ZeroFrameWatchdog.NoSpinUnderAnInstantlyReturningSeam (Failed)
+	436 - ZeroFrameWatchdog.StalledClockCannotCascadeStages (Failed)
+```
+(The 5 skip/pin tests — arrivals>=1 never escalates, invisible/iconic/paused-cadence skipped, default config pins 15 s+15 s — pass under the stub by construction: the pre-fix behavior is "do nothing".) Fix restored -> `zero_frame_watchdog_test` GREEN 11/11.
+
+**Suites (Mac, 2026-12-13):** `cmake --build remote-windows-host/build -j` clean; `ctest --test-dir remote-windows-host/build --output-on-failure`: **473/473 passed, 0 failed** at the branch head (462 baseline + 11 new `zero_frame_watchdog_test`). **PC/Win32 runner verification: NOT RUN** — the Win32 app targets do not compile on macOS (the Windows runner is the compile gate for the adapter) and the PC runner was deliberately NOT touched (the live host PID must not be disturbed); pending the BATCHED PC deploy + live re-gate cycle.
+
+**Pending live re-gate (PENDING):** fresh Calculator launch (background, `ActivateApplication` AO_NONE) shows ONE of: (a) `arrived>=1` within seconds with the watchdog escalation logged (`zero_frame_watchdog action=re_activate ...` + `zero_frame_escalation stage=1 attempt=... foreground=...`), OR (b) the census proving a still-zero window with cloak state (`zero_frame_watchdog action=give_up ... cloaked=... visible=...` final census at ~45 s) — EITHER outcome is informative: (a) proves the escalation recovers the class live; (b) settles the re-cloak question with a full census transcript. Marked **PENDING** — the PC runner was not touched in this task.
+
 ## FIX-CLOSEAPP-WAIT — INTEGRATION MERGE RECORD: MERGED (FF) @ `3cd33c1ceeacbb2e4154858516f1076fcbb980a2` (2026-12-13)
 
 **MERGED (FF) to main @ `3cd33c1ceeacbb2e4154858516f1076fcbb980a2`** (base `877ce24faa525b4a62655092158f45474d6e8792`) — independent INTEGRATION review + re-verification; branch head == merged head (fast-forward, no merge commit). The fix record (defect, live evidence, root cause, TDD evidence) is the section BELOW this record.
