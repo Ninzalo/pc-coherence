@@ -206,6 +206,22 @@ class WgcCaptureSource : public core::ICaptureSurfaceSource {
   void escalationWorkerLoop();
   void runStage1ReActivate(const std::string& window_id);
   void runStage2Refresh(const std::string& window_id);
+  // FIX-UWP-INITIAL-COMPOSITE-GRAB: the one-shot initial-composite
+  // grab. The cadence thread DECIDES (initialGrabTick — cheap,
+  // non-blocking, zero-work when arrived>=1 or already grabbed; the
+  // portable decision lives in core/initial_composite_grab.hpp,
+  // fake-clock testable) and HANDS OFF via the SAME bounded escalation
+  // queue (stage 0); the dedicated escalation worker EXECUTES (the
+  // PrintWindow composition grab can block on a hung DWM — the wedge
+  // class — so it NEVER runs on the cadence thread). A background-
+  // launched UWP window composites EXACTLY ONCE then suspends; WGC
+  // (content-change-driven) delivers arrived=0, so the grab feeds the
+  // window's current composition content into the existing
+  // capture->encode->stream path as the first frame (NO protocol
+  // change). The grab is one-shot per surface generation (latched) and
+  // fires ONLY while arrived==0 (classic streaming unchanged).
+  void initialGrabTick(Surface& s);
+  void runInitialGrab(const std::string& window_id);
 };
 
 }  // namespace remotewindows::win32

@@ -125,14 +125,29 @@ struct InitialGrabState {
 inline InitialGrabAction decideInitialCompositeGrab(
     InitialGrabState& st, const InitialGrabFacts& f,
     const InitialCompositeGrabConfig& cfg) {
-  // RED STUB (seam-then-flip, TDD): the decision is NOT implemented
-  // yet — always kNone. The suite COMPILES and FAILS at runtime (the
-  // grab never fires for the zero-arrival defect signature), which is
-  // the RED that drives the implementation in the next commit.
-  (void)st;
-  (void)f;
-  (void)cfg;
-  return InitialGrabAction::kNone;
+  // One-shot latch: after the grab fires it NEVER re-fires (a stage-2
+  // session refresh builds a NEW surface with a fresh state — bounded
+  // by the manager's max_recreate_attempts).
+  if (st.grabbed) return InitialGrabAction::kNone;
+
+  // A window that IS delivering WGC frames is NEVER grabbed — the WGC
+  // path carries the first frame. This is the classic-continuous-
+  // streaming regression guard (constraint i): Notepad / charmap / any
+  // healthy window is never subjected to the grab.
+  if (f.frames_arrived >= 1) return InitialGrabAction::kNone;
+
+  // Wait for the grace: a healthy window's first frame normally
+  // arrives within ~one frame interval (probe-verified 18-26 ms; the
+  // 2026-12-13 non-UWP controls streamed 55539 / 12965 frames with no
+  // stall), so a healthy-but-slow window DISARMS the grab (arrived >= 1)
+  // before the deadline.
+  if (f.now_us < f.start_us + cfg.grace_us) return InitialGrabAction::kNone;
+
+  // Zero arrivals after the grace: fire the one-shot grab + LATCH (the
+  // caller applies it by reference — the grab fires at most once, so an
+  // instantly-returning seam cannot spin).
+  st.grabbed = true;
+  return InitialGrabAction::kGrabNow;
 }
 
 }  // namespace remotewindows::core

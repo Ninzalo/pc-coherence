@@ -100,6 +100,11 @@
 // facts — WGC counters + IsWindowVisible/IsIconic/DWMWA_CLOAKED — and
 // executes the bounded two-stage escalation).
 #include "core/zero_frame_watchdog.hpp"
+// FIX-UWP-INITIAL-COMPOSITE-GRAB (H-MEDIA): the one-shot initial-
+// composite grab decision (portable + fake-clock testable; this .cpp
+// collects the raw facts — the WGC arrived counter + the surface-start
+// stamp — and executes the one-shot PrintWindow composition grab).
+#include "core/initial_composite_grab.hpp"
 
 #include <chrono>
 #include <cinttypes>
@@ -192,6 +197,19 @@ constexpr uint64_t kSurfaceWorkerJoinTimeoutMs = 5000;
 constexpr size_t kMaxPendingEscalations = 16;
 constexpr int kStage1ForegroundAttempts = 2;
 constexpr int kStage1AttemptGapMs = 200;
+
+// FIX-UWP-INITIAL-COMPOSITE-GRAB: bounds for the one-shot initial-
+// composite grab (the decision — the grace deadline + the one-shot
+// latch — is the portable component core/initial_composite_grab.hpp,
+// fake-clock testable). The grab EXECUTES on the dedicated escalation
+// worker (stage 0) and the PrintWindow call runs on a DETACHED thread
+// with a bounded wait: a hung DWM would otherwise wedge the shared
+// escalation worker (the wedge class), and on timeout the grab is
+// abandoned with a bounded GDI leak (mirrors leakSurface — one grab
+// per surface generation, so the leak bound is one DIB/DC per hang).
+constexpr int kGrabTimeoutMs = 5000;    // bounded PrintWindow wait
+constexpr int kGrabPollMs = 50;         // completion poll interval
+constexpr uint32_t kGrabMaxDim = 8192;  // sanity bound on the DIB size
 
 uint64_t monotonicUs() {
   return static_cast<uint64_t>(
@@ -357,6 +375,13 @@ struct WgcCaptureSource::Surface {
   // cadence thread spawn and read-only afterwards (happens-before via
   // the thread creation).
   uint64_t watchdog_start_us = 0;
+  // FIX-UWP-INITIAL-COMPOSITE-GRAB: the one-shot grab latch (the
+  // portable decision's state). Owned + driven SOLELY by the cadence
+  // thread (initialGrabTick — the same single-threaded-by-design
+  // discipline as the watchdog state); no lock needed. The grab fires
+  // at most once per surface generation (a stage-2 session refresh
+  // builds a NEW surface with a fresh latch).
+  core::InitialGrabState grab_state;
   std::atomic<bool> stopping{false};
   // HI-BOX-WGC-THREAD-FIX: set by the frame handler's OWN error path
   // (mid-frame exception) before it stops the surface, so reportOnce's
@@ -449,7 +474,8 @@ struct WgcCaptureSource::Impl {
   // then the drop is logged and the stage simply does not fire.
   struct EscalationRequest {
     std::string window_id;
-    int stage;  // 1 = re-activate, 2 = session refresh
+    int stage;  // 0 = initial-composite grab, 1 = re-activate,
+                // 2 = session refresh
   };
   std::thread escalation_worker;
   std::mutex esc_mu;
@@ -1014,7 +1040,9 @@ void WgcCaptureSource::escalationWorkerLoop() {
       impl_->esc_queue.pop_front();
     }  // esc_mu released BEFORE the action — never held across a
        // Win32 call or the consumer call.
-    if (req.stage == 1)
+    if (req.stage == 0)
+      runInitialGrab(req.window_id);
+    else if (req.stage == 1)
       runStage1ReActivate(req.window_id);
     else
       runStage2Refresh(req.window_id);
@@ -1103,6 +1131,238 @@ void WgcCaptureSource::runStage2Refresh(const std::string& window_id) {
           "reason=zero_frames",
           monotonicUs());
   consumer->onSourceError(window_id, core::CaptureError::SourceClosed);
+}
+
+// FIX-UWP-INITIAL-COMPOSITE-GRAB: the result of the one-shot
+// PrintWindow composition grab. Heap-allocated + shared with the
+// DETACHED grab thread (the thread owns a reference, so a hung grab
+// cannot UAF the caller's stack — the caller abandons on timeout and
+// the thread + its GDI leak, bounded: one grab per surface generation,
+// so the leak bound is one DIB/DC per hang; mirrors leakSurface).
+struct InitialGrabPixels {
+  std::atomic<bool> done{false};
+  bool ok = false;
+  unsigned long err = 0;
+  std::vector<uint8_t> pixels;  // top-down BGRA, w*h*4
+};
+
+// The one-shot composition grab (the Win32 actor for
+// core/initial_composite_grab.hpp). PrintWindow(PW_RENDERFULLCONTENT)
+// renders the window's CURRENT DWM composition surface — the initial
+// composite for a suspended UWP window — WITHOUT requiring the target
+// thread to pump (the live-verified method, 2026-12-13 session-1
+// probe: a legible Calculator from the suspended, cloaked CoreWindow;
+// flags=0 is blank, a screen BitBlt captures the wrong content,
+// GetWindowDC fails, and the ApplicationFrameHost shell window
+// captures only the placeholder — the CoreWindow is the target). Runs
+// on a DETACHED thread (the caller bounded-waits): a hung DWM must not
+// wedge the shared escalation worker (the wedge class). Top-down 32bpp
+// DIB (negative biHeight) so the pixels are top-down BGRA — the SAME
+// layout the WGC frame handler produces (CapturedFrame::pixels, tight
+// w*h*4). Geometry = the request geometry (w x h): PrintWindow renders
+// the window's physical content 1:1 (the host is DPI-unaware), top-left
+// anchored, cropped to the DIB — the SAME crop the WGC delivery path
+// produces (pool max = request geometry), so the grabbed first frame is
+// geometrically consistent with the streamed frames. hwnd/w/h are read
+// ONCE on the calling thread (the caller re-validated them under
+// impl_->mu).
+static void grabWindowContentDetached(HWND hwnd, uint32_t w, uint32_t h,
+                                      std::shared_ptr<InitialGrabPixels> out) {
+  HDC screen = GetDC(nullptr);
+  BITMAPINFO bmi{};
+  bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bmi.bmiHeader.biWidth = static_cast<LONG>(w);
+  bmi.bmiHeader.biHeight = -static_cast<LONG>(h);  // TOP-DOWN
+  bmi.bmiHeader.biPlanes = 1;
+  bmi.bmiHeader.biBitCount = 32;
+  bmi.bmiHeader.biCompression = BI_RGB;
+  void* bits = nullptr;
+  HBITMAP dib =
+      CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+  HDC mem = dib ? CreateCompatibleDC(screen) : nullptr;
+  bool ok = false;
+  unsigned long err = 0;
+  if (!dib || !mem || !bits) {
+    err = GetLastError();
+  } else {
+    HGDIOBJ old = SelectObject(mem, dib);
+    const BOOL pw = PrintWindow(hwnd, mem, PW_RENDERFULLCONTENT);
+    SelectObject(mem, old);
+    if (!pw) {
+      err = GetLastError();
+    } else {
+      auto* src = static_cast<uint8_t*>(bits);
+      out->pixels.assign(src, src + static_cast<size_t>(w) * h * 4u);
+      ok = true;
+    }
+  }
+  if (mem) DeleteDC(mem);
+  if (dib) DeleteObject(dib);
+  if (screen) ReleaseDC(nullptr, screen);
+  out->ok = ok;
+  out->err = err;
+  out->done.store(true);
+}
+
+// FIX-UWP-INITIAL-COMPOSITE-GRAB: the cadence-thread DECISION tick.
+// Cheap + non-blocking; HANDS OFF via the SAME bounded escalation
+// queue (stage 0) — the PrintWindow grab executes on the dedicated
+// escalation worker (it can block on a hung DWM — the wedge class — so
+// it NEVER runs on the cadence thread; the escalation-worker precedent).
+void WgcCaptureSource::initialGrabTick(Surface& s) {
+  // ZERO WORK in the common cases (a few atomic loads): a surface that
+  // delivered frames is NEVER grabbed (the WGC path carries the first
+  // frame — the classic-streaming regression guard), a stopping surface
+  // is out of scope, and the one-shot latch disarms permanently after
+  // the grab fires.
+  if (s.stopping.load() || s.grab_state.grabbed ||
+      s.frames_arrived.load() > 0)
+    return;
+  core::InitialGrabFacts f;
+  f.now_us = monotonicUs();
+  f.start_us = s.watchdog_start_us;
+  f.frames_arrived = s.frames_arrived.load();
+  const core::InitialGrabAction action = core::decideInitialCompositeGrab(
+      s.grab_state, f, core::InitialCompositeGrabConfig{});
+  if (action != core::InitialGrabAction::kGrabNow) return;
+  // Hand off to the dedicated escalation worker (bounded, NON-blocking:
+  // a deque push + a notify). The decision has LATCHED (s.grab_state),
+  // so a queue-full drop is degraded-but-bounded (the grab simply does
+  // not fire — logged, no spin; the latch guarantees <= 1 enqueue
+  // attempt per surface generation).
+  std::lock_guard<std::mutex> lk(impl_->esc_mu);
+  if (impl_->esc_queue.size() >= kMaxPendingEscalations) {
+    char dropped[160];
+    std::snprintf(dropped, sizeof(dropped),
+                  "result=dropped reason=esc_queue_full queue=%zu",
+                  impl_->esc_queue.size());
+    diagLog("initial_grab", s.window_id.c_str(), dropped, f.now_us);
+    return;
+  }
+  impl_->esc_queue.push_back({s.window_id, 0});  // stage 0 = grab
+  impl_->esc_cv.notify_one();
+}
+
+// FIX-UWP-INITIAL-COMPOSITE-GRAB: the escalation-worker EXECUTION of
+// the one-shot grab. Feeds the window's current composition content
+// into the EXISTING capture->encode->stream path as the first frame
+// (NO protocol change — the frame flows through the existing keyframe
+// path via IFrameConsumer::onCapturedFrame). A background-launched UWP
+// window composites EXACTLY ONCE then suspends; WGC (content-change-
+// driven) delivers arrived=0, so without this grab the client's
+// first-frame timeout fires with nothing emitted. The grab is one-shot
+// per surface generation (the decision latched) and fires ONLY while
+// arrived==0 (classic streaming — any window already delivering WGC
+// frames — is NEVER grabbed).
+void WgcCaptureSource::runInitialGrab(const std::string& window_id) {
+  // Phase 1: re-validate + copy the facts under impl_->mu. NEVER hold
+  // impl_->mu across the PrintWindow grab (house rule: no lock held
+  // across a Win32 call that can block). The surface may have been
+  // retired/stopped between the decision and the execution.
+  HWND hwnd = nullptr;
+  uint32_t w = 0;
+  uint32_t h = 0;
+  {
+    std::lock_guard<std::mutex> mu(impl_->mu);
+    if (impl_->esc_stopping.load()) return;
+    auto it = impl_->surfaces.find(window_id);
+    if (it == impl_->surfaces.end() || it->second->stopping.load()) return;
+    Surface& s = *it->second;
+    if (s.frames_arrived.load() >= 1) {
+      // Frames arrived between the decision and the execution: the
+      // window IS delivering — the WGC path carries the first frame,
+      // the grab is no longer needed (mirrors runStage1ReActivate's
+      // frames_arrived abort).
+      diagLog("initial_grab", window_id.c_str(),
+              "result=aborted reason=frames_arrived", monotonicUs());
+      return;
+    }
+    if (!s.hwnd || !IsWindow(s.hwnd)) {
+      diagLog("initial_grab", window_id.c_str(),
+              "result=aborted reason=window_gone", monotonicUs());
+      return;
+    }
+    hwnd = s.hwnd;
+    w = s.max_w;
+    h = s.max_h;
+  }  // impl_->mu released BEFORE the grab.
+  if (w == 0 || h == 0 || w > kGrabMaxDim || h > kGrabMaxDim) {
+    diagLog("initial_grab", window_id.c_str(),
+            "result=aborted reason=bad_geometry", monotonicUs());
+    return;
+  }
+  // Phase 2: the one-shot PrintWindow composition grab on a DETACHED
+  // thread with a bounded wait (a hung DWM must not wedge this shared
+  // worker — the wedge class; on timeout the grab is abandoned with a
+  // bounded GDI leak, mirrors leakSurface). The heap-shared result
+  // keeps the detached thread from UAF-ing the caller's stack.
+  auto pixels = std::make_shared<InitialGrabPixels>();
+  std::thread(grabWindowContentDetached, hwnd, w, h, pixels).detach();
+  for (int i = 0; i < kGrabTimeoutMs / kGrabPollMs && !pixels->done.load();
+       ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(kGrabPollMs));
+  if (!pixels->done.load()) {
+    diagLog("initial_grab", window_id.c_str(), "result=timeout",
+            monotonicUs());
+    return;  // the detached thread + its GDI leak (bounded: one grab
+             // per surface generation)
+  }
+  if (!pixels->ok) {
+    char failed[96];
+    std::snprintf(failed, sizeof(failed), "result=failed err=0x%08lX",
+                  pixels->err);
+    diagLog("initial_grab", window_id.c_str(), failed, monotonicUs());
+    return;
+  }
+  // Phase 3: re-acquire the surface, reserve the seq + the emitted
+  // count under impl_->mu, then emit OUTSIDE the lock. The consumer
+  // pointer is valid for the call: AppController's explicit teardown
+  // stops this worker BEFORE the capture manager is destroyed (the
+  // runStage2Refresh contract). impl_->mu is NEVER held across the
+  // consumer call (the manager may call back into the adapter — the
+  // lock-order rule). The grab fires only while arrived==0, so there
+  // is no in-flight WGC frame work to serialize against; the manager's
+  // onCapturedFrame is thread-safe (IFrameConsumer contract).
+  core::IFrameConsumer* consumer = nullptr;
+  uint64_t seq = 0;
+  {
+    std::lock_guard<std::mutex> mu(impl_->mu);
+    if (impl_->esc_stopping.load()) return;
+    auto it = impl_->surfaces.find(window_id);
+    if (it == impl_->surfaces.end() || it->second->stopping.load() ||
+        !it->second->consumer)
+      return;  // stopped/retired during the grab
+    Surface& s = *it->second;
+    if (s.frames_arrived.load() >= 1) {
+      // A WGC frame arrived during the grab: the WGC path is carrying —
+      // drop the grab frame (avoid an out-of-order stale first frame).
+      diagLog("initial_grab", window_id.c_str(),
+              "result=aborted reason=frames_arrived_during_grab",
+              monotonicUs());
+      return;
+    }
+    consumer = s.consumer;
+    seq = s.seq.fetch_add(1);  // reserve (monotonic across grab + WGC)
+    s.emitted.fetch_add(1);
+  }
+  core::CapturedFrame cf;
+  cf.window_id = window_id;
+  cf.seq = seq;
+  cf.timestamp_us = monotonicUs();
+  cf.width = w;
+  cf.height = h;
+  cf.format = core::CaptureFrameFormat::Bgra8;
+  cf.pixels = std::move(pixels->pixels);
+  // Force opaque alpha: the 32bpp DIB's alpha channel is undefined,
+  // the WGC B8G8R8A8 path delivers opaque content — match it (the
+  // encoder's NV12 conversion ignores alpha, but a transparent first
+  // frame would be a client-rendering hazard).
+  for (size_t i = 3; i < cf.pixels.size(); i += 4) cf.pixels[i] = 255;
+  consumer->onCapturedFrame(cf);
+  char ok[128];
+  std::snprintf(ok, sizeof(ok), "result=ok size=%ux%u seq=%llu", w, h,
+                static_cast<unsigned long long>(seq));
+  diagLog("initial_grab", window_id.c_str(), ok, monotonicUs());
 }
 
 void WgcCaptureSource::stopEscalationWorker() {
@@ -1208,6 +1468,14 @@ void WgcCaptureSource::surfaceWorker(Surface& s) {
           // atomics). The tick is zero-work whenever the surface
           // delivered frames (one atomic load).
           watchdogTick(s, fps > 0);
+          // FIX-UWP-INITIAL-COMPOSITE-GRAB: the one-shot initial-
+          // composite grab tick (after the watchdog tick, same host +
+          // same zero-work discipline: a surface that delivered frames
+          // or already grabbed is zero-work — a few atomic loads). The
+          // grab DECISION latches here (cadence thread = sole driver);
+          // the grab EXECUTES on the dedicated escalation worker (stage
+          // 0 — the PrintWindow call can block, the wedge class).
+          initialGrabTick(s);
           if (fps == 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             if (s.stopping.load()) break;

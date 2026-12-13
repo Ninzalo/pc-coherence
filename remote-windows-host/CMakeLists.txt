@@ -151,8 +151,14 @@ if(WIN32)
   # IID_IDXGIDevice (used for the raw QI into the WGC device's DXGI
   # view) is now provided only by dxguid.lib (verified with dumpbin:
   # absent from dxgi.lib and d3d11.lib).
+  # gdi32: FIX-UWP-INITIAL-COMPOSITE-GRAB — the one-shot PrintWindow
+  # composition grab (CreateDIBSection / CreateCompatibleDC /
+  # SelectObject / DeleteDC / DeleteObject) needs the GDI import lib.
+  # user32 (PrintWindow / GetDC / ReleaseDC / RedrawWindow) is already
+  # linked transitively via the rwh-host executable's link line.
   target_link_libraries(rwh_win32_capture
-                        PUBLIC rwh_core d3d11 dwmapi windowsapp dxguid)
+                        PUBLIC rwh_core d3d11 dwmapi windowsapp dxguid
+                        gdi32)
 endif()
 
 # Win32 H.264 encoder backend (RW-H-012, H-MEDIA): in-box Media
