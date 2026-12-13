@@ -133,6 +133,24 @@ set(RWH_TESTS
   # actions) is NOT RUN on macOS by design (the Windows runner is its
   # compile gate).
   zero_frame_watchdog_test
+  # FIX-UWP-INITIAL-COMPOSITE-GRAB (H-MEDIA, 2026-12-13): the portable
+  # one-shot initial-composite grab decision
+  # (core/initial_composite_grab.hpp — fake-clock testable, house pattern
+  # cf. zero_frame_watchdog_test). The 2026-12-13 live DIAG: a
+  # background-launched UWP/XAML window composites EXACTLY ONCE (the
+  # launch composite) then SUSPENDS; WGC (content-change-driven)
+  # delivers arrived=0 for the whole session, so the client's first-frame
+  # timeout fires with nothing emitted. Live probe: the one-time composite
+  # IS reachable by PrintWindow(PW_RENDERFULLCONTENT) (a legible Calculator
+  # from the suspended, cloaked CoreWindow), and interaction frames DO flow
+  # through WGC when input lands — so the fix is a one-shot grab for the
+  # first frame + the EXISTING WGC path for interaction updates. The
+  # decision (arrived==0 at the grace deadline -> one-shot grab, latched;
+  # arrived>=1 -> NEVER grab = the classic-streaming regression guard) is
+  # pure injected-time arithmetic; the Win32 adapter (fact collection +
+  # PrintWindow grab + frame emit) is NOT RUN on macOS by design (the
+  # Windows runner is its compile gate).
+  initial_composite_grab_test
   # FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13 (H-FOUND): the portable
   # process-lineage decision (core/process_lineage.hpp) + the registry's
   # lineage anchor fallback. The 2026-12-13 live battery: packaged
