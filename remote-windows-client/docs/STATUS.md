@@ -1,5 +1,132 @@
 # macOS Client — STATUS
 
+## FIX-MEDIA-COUNTER-DESYNC (P2 media-channel death on DPI/geometry re-announce) — LOCAL/UNMERGED (2026-12-13)
+
+Branch `agent/C-MEDIA/FIX-MEDIA-COUNTER-DESYNC` (2 code commits on base main
+`d1a5b5fce9ca427763ffc442561642992e0e40a6`). NOT merged — integration is a
+separate child's job (orchestrator policy: the FIX child never merges its own
+change); re-verify at the exact branch head. Commits:
+`bda9c39e6753b615fd3e06a44270e2bed399f6de` (RED test) →
+`306e8b3d9267146af14178d85b0e2805a52c380f` (fix) → this record (docs).
+Client-only, protocol-compliant: `git diff` shows ZERO drift in
+`remote-windows-host/` + `protocol/` except the two host-STATUS P2 pointer
+annotations below; `remote_windows.proto` sha256
+`48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+byte-identical, re-verified.
+
+**Defect (P2, live 4x).** The media channel died
+`CHANNEL_CLOSED reason=authenticationFailed(<streamId>)` 3–24ms after a
+window DPI/geometry re-announce, killing ALL video for the session; streamIds
+42722/60779/42632/62227 each decode exactly to their re-announcing window
+(first 2 bytes of sha256(window_id UTF-8) LE, PROTOCOL §9.4). Production
+recovered via RW-C-015 auto-reconnect, but every DPI flip forced a full
+channel drop + reconnect (visible video interruption) and a sustained
+flip-flopper could exhaust the 5-attempt budget → mediaLost. Recorded in
+host docs/STATUS.md (gate record: `authenticationFailed(42722)` at harness
+t=278056ms after charmap dpi 150→100→150; charmap decode truncated to 40).
+
+**Root cause (client-side AES-256-GCM nonce-counter desync; the HOST is
+protocol-correct).** §9 media crypto is per-stream AES-256-GCM,
+nonce = nonce_prefix(8) || packet_counter(u32 LE). The Windows Host seals
+each packet with a PER-CONNECTION counter (`ConnStream::packet_counter`,
+media_server.hpp:221 / media_server.cpp:559) that starts at 0 on a new media
+connection and is NEVER reset on a geometry/DPI recreate — PROTOCOL §9.4/§9.5
+tie the counter reset to (re)connection only (verified by exhaustive grep:
+the only other reset is stream_registry.cpp:22, a registry-level field NOT
+used on the wire). The macOS Client, on a window re-announce whose capture
+surface changed (width/height/DPI), re-registered the stream cipher
+(`AppController.handleWindowAnnounce`/`handleWindowUpdate` →
+`streamState.register`), and `MediaStreamState.register` REPLACED the
+StreamEntry with a fresh `packetCounter = 0`. Client receive counter reset to
+0 while the Host's counter was at K>0 → the next Host packet (sealed with
+counter K) failed GCM tag verification (`MediaHandshake` maps
+`MediaAeadError` → `failConnection(.authenticationFailed(streamId))`) →
+channel closed. The cipher key + nonce_prefix derive from (session_key,
+window_id) and are STABLE for the window's life — only the counter must
+persist. Client comments asserting the Host resets a per-stream counter on
+geometryChanged were a FALSE PREMISE (corrected here).
+
+**Fix — `MediaStreamState.register` is now an idempotent, counter-preserving
+upsert** (`Sources/RemoteWindowsCore/Media/MediaStreamState.swift`).
+Re-registering a window already registered on the SAME MediaStreamState
+returns the existing StreamEntry UNCHANGED — preserving `packetCounter` (and
+cipher + frame tracking); a re-check under the lock ensures a concurrent
+register never replaces a live entry. The counter still restarts at 0 ONLY on
+a genuinely fresh registration: a window id not yet registered, a re-register
+after `remove()`, or a FRESH MediaStreamState (a new media connection — what
+`buildMediaChannel`/`MediaReconnectController` create on (re)connect),
+matching the Host's per-connection reset. Shape rationale (single chokepoint
+where the counter lives): ALL callers benefit at once (AppController
+announce+update, the media probe, the E2E harness) with NO call-site changes;
+the cipher is a deterministic function of (session_key, window_id), so the
+preserved entry's cipher is identical to a fresh derivation. The decode-
+pipeline refresh (fresh VideoToolbox session on surface change) was ALREADY a
+separate call (`pipeline.register` at AppController :2137/:2185/:2225) and is
+unchanged — the Host's recreation emits a new in-band keyframe (§9.5). Also
+corrected the false-premise comments: `MediaStreamState.swift` (packetCounter
++ register docs), `AppController.swift` (handleWindowAnnounce +
+handleWindowUpdate), `RemoteWindowRelationshipCoordinator.swift`
+(captureSurfaceChanged doc — LOGIC unchanged: still compares
+width/height/DPI; a DPI change still refreshes the decode pipeline).
+
+**TDD evidence.** RED (commit `bda9c39`, test-only, pre-fix production
+code): two new cases in `Tests/RemoteWindowsAppTests/MediaStreamSuite.swift` —
+`surfaceChangeReannouncePreservesGCMCounter` (register → feed N=5 packets →
+re-register (the surface-change re-announce) → feed a packet sealed with the
+CONTINUING counter 5 → assert it decrypts + the counter persists 5→6) and
+`newWindowAndFreshConnectionStartCounterAtZero` (over-preservation guard: a
+NEW window, a re-register after `remove()`, and a FRESH MediaStreamState all
+start at 0). Verbatim RED failures:
+`FAIL [surfaceChangeReannouncePreservesGCMCounter] ...MediaStreamSuite.swift:383 packetCounter survived the surface-change re-announce (must NOT reset to 0) expected 5, got 0`
+and `...MediaStreamSuite.swift:404 packet sealed with the continuing counter failed GCM auth (tampered) after a surface-change re-announce — the client reset its packetCounter (this is the authenticationFailed channel-kill)`;
+`TOTAL: 2835 checks across 26 suites, 3 failure(s)` (the guard case PASSED
+pre-fix by design). GREEN (commit `306e8b3`): both cases PASS;
+`TOTAL: 2837 checks across 26 suites, 0 failure(s)` (+2 = the previously
+aborted case now runs to completion; the "26 suites" label is the
+pre-existing stale literal at main.swift:50 — 29 suites are registered);
+`swift build -c release` → `Build complete! (9.37 sec)`.
+
+**Re-verify.** Client: `cd remote-windows-client && swift build &&
+swift run RemoteWindowsAppTests` → 2837 checks, 0 failures; release build
+clean. Host portable suite re-run (the fix touches RemoteWindowsCore/Media):
+`cmake --build remote-windows-host/build -j && ctest --test-dir
+remote-windows-host/build --output-on-failure` → **496/496 passed**
+(28.13s) — no host-side breakage (fix is client-only Swift). Win32/Windows
+app targets NOT RUN on macOS (house rule).
+
+**Harness alignment (scratch tool `~/.hermes/cache/scratch/rwh-e2e-harness`,
+NOT the repo).** (a) Re-copied the fixed RemoteWindowsCore (diff vs
+production: EMPTY) + `swift build` clean — the harness inherits the fix.
+(b) Kept the `registeredSurfaces` guard as defense-in-depth (it also avoids
+pointless decode-session churn on identical-surface re-announces, mirroring
+production's `needsCipherRegistration` skip) — comment updated: counter
+preservation is now guaranteed by the production fix. (c) NEW Phase 5.5 DPI
+flip-flop scenario (`runDpiFlipFlop`): mid-stream, re-announces the primary
+window TWICE through the production-equivalent `onWindowAnnounce` path with
+`dpiScalePercent` toggled away and back (charmap-style 150→100→150), sends
+keystrokes to keep pixels changing, then asserts PASS = channel still open +
+no close reason + decrypted-frame ticks increased + decoded frame count
+increased; emits a `DPI_FLIP_FLOP` EV line and report fields `dpi_flip_flop`
++ `frame_ticks` (new per-window counter incremented in `channel.onFrame`).
+Decode resumption after the pipeline re-register relies on the Host's
+SCHEDULED IDR (~2s GOP, media_server.cpp) — the 8s settle window covers it.
+Binary smoke-checked (usage path, exit 1). Live run batched with the next
+gate cycle (PC untouched).
+
+**Live signature for the next batched gate.** DPI flip-flop (charmap
+150→100→150, or harness Phase 5.5 with changed `dpiScalePercent`) → window
+re-announce → NO `CHANNEL_CLOSED`; the affected window's decoded frame count
+keeps increasing across the flip. Pre-fix: `CHANNEL_CLOSED
+reason=authenticationFailed(<streamId>)` 3–24ms after the flip re-announce.
+A reappearing `authenticationFailed` after a surface flip = regression of
+this fix.
+
+**Follow-ups.** (1) CONTRACT-owned, docs-only, out of scope here: clarify
+PROTOCOL.md §9.4 to state the per-connection counter does not reset on an
+in-connection geometry recreate. (2) Live verification of the flip-flop
+signature in the next batched gate run. (3) Pre-existing cosmetic: stale
+"26 suites" label at Tests/RemoteWindowsAppTests/main.swift:50.
+
 ## HI-BOX-MENUBAR-TRAY (issue #13 "unable to open tray from a rwc") — MERGED (FF) (2026-12-09)
 
 Branch `agent/C-FOUND/HI-BOX-MENUBAR-TRAY` (1 commit on base main
