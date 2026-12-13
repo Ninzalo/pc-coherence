@@ -24,8 +24,16 @@
 //   - target resolution: the session's MAIN window is preferred over
 //     session-member windows (the registry anchor) — never a wild
 //     handle
-//   - the close-wait budget: the requestClose decision wait + the
-//     process-exit wait together never exceed one close_wait_ms
+//   - the close-wait budgets (FIX-CLOSEAPP-WAIT, 2026-12-13): the
+//     window-decision wait is capped at close_wait_ms; the process-
+//     exit wait is a BOUNDED POLLING loop — short slices up to a
+//     separate exit_wait_budget_ms, returning success at the first
+//     observed exit (early exit never pays the full budget) and
+//     still refusing a genuinely stuck process after the full budget
+//   - FIX-CLOSEAPP-WAIT regression: a process that exits at ~1.2 s
+//     (beyond the legacy single ~300 ms wait, inside the new budget —
+//     the live false-negative shape: UWP/packaged apps exit in
+//     ~2-3 s) must yield ok, not close_refused
 //   - after a successful close, the EXISTING app_status sweep reports
 //     state = closed for the session (the client's "app is gone"
 //     signal — no new signal is introduced)
@@ -142,6 +150,30 @@ class FakeProcessWaiter : public core::IProcessWaiter {
                                  uint32_t timeout_ms) override {
     waits.push_back({pid, handle, timeout_ms});
     return result;
+  }
+};
+
+// FIX-CLOSEAPP-WAIT fake: a process that exits at `exit_at_ms` of
+// VIRTUAL wait time. Each waitExit call consumes `timeout_ms` of
+// virtual time (the real seam blocks up to its timeout and returns
+// the moment the process exits) and reports Exited once the
+// cumulative virtual wait reaches exit_at_ms. Fully deterministic —
+// no real sleeps, no wall-clock dependence — so a slow-exit process
+// (the live UWP false-negative shape) is reproduced exactly:
+// pre-fix the single ~300 ms wait never reaches exit_at_ms ->
+// StillRunning; post-fix the bounded polling loop does -> Exited.
+class TimedExitProcessWaiter : public core::IProcessWaiter {
+ public:
+  uint32_t exit_at_ms = 0;      // virtual time at which the process exits
+  uint64_t waited_ms = 0;       // cumulative virtual wait time consumed
+  std::vector<uint32_t> timeouts;  // requested timeout per call
+
+  core::ProcessExitWait waitExit(uint32_t /*pid*/, void* /*handle*/,
+                                 uint32_t timeout_ms) override {
+    timeouts.push_back(timeout_ms);
+    waited_ms += timeout_ms;
+    return waited_ms >= exit_at_ms ? core::ProcessExitWait::Exited
+                                   : core::ProcessExitWait::StillRunning;
   }
 };
 
@@ -384,7 +416,13 @@ TEST(AppCloseService, CloseRefusedWhenProcessSurvivesTheWait) {
   EXPECT_FALSE(r.ok);
   EXPECT_FALSE(r.safe_message.empty());
   ASSERT_EQ(h.control.close_posts.size(), 1u);
-  ASSERT_EQ(h.waiter.waits.size(), 1u);
+  // FIX-CLOSEAPP-WAIT: the process-exit wait is now a bounded
+  // polling loop, so the seam is consulted repeatedly up to the exit
+  // budget (the exact bounded shape — call cap, slice cap, total
+  // budget — is asserted in
+  // StuckProcessIsRefusedAfterBoundedPolling). The refusal OUTCOME
+  // itself is unchanged: a process that never exits is refused.
+  EXPECT_FALSE(h.waiter.waits.empty());
 }
 
 TEST(AppCloseService, CloseRefusedWhenWindowDecisionRefused) {
@@ -451,16 +489,106 @@ TEST(AppCloseService, CloseWaitBudgetIsNeverExceeded) {
   auto r = budgeted.handle(h.req(), /*paired=*/true);
   EXPECT_TRUE(r.ok);
   ASSERT_EQ(h.control.close_posts.size(), 1u);
-  ASSERT_EQ(h.waiter.waits.size(), 1u);
-  // The window decision wait + the process-exit wait together never
-  // exceed one close_wait_ms: the decision wait takes the full budget
-  // up front, and the process wait gets only the REMAINING budget.
+  // The window-decision wait still takes the full close_wait_ms up
+  // front (unchanged by FIX-CLOSEAPP-WAIT).
   EXPECT_EQ(h.control.close_posts[0].wait_ms, 300u);
-  EXPECT_LE(h.waiter.waits[0].timeout_ms, 300u);
-  // The fakes are instant, so the remaining budget is (close to) the
-  // full budget — assert it was actually spent (not clamped to zero
-  // by an accounting bug) without depending on wall-clock precision.
-  EXPECT_GT(h.waiter.waits[0].timeout_ms, 250u);
+  // FIX-CLOSEAPP-WAIT accounting: the process-exit wait has its OWN
+  // bounded budget (exit_wait_budget_ms, default 4000) consumed in
+  // short slices (exit_poll_interval_ms, default 200) — NOT the
+  // legacy single "remaining close_wait_ms" wait. With an
+  // instant-Exited seam the loop stops at the first observed exit:
+  // exactly one slice is requested, capped at the poll interval (the
+  // fakes are instant, so the slice is exactly the poll interval —
+  // no wall-clock dependence).
+  ASSERT_EQ(h.waiter.waits.size(), 1u);
+  EXPECT_EQ(h.waiter.waits[0].timeout_ms, 200u);
+  // The stuck-process side of the bound (the total requested wait
+  // never exceeds the exit budget) is asserted in
+  // StuckProcessIsRefusedAfterBoundedPolling.
+}
+
+// ------------------------------------------------- FIX-CLOSEAPP-WAIT (RED)
+
+// The live false-negative regression (2026-12-13 E2E battery, stock
+// Win11 25H2): close_app for packaged Calculator returned
+// close_refused in ~380-390 ms while the close ACTUALLY SUCCEEDED
+// (the app exited at +2.3-2.7 s — WINDOW_REMOVE reason=closed,
+// APP_STATUS state=closed, process exit verified). Root cause: the
+// process-exit wait was a single fixed ~300 ms call, so a UWP-class
+// slow exit (2-3 s) was reported as a refusal. A process that exits
+// at 1.2 s of virtual wait time — beyond the legacy single ~300 ms
+// wait, inside the new bounded budget — MUST yield ok. (Default
+// Config only: this test compiles and fails against the pre-fix
+// code, which is what makes it a true regression guard.)
+TEST(AppCloseService, ProcessExitingAfterLegacyWaitStillSucceeds) {
+  CloseHarness h;
+  TimedExitProcessWaiter timed;
+  timed.exit_at_ms = 1200;  // UWP-class slow exit
+  core::AppCloseService svc(
+      &h.launch, &h.registry, &h.control, &h.probe, &timed);
+  auto r = svc.handle(h.req(), /*paired=*/true);
+  // Pre-fix: the single ~300 ms wait expires first -> StillRunning ->
+  // close_refused (the false negative). Post-fix: the bounded
+  // polling loop observes the exit -> ok.
+  EXPECT_TRUE(r.ok);
+  EXPECT_TRUE(r.error_code.empty());
+  EXPECT_TRUE(r.safe_message.empty());
+  // The exit was OBSERVED through polling, not a single legacy wait:
+  // 1200 ms / 200 ms slices = 6 calls (deterministic — the fakes are
+  // instant, so every slice is the full poll interval).
+  EXPECT_EQ(timed.timeouts.size(), 6u);
+  // ...and within the bounded budget.
+  EXPECT_LE(timed.waited_ms, 4000u);
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+}
+
+// Early-exit promptness: success is returned at the FIRST observed
+// exit — a close that completes quickly never pays the full budget.
+// A process exiting at 450 ms of virtual wait time succeeds after 3
+// slices (200+200+200 = 600 ms virtual) — far below the 4000 ms
+// budget; the loop stops instead of draining it. (Also a regression
+// guard: pre-fix the single ~300 ms wait expires before 450 ms.)
+TEST(AppCloseService, EarlyExitReturnsPromptlyWithoutDrainingBudget) {
+  CloseHarness h;
+  TimedExitProcessWaiter timed;
+  timed.exit_at_ms = 450;
+  core::AppCloseService svc(
+      &h.launch, &h.registry, &h.control, &h.probe, &timed);
+  auto r = svc.handle(h.req(), /*paired=*/true);
+  EXPECT_TRUE(r.ok);
+  EXPECT_TRUE(r.error_code.empty());
+  // 450 ms -> slices at 200/400/600: the third call observes the
+  // exit and the loop stops immediately (600 ms virtual << 4000 ms
+  // budget; a draining loop would have made 20 calls).
+  EXPECT_EQ(timed.timeouts.size(), 3u);
+  EXPECT_EQ(timed.waited_ms, 600u);
+}
+
+// A genuinely stuck process is STILL refused after the full budget
+// (honest failure — the fix must never turn a refusal into a false
+// ok), and the polling stays bounded: the instant-StillRunning seam
+// (which also models a seam error-returning instantly) cannot spin —
+// the loop is call-count capped (ceil(4000/200) = 20), every slice
+// is capped at the poll interval, and the total requested wait never
+// exceeds the exit budget.
+TEST(AppCloseService, StuckProcessIsRefusedAfterBoundedPolling) {
+  CloseHarness h;
+  h.waiter.result = core::ProcessExitWait::StillRunning;
+  auto r = h.service.handle(h.req(), /*paired=*/true);
+  EXPECT_EQ(r.error_code, "close_refused");
+  EXPECT_FALSE(r.ok);
+  EXPECT_FALSE(r.safe_message.empty());
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  // Bounded polling, default budget 4000 ms / interval 200 ms:
+  // at most 20 slice waits, each <= 200 ms, total <= 4000 ms.
+  ASSERT_FALSE(h.waiter.waits.empty());
+  EXPECT_LE(h.waiter.waits.size(), 20u);
+  uint64_t total_ms = 0;
+  for (const auto& w : h.waiter.waits) {
+    EXPECT_LE(w.timeout_ms, 200u);
+    total_ms += w.timeout_ms;
+  }
+  EXPECT_LE(total_ms, 4000u);
 }
 
 TEST(AppCloseService, SweepReportsClosedAfterSuccessfulClose) {
