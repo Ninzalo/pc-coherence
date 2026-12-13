@@ -1,5 +1,149 @@
 # macOS Client — STATUS
 
+## FIX-DECODE-OFF-MAIN (P0: main-thread decode feed freezes the runloop under VT backpressure) — LOCAL/UNMERGED (2026-12-14)
+
+Branch `agent/C-MEDIA/FIX-DECODE-OFF-MAIN` (3 commits on base main
+`a0868fe9134a184b3b8954db89bfe5fa9b4ced6a` — `git fetch` + `rev-parse`
+verified at branch time). NOT merged — integration is a separate
+child's job (orchestrator policy: the FIX child never merges its own
+change). NOT deployed — the live client/Windows Host were NOT touched
+(this is a Mac-side client change; no PC access).
+
+**Defect (PROVEN by the prior read-only DIAG child — controlled probe
+with the REAL production `VideoPipeline` + the REAL 60-AU fixture; do
+NOT re-derive).** The macOS video decode path fed
+`VideoPipeline.feed` on the MAIN thread (`AppController`
+`channel.onFrame` → `DispatchQueue.main.async` → `pipeline.feed`).
+`VTDecompressionSessionDecodeFrame` applies SYNCHRONOUS BACKPRESSURE
+and blocked the feed thread 7-24 SECONDS on many frames because the
+AppleAVD hardware decoder delivers only ~0.1-1.4 fps in this
+environment (macOS 27.2.1, Apple M5 Pro). BOTH the E2E harness AND the
+production client fed decode on the main thread, so these blocks
+FREEZED THE MAIN RUNLOOP. One mechanism explains: (a) the harness
+"hang" (main thread blocked → timeout-killed); (b) the user-reported
+0.5-2.5 fps decode collapse (reproduced at 0.1-1.4 fps); (c) the
+video latency (decode bottleneck → decoded-not-presented queue grows →
+arrival-to-display latency balloons). The decode path is byte-identical
+in harness and production — a PRODUCTION defect, not harness-only.
+
+**Probe evidence for the fix shape:** feeding decode on a BACKGROUND
+SERIAL QUEUE kept the main thread FULLY RESPONSIVE (timer kept
+ticking) and achieved `decoded>=1` in 7.7 s even with the slow HW
+decoder (DIAG run; not re-run here).
+
+**Fix (P0 — the off-main-thread feed; probe-validated shape).**
+- `Sources/RemoteWindowsApp/App/AppController.swift`: added a
+  dedicated background SERIAL decode queue
+  (`decodeQueue`, label `remotewindows.video.decode`, qos
+  `.userInitiated`); `channel.onFrame` now dispatches
+  `pipeline.feed` onto it instead of `DispatchQueue.main.async`.
+  Serial = frame ordering into the VT session preserved (the channel
+  delivers in order; a concurrent queue would reorder).
+- Presentation/render UNCHANGED and still on the main thread: the
+  pipeline's output handler still hops `noteDecode` →
+  `VideoFrameSink.present` (CAMetalLayer) via `DispatchQueue.main`.
+  Only the FEED moved off-main.
+- `Sources/RemoteWindowsCore/Video/VideoPipeline.swift`: thread-
+  contract docs updated (the stale "called on the main thread" MARK +
+  `feed`/`resetDecoders`/`FrameMetricsTracker` comments now state the
+  off-main serial-queue contract). Comment-only — NO logic change.
+- `Sources/RemoteWindowsMediaProbe/main.swift`: the headless probe
+  (repo-tracked decode-verification tooling, RW-C-006 lineage) had the
+  same main-thread feed citing "the production path's contract" —
+  aligned to the same serial-queue shape so the follow-up gate does
+  not re-experience the freeze through the probe.
+- E2E harness (`~/.hermes/cache/scratch/rwh-e2e-harness`, NOT in the
+  repo — scratch-only test tooling): aligned identically (serial
+  `decodeQueue`; the main-thread pump/verification accounting
+  unchanged). No repo commit for the harness.
+
+**Thread-safety review (prerequisite — conclusion: feed off-main on a
+serial queue is SAFE; no gap found, no code fix needed).**
+- (a) All `VideoPipeline` shared state (`sessions`, `sinks`, per-
+  session counters/`lastFedFrameSeq`) is guarded by the pipeline
+  `NSLock`; `FrameMetricsTracker` has its own lock. Lock order is
+  consistent (pipeline lock → metrics lock; the tracker never calls
+  back into the pipeline) — no inversion.
+- (b) `VTDecompressionSessionCreate` and `VTDecompressionSession-
+  DecodeFrame` are called WITHOUT the pipeline lock held (the lock is
+  taken only for short state reads/writes around them) — a 7-24 s
+  backpressure block on the decode queue never blocks main-thread
+  `metrics()`/`frameMetrics()`/`register()`/`remove()`/`resetDecoders()`
+  callers. Background-queue decode is the standard/recommended VT
+  pattern (Apple samples decode off-main); the main-thread feed was the
+  anomaly.
+- (c) The output handler runs on the VT internal queue and only calls
+  the lock-guarded `noteDecoded`, then hops presentation to main via
+  `DispatchQueue.main.async { noteDecode(...) }` — correctly
+  dispatched, unchanged.
+- (d) No hidden main-thread assumptions in `feed`: the captured-session
+  design (RW-C-015) already attributes late completions to the fed
+  `StreamSession` (never a by-windowID re-lookup), so a completion
+  landing after `resetDecoders()`/`remove()` settles on the OLD
+  (released) session — the off-main feed introduces no new teardown
+  race beyond what that design already covers.
+
+**Testing (TDD-pragmatic — no fake RED).** The defect is a main-thread
+freeze under 7-24 s synchronous decode backpressure from the REAL HW
+decoder — not reproducible at unit-test scale without the real
+fixture + the slow AppleAVD environment (the DIAG needed the real
+60-AU fixture + a controlled probe). New suite
+`Tests/RemoteWindowsAppTests/VideoDecodeFeedSuite.swift` (2 cases):
+1. `appControllerDecodeFeedDispatchIsOffMain` — GENUINE
+   DISCRIMINATOR: a source-shape pin on `AppController.swift` (the
+   test target cannot import the App executable target, so the
+   dispatch site — the defect itself — is pinned at source level).
+   VERIFIED RED pre-fix: `TOTAL: 2846 checks across 26 suites, 2
+   failure(s)` — "the onFrame feed dispatch must NOT hop onto the main
+   thread" + "a dedicated serial decode queue ... must be declared".
+   PASSES post-fix.
+2. `offMainThreadFeedDecodesFixtureAndKeepsMainResponsive` —
+   REGRESSION GUARD (passes pre-fix by design — `VideoPipeline.feed`
+   was already thread-safe; the defect was the DISPATCH). Feeds the
+   REAL fixture's first 3 access units from a background serial queue
+   through the production `VideoPipeline` (the exact post-fix
+   production shape): all frames resolve exactly once (FR-06 FIFO
+   hygiene across threads), `decoded>=1`, every decoded frame
+   presented, presentation on the MAIN thread, main runloop keeps
+   turning. Guards against a future re-coupling of feed to main or a
+   deadlock in the off-main path.
+- Client suite post-fix: `swift build` → Build complete! (also
+  `swift build -c release` → Build complete! — the suite is
+  DEBUG-only per house convention); `swift run RemoteWindowsAppTests`
+  → `TOTAL: 2847 checks across 26 suites, 0 failure(s)`, exit 0
+  (the "26 suites" label is the runner's known stale hardcoded string;
+  30 suite arrays are registered — authoritative count is this line).
+  Pre-fix baseline with the new tests: 2846 checks / 2 failures (the
+  discriminator); pre-existing baseline 2837 checks. NO regressions.
+- Protocol: UNCHANGED — `remote_windows.proto` sha256
+  `48d844c6ce23e48e72a0624e784dc4d5922e058ffc94d72c03036c9563df122f`
+  re-verified byte-identical (host canonical + client pinned snapshot)
+  at the branch head. Client-internal threading change only. No
+  user-facing string change (no L10n edit). No secrets.
+
+**Ownership note:** the change lands in `RemoteWindowsApp` (table:
+C-FOUND + module owners) and `RemoteWindowsCore/Video` + the media
+probe (RW-C-006/012/015 C-MEDIA lineage). The branch name follows the
+C-MEDIA decode-path lineage precedent (cf. `agent/C-MEDIA/FIX-MEDIA-
+COUNTER-DESYNC`); file-level ownership adjudication is the
+INTEGRATOR's call per house policy.
+
+**PENDING follow-up — the live `decoded>=1` gate (NOT run here).**
+After integration + deploy, the aligned harness connecting to the
+Windows Host should achieve client-side `decoded>=1` (the main thread
+no longer blocks; decode proceeds on the serial queue even though the
+HW decoder is slow) — the FIRST time client-side decode can be
+verified end-to-end (all prior gates ran `--no-decode`). The
+production client UI no longer freezes when decode backpressure
+occurs.
+
+**SEPARATE OPEN ITEM — P1 (NOT fixed here): AppleAVD HW decode
+throughput.** The underlying hardware decode slowness (0.1-1.4 fps in
+this environment vs ~45 fps in the V7 era) is a distinct root cause
+awaiting its own investigation. THIS fix removes the UI freeze +
+unblocks client-side `decoded>=1` verification; it does NOT restore
+decode throughput.
+
 ## FIX-MEDIA-COUNTER-DESYNC (P2 media-channel death on DPI/geometry re-announce) — INTEGRATION MERGE RECORD: MERGED (FF) @ `0fe6f53ae87b44c73bba1bd4e88006349c47b154` (2026-12-13)
 
 **MERGED (FF) to main @ `0fe6f53ae87b44c73bba1bd4e88006349c47b154`** (base `d1a5b5fce9ca427763ffc442561642992e0e40a6`, unchanged on origin at fetch time — `git fetch` + `rev-parse` confirmed main had NOT moved) — independent INTEGRATION review + re-verification; branch head == merged head (fast-forward, no merge commit). The fix record (defect, live evidence, root cause, TDD evidence) is the section BELOW this record; its LOCAL/UNMERGED header is SUPERSEDED by this record. Branch `agent/C-MEDIA/FIX-MEDIA-COUNTER-DESYNC` pushed to origin and LEFT in place for the record; main pushed. Commits: `bda9c39e6753b615fd3e06a44270e2bed399f6de` (test RED), `306e8b3d9267146af14178d85b0e2805a52c380f` (fix + comment corrections), `0fe6f53ae87b44c73bba1bd4e88006349c47b154` (docs fix record + host STATUS P2 annotations).
