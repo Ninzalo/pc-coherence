@@ -53,6 +53,7 @@
 #include "win32/catalog/StartMenuSource.hpp"
 #include "win32/catalog/Win32Launcher.hpp"
 #include "win32/catalog/Win32ProcessProbe.hpp"
+#include "win32/catalog/Win32ProcessTree.hpp"
 #include "win32/catalog/Win32ProcessWaiter.hpp"
 #include "win32/capture/WgcCaptureSource.hpp"
 #include "win32/input/Win32SendInput.hpp"
@@ -353,6 +354,13 @@ class ProductionWindowSink : public win32::WindowSourceSink {
   // windows cannot flood host.log; a window that changes reason — e.g.
   // becomes minimized — logs the new token once).
   std::set<std::pair<std::string, std::string>> gate_reject_logged_;
+  // FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13: launch sessions this
+  // sink has already logged the launch.session diagnostic for (ONCE per
+  // session — session id, app_id, activation pid; settles the packaged
+  // broker/bootstrapper sub-reason on the next live run, structured and
+  // title-free). Bounded: pruned with the session table like
+  // anchored_sessions (a relaunch gets a fresh session id anyway).
+  std::set<std::string> launch_logged_sessions_;
 
   // HI-BOX-WGC-CLOAK-FIX: the un-cloak adapter for cloaked share
   // targets (win32/windows/Win32WindowControl.hpp). The dispatch
@@ -615,6 +623,42 @@ class ProductionWindowSink : public win32::WindowSourceSink {
                       {"reason", "scan_miss_iswindow_alive"}});
         }
       }
+      // FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13: the lineage
+      // attributions this batch recorded — a window owned by a BOUNDED
+      // DESCENDANT of a session's activation pid claimed that session's
+      // anchor (the packaged AppX broker/bootstrapper case). Structured
+      // INFO per attribution — session id, app_id, activation pid,
+      // window-owner pid, lineage depth ONLY, NEVER window contents
+      // (house rule). This is the lineage evidence the fix requires to
+      // be logged; with launch.session (activation_pid) and
+      // gate_rejected (owner_pid) it makes the packaged pid divergence
+      // fully visible in host.log. Bounded: the registry caps the drain
+      // buffer (oldest dropped — the corroborated-keeps pattern), so an
+      // undrained registry cannot grow without bound.
+      if (registry && log) {
+        for (const auto& att : registry->drainLineageAttributions()) {
+          // app_id: the launch session table is keyed by app_id and the
+          // attribution carries the session id — a bounded scan (lineage
+          // claims are rare: once per window). A vanished session logs
+          // an empty app_id (the pid evidence still lands).
+          std::string app_id;
+          if (launch) {
+            for (const auto& [aid, ls] : launch->sessions()) {
+              if (ls.application_session_id == att.session_id) {
+                app_id = aid;
+                break;
+              }
+            }
+          }
+          log->write(app::LogLevel::Info, "window.lineage_attributed",
+                     {{"window", att.window_id},
+                      {"session", att.session_id},
+                      {"app_id", app_id},
+                      {"activation_pid", std::to_string(att.activation_pid)},
+                      {"owner_pid", std::to_string(att.owner_pid)},
+                      {"depth", std::to_string(att.depth)}});
+        }
+      }
       // Slow-item marker: an item that took > 2 s (the encoder smoke
       // at ~1-2 s is the normal worst case). If it eventually RETURNS,
       // this localizes the slow step in host.log; a WEDGED item never
@@ -803,6 +847,17 @@ class ProductionWindowSink : public win32::WindowSourceSink {
         log->write(app::LogLevel::Info, "capture.gate_rejected",
                    {{"window", n.record.window_id},
                     {"session", n.record.app_session_id},
+                    // FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13: the
+                    // WINDOW-OWNER pid (a window identity number, never
+                    // a title). For a session_empty rejection this is
+                    // the pid the share gate could not attribute; read
+                    // alongside the launch.session diagnostic's
+                    // activation_pid (and window.lineage_attributed's
+                    // owner_pid/depth) it makes the packaged
+                    // broker/bootstrapper pid mismatch visible in
+                    // host.log. Deduped per (window, token) as before —
+                    // first-sight once per window, not per scan.
+                    {"owner_pid", std::to_string(n.record.pid)},
                     {"reason", rej},
                     {"surface_kind", surfaceKindToken(n.record.surface_kind)},
                     {"visible", n.record.visible ? "true" : "false"},
@@ -820,6 +875,23 @@ class ProductionWindowSink : public win32::WindowSourceSink {
       if (ls.state == protocol::LaunchState::STARTED &&
           ls.application_session_id.empty() == false && ls.pid != 0) {
         registry->registerSession(ls.application_session_id, ls.pid);
+        // FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13: the packaged
+        // launch diagnostic — session id, app_id, ACTIVATION pid, ONCE
+        // per session (structured, title-free). The window-owner pid
+        // lands at gate_rejected first-sight (owner_pid) and every
+        // lineage claim at window.lineage_attributed; together these
+        // make the broker/bootstrapper pid divergence visible in
+        // host.log and settle the UNPROVEN sub-reason (broker vs
+        // pre-existing instance vs activation-semantics change) on the
+        // next live run — the 2026-12-13 defect never logged the
+        // actual pids.
+        if (log &&
+            launch_logged_sessions_.insert(ls.application_session_id).second) {
+          log->write(app::LogLevel::Info, "launch.session",
+                     {{"session", ls.application_session_id},
+                      {"app_id", app_id},
+                      {"activation_pid", std::to_string(ls.pid)}});
+        }
         now.insert(ls.application_session_id);
       }
     }
@@ -850,6 +922,15 @@ class ProductionWindowSink : public win32::WindowSourceSink {
     // sessions (a relaunch gets a fresh session id anyway).
     for (auto it = anchored_sessions.begin(); it != anchored_sessions.end();) {
       if (now.count(*it) == 0) it = anchored_sessions.erase(it);
+      else ++it;
+    }
+    // FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13: prune the
+    // launch.session diagnostic memory with the session table (a gone
+    // session would otherwise keep its first-sight log slot forever; a
+    // relaunch gets a fresh session id anyway).
+    for (auto it = launch_logged_sessions_.begin();
+         it != launch_logged_sessions_.end();) {
+      if (now.count(*it) == 0) it = launch_logged_sessions_.erase(it);
       else ++it;
     }
     // HI-BOX-NO-VIDEO-FIX (Fix 1): the launch flow's DETERMINISTIC
@@ -1115,6 +1196,20 @@ int AppController::runGui(const Options& opts) {
   // before. Contract: IsWindowKeyAlive is a non-blocking handle
   // validation (no messages sent) — safe under the registry mutex.
   window_registry.setLivenessProbe(&win32::IsWindowKeyAlive);
+  // FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13: the process-tree seam
+  // for packaged-lineage anchor correlation (core/process_lineage.hpp).
+  // ONE CreateToolhelp32Snapshot pid->parent snapshot per reconcile()
+  // batch (the registry caches it; the per-window lineage check is a
+  // bounded in-memory lookup — never a per-window process enumeration,
+  // the wedge-hazard bound). The bounded descendant scope (depth <= 4,
+  // <= 64 nodes) lets a window owned by a CHILD of the activation pid
+  // anchor the session when the exact-pid passes find NO candidate —
+  // the packaged AppX broker/bootstrapper case (live evidence
+  // 2026-12-13: Notepad window-owner pid 6628 vs the session's
+  // activation pid; ~24 min / ~700 scan batches of session_empty gate
+  // rejections). Read-only; graceful-only; empty map on failure (no
+  // lineage attribution, exact-pid path unchanged).
+  window_registry.setProcessTreeProvider(&win32::SnapshotProcessTree);
   // RW-H-021 (FR-06 host): the per-window FPS policy + push-path pacer.
   // The encode sink (LatestFrameStore) consults it before storing each
   // AU: a dropped AU does not advance the latest() slot, so the media

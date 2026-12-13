@@ -89,6 +89,7 @@ if(WIN32)
     win32/catalog/PackagedAppSource.cpp
     win32/catalog/Win32Launcher.cpp
     win32/catalog/Win32ProcessProbe.cpp
+    win32/catalog/Win32ProcessTree.cpp
     win32/catalog/Win32ProcessWaiter.cpp)
   # oleaut32: PackagedAppSource uses the Shell.Application typed dispatch
   # (BSTR/Variant APIs: SysAllocString/SysFreeString/VariantInit/

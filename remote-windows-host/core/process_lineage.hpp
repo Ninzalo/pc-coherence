@@ -117,15 +117,58 @@ inline ProcessLineageScope buildProcessLineageScope(
     uint32_t root_pid, const ProcessTreeMap& parent_of,
     const ProcessLineageConfig& cfg) {
   ProcessLineageScope scope;
-  // STUB (RED — FIX-PACKAGED-LINEAGE-ATTRIBUTION-2026-12-13): an EMPTY
-  // scope means NO descendant is ever a lineage candidate = the PRE-FIX
-  // attribution behavior (exact-pid anchoring only). The suite is
-  // committed against this stub (house pattern: the zero-frame watchdog
-  // decision suite landed RED against a stubbed body); the fix commit
-  // replaces this with the bounded BFS.
-  (void)root_pid;
-  (void)parent_of;
-  (void)cfg;
+  if (root_pid == 0) return scope;
+
+  // Children adjacency, built in pid order (std::map iteration is pid
+  // ordered, so each children vector is sorted) — the determinism the
+  // node-cap test pins (the first max_nodes children in pid order win).
+  std::map<uint32_t, std::vector<uint32_t>> children;
+  for (const auto& [pid, parent] : parent_of) {
+    if (parent != 0) children[parent].push_back(pid);
+  }
+
+  // Cycle safety: a reused-pid parent map can contain parent CYCLES
+  // (a pid reused while its recorded parent is still alive). The
+  // visited set makes every node enterable once; the node cap bounds
+  // the walk regardless of map shape. The root is seeded visited — it
+  // is NEVER a descendant of itself (a window owned by the activation
+  // pid is the exact-pid case, not the lineage case).
+  std::set<uint32_t> visited;
+  visited.insert(root_pid);
+  std::vector<uint32_t> frontier;
+  frontier.push_back(root_pid);
+  uint32_t depth = 0;
+
+  while (!frontier.empty()) {
+    // Depth bound: stop BEFORE descending past max_depth. A non-empty
+    // frontier here means the tree continued past the bound — record
+    // the cap (the scope still attributes everything it found).
+    if (depth >= cfg.max_depth) {
+      scope.depth_capped = true;
+      break;
+    }
+    ++depth;
+    std::vector<uint32_t> next;
+    for (uint32_t pid : frontier) {
+      auto cit = children.find(pid);
+      if (cit == children.end()) continue;
+      for (uint32_t child : cit->second) {
+        // Node bound: stop at max_nodes descendants per scope build
+        // (the scope is built at most once per session per batch).
+        if (scope.depth_of.size() >= cfg.max_nodes) {
+          scope.node_capped = true;
+          break;
+        }
+        if (!visited.insert(child).second) continue;  // cycle / seen
+        scope.depth_of[child] = depth;
+        ++scope.nodes_visited;
+        next.push_back(child);
+      }
+      if (scope.node_capped) break;
+    }
+    if (scope.node_capped) break;
+    frontier.swap(next);
+  }
   return scope;
 }
 
