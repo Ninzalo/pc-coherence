@@ -23,12 +23,18 @@ public final class MediaStreamState {
         public var lastFrameSeq: UInt32?
         /// Per-connection, per-stream AES-256-GCM nonce counter — the
         /// mirror of the host's `packet_counter` (media_server.cpp:
-        /// starts at 0, increments once per packet, in order). Starts
-        /// at 0 for a fresh entry, which covers (re)connect:
-        /// `register()` replaces the entry and `reset()` drops it, so
-        /// the next registration restarts the counter at 0. This value
-        /// drives the receive-path nonce (§9.3/§9.4); `frame_seq` does
-        /// not.
+        /// starts at 0, increments once per packet, in order). It
+        /// restarts at 0 ONLY on a genuinely fresh registration: a
+        /// window id not yet registered on this state, a re-register
+        /// after `remove()`, or a FRESH MediaStreamState (a new media
+        /// connection). `register()` is an idempotent upsert that
+        /// PRESERVES a live entry's counter, and `reset()` drops
+        /// everything. A surface-change re-announce of a known window
+        /// does NOT reset it — the Host's per-connection counter does
+        /// not reset on an in-connection geometry recreate
+        /// (PROTOCOL §9.4/§9.5 tie the reset to (re)connection). This
+        /// value drives the receive-path nonce (§9.3/§9.4); `frame_seq`
+        /// does not.
         public internal(set) var packetCounter: UInt32 = 0
         /// Frames delivered since registration.
         public var frameCount: UInt64 = 0
@@ -56,16 +62,44 @@ public final class MediaStreamState {
     }
 
     /// Register a window announced on the control channel: derive
-    /// `media_key` + `nonce_prefix` + `stream_id` for it. Re-registering
-    /// an already-registered window id REPLACES its entry (a fresh
-    /// cipher and a fresh `packetCounter` = 0 — the stream restarts on
-    /// its next keyframe, §9.5, and the host restarts its own counter
-    /// on the same (re)connect).
+    /// `media_key` + `nonce_prefix` + `stream_id` for it.
+    ///
+    /// Re-registering a window that is ALREADY registered on this
+    /// MediaStreamState is an idempotent upsert: the existing entry is
+    /// returned UNCHANGED, preserving its per-connection
+    /// `packetCounter` (and its cipher + frame tracking). A
+    /// surface-change re-announce (width/height/DPI — the Host's
+    /// capture/encoder session recreate) does NOT reset the Host's
+    /// per-connection packet counter (PROTOCOL §9.4/§9.5 tie the
+    /// counter reset to (re)connection only), so the client's receive
+    /// counter must survive it; resetting here would desync the GCM
+    /// nonce and close the channel with `authenticationFailed`
+    /// (FIX-MEDIA-COUNTER-DESYNC). The cipher key and nonce_prefix are
+    /// deterministic functions of (session_key, window_id), so the
+    /// existing entry's cipher is identical to a freshly derived one.
+    ///
+    /// The counter restarts at 0 ONLY on a genuinely fresh
+    /// registration: a window id not yet registered on this state, a
+    /// window re-registered after `remove()`, or a FRESH
+    /// MediaStreamState (a new media connection — what
+    /// `buildMediaChannel` / `MediaReconnectController` create on
+    /// (re)connect), matching the Host's per-connection reset.
+    ///
     /// Throws `MediaKeys.MediaKeysError.invalidSessionKeyHex` if the
     /// stored session key is malformed (defensive: derived keys are
     /// always well-formed).
     @discardableResult
     public func register(windowID: String) throws -> StreamEntry {
+        // Idempotent upsert (FIX-MEDIA-COUNTER-DESYNC): a same-connection
+        // re-announce of a KNOWN window must preserve the live entry's
+        // per-connection GCM counter. Check under the lock and return the
+        // existing entry unchanged.
+        lock.lock()
+        if let existing = byWindowID[windowID] {
+            lock.unlock()
+            return existing
+        }
+        lock.unlock()
         let key = try MediaKeys.mediaKey(sessionKeyHex: sessionKeyHex, windowID: windowID)
         let prefix = try MediaKeys.noncePrefix(sessionKeyHex: sessionKeyHex,
                                                windowID: windowID)
@@ -73,6 +107,14 @@ public final class MediaStreamState {
                                 streamID: MediaFraming.streamID(forWindowID: windowID),
                                 cipher: MediaStreamCipher(keyData: key, noncePrefix: prefix))
         lock.lock()
+        // Re-check under the lock: a concurrent register (the receive
+        // path runs on the channel queue) may have landed while the keys
+        // were derived. Keep the FIRST entry — a same-connection
+        // re-register must never replace a live entry / reset its counter.
+        if let existing = byWindowID[windowID] {
+            lock.unlock()
+            return existing
+        }
         byWindowID[windowID] = entry
         byStreamID[entry.streamID] = windowID
         lock.unlock()

@@ -2083,12 +2083,16 @@ final class AppController: NSObject, NSWindowDelegate,
     /// - KNOWN window: update the EXISTING NSWindow in place (title +
     ///   frame). The stream cipher is re-registered ONLY when the
     ///   Host's capture surface changed (width/height/DPI — the Host's
-    ///   `geometryChanged`: its encoder session is recreated, new
-    ///   in-band keyframe, per-stream `packet_counter` reset,
-    ///   §9.4/§9.5). A position-only or metadata re-announce keeps the
-    ///   Host stream running: re-registering there would reset the
-    ///   client's GCM counter out of sync with the still-running Host
-    ///   counter and break decryption.
+    ///   `geometryChanged`: its capture/encoder session is recreated
+    ///   and a new in-band keyframe is emitted, §9.5). The Host's
+    ///   per-connection `packet_counter` does NOT reset on an
+    ///   in-connection geometry recreate (PROTOCOL §9.4/§9.5 tie the
+    ///   counter reset to (re)connection only), so
+    ///   `MediaStreamState.register` is a counter-preserving idempotent
+    ///   upsert (FIX-MEDIA-COUNTER-DESYNC): re-registering here refreshes
+    ///   the decode pipeline without desyncing the GCM nonce. A
+    ///   position-only or metadata re-announce needs neither (the Host
+    ///   stream keeps running).
     /// Afterwards the full presentation plan is re-applied (z-order,
     /// modality blocking, visibility, key window).
     private func handleWindowAnnounce(_ announce: WindowAnnounce) {
@@ -2205,9 +2209,13 @@ final class AppController: NSObject, NSWindowDelegate,
         guard let record = windowGraph.record(for: update.windowID),
               let surface = surfaces[update.windowID] else { return }
         if record.captureSurfaceChanged(from: previous) {
-            // The Host recreated the capture session (new keyframe +
-            // counter reset): re-register the cipher and the fresh
-            // decode state; the surface is the same NSWindow.
+            // The Host recreated the capture session (new in-band
+            // keyframe, §9.5 — NOT a counter reset: the Host's
+            // per-connection packet_counter does not reset on an
+            // in-connection geometry recreate, §9.4/§9.5): re-register
+            // the cipher (a counter-preserving idempotent upsert,
+            // FIX-MEDIA-COUNTER-DESYNC) and the fresh decode state;
+            // the surface is the same NSWindow.
             if streamState != nil {
                 do {
                     _ = try streamState?.register(windowID: update.windowID)

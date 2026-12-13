@@ -80,11 +80,17 @@ public struct RemoteWindowRecord: Equatable {
     /// width/height/DPI scale — mirroring the Host's `geometryChanged`
     /// (capture_session_manager.hpp: "size or dpi scale — position is
     /// not part of the capture surface"). On such a change the Host
-    /// recreates its capture/encoder session (new in-band keyframe,
-    /// per-stream `packet_counter` reset, §9.4/§9.5); the client uses
-    /// this to decide whether a re-announce must re-register the stream
-    /// cipher (a position-only or metadata re-announce keeps the Host
-    /// stream running and MUST NOT reset the client's GCM counter).
+    /// recreates its capture/encoder session and emits a new in-band
+    /// keyframe (§9.5) — but the Host's per-connection
+    /// `packet_counter` does NOT reset on an in-connection geometry
+    /// recreate (PROTOCOL §9.4/§9.5 tie the counter reset to
+    /// (re)connection only). The client uses this to decide whether a
+    /// re-announce must refresh the decode pipeline; the stream-cipher
+    /// re-registration is a counter-preserving idempotent upsert
+    /// (`MediaStreamState.register`, FIX-MEDIA-COUNTER-DESYNC), so a
+    /// surface change never desyncs the GCM nonce. A position-only or
+    /// metadata re-announce keeps the Host stream running and touches
+    /// neither.
     public func captureSurfaceChanged(from previous: RemoteWindowRecord) -> Bool {
         widthPx != previous.widthPx
             || heightPx != previous.heightPx
