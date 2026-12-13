@@ -120,6 +120,19 @@ set(RWH_TESTS
   # runner is its compile gate; the real-cadence WGC test in
   # win32_wgc_capture_test.cpp verifies the live path interactively).
   cadence_redraw_test
+  # FIX-UWP-ZERO-FRAME-WATCHDOG (H-MEDIA, 2026-12-13): the portable
+  # zero-frame watchdog decision (core/zero_frame_watchdog.hpp —
+  # fake-clock testable, house pattern cf. power_privilege_decision_test).
+  # The 2026-12-13 live DIAG: background-launched UWP/XAML windows
+  # delivered arrived=0 for 90+ s on a healthy session (frame_req
+  # 5587-7734, arrived 0) — the null-frame path cannot catch a window
+  # that never fires FrameArrived at all. The decision (15 s threshold +
+  # two bounded 15 s stage windows -> re-activate, session refresh via
+  # the existing bounded recycle path, give-up census) is pure injected-
+  # time arithmetic; the Win32 adapter (fact collection + escalation
+  # actions) is NOT RUN on macOS by design (the Windows runner is its
+  # compile gate).
+  zero_frame_watchdog_test
   # HI-BOX-GEOMETRY-AND-TRAY-FIX (#10, app/resources): the tray status
   # format regression pin — the REAL en-US.rc IDS_STATUS_FORMAT must use
   # wsprintf-compatible ordered conversions (%u x3), never positional
