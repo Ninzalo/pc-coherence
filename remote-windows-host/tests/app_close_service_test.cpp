@@ -45,6 +45,17 @@
 //     early-return; a genuinely stuck window is still refused after the
 //     full bounded exit-wait (unified <= ~4.3 s total), and a prompt
 //     close stays prompt (no added latency)
+//   - FIX-CLOSEAPP-PACKAGED-PID regression: the PACKAGED (UWP) launch
+//     class retains NO process handle and the session pid is the
+//     transient broker — the bounded exit-wait was BLIND for that class
+//     (OpenProcess(broker) fails -> StillRunning on every slice ->
+//     close_refused @~321ms while the app exited ~3s later, live gate
+//     record 12899f6). The exit-wait must instead wait on the REAL app
+//     pid resolved from the session's tracked window (the window-owner
+//     pid, captured while the window still existed) -> ok; a genuinely
+//     stuck packaged app is still refused within the bounded budget;
+//     and the CLASSIC retained-handle path is unchanged (regression
+//     guard)
 //   - after a successful close, the EXISTING app_status sweep reports
 //     state = closed for the session (the client's "app is gone"
 //     signal — no new signal is introduced)
@@ -188,6 +199,47 @@ class TimedExitProcessWaiter : public core::IProcessWaiter {
   }
 };
 
+// FIX-CLOSEAPP-PACKAGED-PID fake: models the PRODUCTION Win32ProcessWaiter
+// behavior at the seam, including the PACKAGED (UWP) blind spot. The real
+// seam (win32/catalog/Win32ProcessWaiter.cpp):
+//   - a retained handle is authoritative (wait on the HANDLE);
+//   - no handle -> OpenProcess(pid); if the open FAILS (a reaped
+//     broker/bootstrapper pid is unopenable) -> `if (!h) return
+//     StillRunning;` — BLIND: every slice reports StillRunning.
+// This fake reproduces that: waits addressed to a pid OTHER than
+// `real_pid` with no handle are BLIND (always StillRunning — the live
+// false negative); waits addressed to `real_pid` observe an exit at
+// `exit_at_ms` of VIRTUAL wait time (the real app's UWP-class late
+// close). A retained handle short-circuits to Exited (the classic seam
+// contract: the handle is authoritative). Records the pid + handle +
+// timeout of every call so a test can prove WHICH process the exit-wait
+// targeted. Fully deterministic — no real sleeps, no wall-clock
+// dependence.
+class PackagedBlindWaiter : public core::IProcessWaiter {
+ public:
+  struct Wait {
+    uint32_t pid;
+    void* handle;
+    uint32_t timeout_ms;
+  };
+  std::vector<Wait> waits;
+  uint32_t real_pid = 0;     // the REAL app process — exits at exit_at_ms
+  uint32_t exit_at_ms = 0;   // virtual time at which real_pid exits
+  uint64_t waited_ms = 0;    // cumulative virtual wait on real_pid
+
+  core::ProcessExitWait waitExit(uint32_t pid, void* handle,
+                                 uint32_t timeout_ms) override {
+    waits.push_back({pid, handle, timeout_ms});
+    if (handle != nullptr)
+      return core::ProcessExitWait::Exited;  // classic: handle authoritative
+    if (pid != real_pid)
+      return core::ProcessExitWait::StillRunning;  // broker: BLIND
+    waited_ms += timeout_ms;
+    return waited_ms >= exit_at_ms ? core::ProcessExitWait::Exited
+                                   : core::ProcessExitWait::StillRunning;
+  }
+};
+
 // ---------------------------------------------------------- registry helper
 
 core::NativeWindowInfo windowInfo(const std::string& hwnd, uint32_t pid) {
@@ -281,6 +333,120 @@ struct CloseHarness {
     // The anchor is the session's MAIN window (role finalized).
     if (auto anchor = registry.find(main_id))
       EXPECT_EQ(anchor->role, core::WindowRole::Main);
+  }
+
+  proto::CloseApp req() const {
+    proto::CloseApp r;
+    r.app_id = app_id;
+    return r;
+  }
+};
+
+// FIX-CLOSEAPP-PACKAGED-PID harness: the PACKAGED (UWP) launch shape —
+// the session tracks the transient BROKER/activation pid with NO
+// retained process handle (win32/catalog/Win32Launcher.cpp:267: "No
+// process handle: ActivateApplication does not hand one out"), while
+// the session's MAIN window is owned by the REAL app process (a
+// DIFFERENT pid — the window-owner pid the registry records via
+// GetWindowThreadProcessId on the announced window; the
+// FIX-PACKAGED-LINEAGE-ATTRIBUTION shape). Mirrors the live-gate
+// evidence exactly (gate record 12899f6: activation/broker pid 6232;
+// the real CalculatorApp.exe pid differs; close_refused @321ms while
+// the app exited ~3s later).
+struct PackagedCloseHarness {
+  static constexpr uint32_t kBrokerPid = 6232;  // session/activation pid
+  static constexpr uint32_t kRealPid = 12912;   // window-owner (real app) pid
+  static constexpr const char* kMainHwnd = "0x6001";
+
+  core::CatalogRecord app;
+  FakeSource src;
+  core::CatalogService catalog;
+  FakeLauncher launcher;
+  FakeProbe probe;
+  core::LaunchService launch;
+  core::WindowRegistry registry;
+  FakeWindowControl control;
+  std::string app_id;
+  std::string session_id;
+  std::string main_id;
+
+  PackagedCloseHarness()
+      : app(makeRecord(
+            "Calculator", "calculator",
+            "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")),
+        catalog(&src),
+        launch(catalog, &launcher, &probe, [] { return uint64_t{1000}; }) {
+    src.records = {app};
+    app_id = app.app_id;
+    // The packaged launch: the BROKER pid, NO retained process handle.
+    launcher.next = core::LaunchOutcome{true, "", "", kBrokerPid, nullptr};
+    auto res = launch.handleLaunch(app_id);
+    EXPECT_EQ(res.state, proto::LaunchState::STARTED);
+    session_id = res.application_session_id.value_or("");
+    EXPECT_FALSE(session_id.empty());
+    // The session registers the BROKER as its primary pid (the
+    // activation pid the packaged launch path reported).
+    registry.registerSession(session_id, kBrokerPid);
+    // The MAIN window is owned by the REAL app process — a DIFFERENT
+    // pid (the window-owner pid; setSessionAnchor does not validate the
+    // pid against the session, exactly as the production lineage
+    // attribution anchors a descendant-owned window).
+    main_id = createWindow(registry, kMainHwnd, kRealPid);
+    EXPECT_FALSE(main_id.empty());
+    EXPECT_TRUE(registry.setSessionAnchor(session_id, main_id));
+    if (auto anchor = registry.find(main_id))
+      EXPECT_EQ(anchor->role, core::WindowRole::Main);
+  }
+
+  proto::CloseApp req() const {
+    proto::CloseApp r;
+    r.app_id = app_id;
+    return r;
+  }
+};
+
+// CLASSIC-HANDLE guard harness: the classic launch shape — the session
+// tracks a pid WITH a retained process handle (Win32: the
+// ShellExecuteExW SEE_MASK_NOCLOSEPROCESS HANDLE), and the window is
+// owned by that same pid. The exit-wait must keep using the RETAINED
+// HANDLE (authoritative — it keeps the process object queryable after
+// termination); the FIX-CLOSEAPP-PACKAGED-PID window-owner-pid
+// resolution is ADDITIVE (used only when NO handle was retained) and
+// must not touch this path.
+struct ClassicHandleHarness {
+  static constexpr uint32_t kPid = 4242;
+  static constexpr const char* kMainHwnd = "0x5001";
+  // Opaque stand-in for a Win32 HANDLE (the seam treats it as void*).
+  int fake_handle_storage = 0;
+
+  core::CatalogRecord app;
+  FakeSource src;
+  core::CatalogService catalog;
+  FakeLauncher launcher;
+  FakeProbe probe;
+  core::LaunchService launch;
+  core::WindowRegistry registry;
+  FakeWindowControl control;
+  std::string app_id;
+  std::string session_id;
+  std::string main_id;
+
+  ClassicHandleHarness()
+      : app(makeRecord("Notepad", "notepad", "C:\\start\\notepad.lnk")),
+        catalog(&src),
+        launch(catalog, &launcher, &probe, [] { return uint64_t{1000}; }) {
+    src.records = {app};
+    app_id = app.app_id;
+    launcher.next =
+        core::LaunchOutcome{true, "", "", kPid, &fake_handle_storage};
+    auto res = launch.handleLaunch(app_id);
+    EXPECT_EQ(res.state, proto::LaunchState::STARTED);
+    session_id = res.application_session_id.value_or("");
+    EXPECT_FALSE(session_id.empty());
+    registry.registerSession(session_id, kPid);
+    main_id = createWindow(registry, kMainHwnd, kPid);
+    EXPECT_FALSE(main_id.empty());
+    EXPECT_TRUE(registry.setSessionAnchor(session_id, main_id));
   }
 
   proto::CloseApp req() const {
@@ -721,6 +887,153 @@ TEST(AppCloseService, FastCloseRemainsPromptNoAddedLatency) {
   EXPECT_EQ(h.control.close_posts[0].wait_ms, 300u);  // slice unchanged
   ASSERT_EQ(h.waiter.waits.size(), 1u);  // first-slice exit, no drain
   EXPECT_EQ(h.waiter.waits[0].timeout_ms, 200u);
+}
+
+// -------------------------------------- FIX-CLOSEAPP-PACKAGED-PID (RED)
+
+// The live false-negative regression #3 (LIVE-GATE-BATCH-2026-12-13,
+// gate record 12899f6): close_app on packaged Calculator returned
+// close_refused at ~321 ms (300 ms decision slice + ~21 ms BLIND
+// exit-wait) while the app ACTUALLY exited ~3 s later (WINDOW_REMOVE
+// reason=unavailable at +2968 ms). Root cause: the PACKAGED (UWP)
+// launch class retains NO process handle (Win32Launcher.cpp:267 —
+// "ActivateApplication does not hand one out") and the session pid is
+// the transient broker/bootstrapper, so the bounded exit-wait's
+// OpenProcess(broker) fails and the seam returns StillRunning on every
+// slice (`if (!h) return StillRunning;`) — the exit-wait is BLIND for
+// the packaged class. The REAL app pid IS discoverable from the
+// announced window (GetWindowThreadProcessId returns the real
+// CalculatorApp.exe pid, NOT the broker). Fix: the exit-wait waits on
+// the window-owner pid resolved from the session's tracked window
+// (captured while the window still existed). A packaged-style close
+// where the window resolves to a real app pid that exits within the
+// budget MUST yield ok.
+TEST(AppCloseService, PackagedAppWaitsOnWindowOwnerPidAndExitsWithinBudgetIsOk) {
+  PackagedCloseHarness h;
+  // The UWP window survives the 300 ms decision slice (Refused) — the
+  // live shape (gate record 12899f6).
+  h.control.close_outcome = core::WindowCloseOutcome::Refused;
+  PackagedBlindWaiter waiter;
+  waiter.real_pid = PackagedCloseHarness::kRealPid;
+  waiter.exit_at_ms = 2500;  // UWP-class late close (~2.5-3 s live)
+  core::AppCloseService svc(
+      &h.launch, &h.registry, &h.control, &h.probe, &waiter);
+  auto r = svc.handle(h.req(), /*paired=*/true);
+  // Pre-fix: the exit-wait is addressed to the BROKER pid (the only
+  // thing the session tracked) with NO handle -> OpenProcess(broker)
+  // fails -> StillRunning on every slice -> close_refused @~321 ms
+  // even though the app exits ~3 s later (the live false negative).
+  // Post-fix: the exit-wait is addressed to the window-owner (REAL
+  // app) pid -> observes the exit -> ok.
+  EXPECT_TRUE(r.ok);
+  EXPECT_TRUE(r.error_code.empty());
+  EXPECT_TRUE(r.safe_message.empty());
+  // Every exit-wait slice was addressed to the REAL app pid — NEVER
+  // the broker (proves the fix waits on the real process).
+  ASSERT_FALSE(waiter.waits.empty());
+  for (const auto& w : waiter.waits) {
+    EXPECT_EQ(w.pid, PackagedCloseHarness::kRealPid);
+    EXPECT_TRUE(w.handle == nullptr);  // packaged class: no retained handle
+  }
+  // The exit was observed through the bounded polling loop: 2500 ms /
+  // 200 ms slices -> 13 calls (deterministic — the fakes are instant,
+  // so every slice is the full poll interval).
+  EXPECT_EQ(waiter.waits.size(), 13u);
+  EXPECT_EQ(waiter.waited_ms, 2600u);
+  EXPECT_LE(waiter.waited_ms, 4000u);
+  // The window-decision slice is UNCHANGED (300 ms) — the fix adds no
+  // latency to the decision phase; prompt closes stay prompt.
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  EXPECT_EQ(h.control.close_posts[0].wait_ms, 300u);
+}
+
+// TIMING (constraint ii): the window-owner pid must be resolved WHILE
+// THE WINDOW STILL EXISTS. The registry snapshot is taken BEFORE
+// requestClose, so even when the window is destroyed within the
+// decision slice (a FAST close), the exit-wait still has a valid pid
+// to wait on. A packaged fast close whose real process exits at ~450
+// ms of virtual wait time must yield ok after 3 slices — the captured
+// pid survives the window's destruction. (Pre-fix: the exit-wait is
+// addressed to the blind broker pid -> close_refused.)
+TEST(AppCloseService, PackagedAppFastCloseUsesCapturedWindowOwnerPid) {
+  PackagedCloseHarness h;
+  // The window closes within the decision slice (Closed — fast close).
+  h.control.close_outcome = core::WindowCloseOutcome::Closed;
+  PackagedBlindWaiter waiter;
+  waiter.real_pid = PackagedCloseHarness::kRealPid;
+  waiter.exit_at_ms = 450;
+  core::AppCloseService svc(
+      &h.launch, &h.registry, &h.control, &h.probe, &waiter);
+  auto r = svc.handle(h.req(), /*paired=*/true);
+  EXPECT_TRUE(r.ok);
+  EXPECT_TRUE(r.error_code.empty());
+  // Every slice was addressed to the captured window-owner (real) pid.
+  ASSERT_FALSE(waiter.waits.empty());
+  for (const auto& w : waiter.waits)
+    EXPECT_EQ(w.pid, PackagedCloseHarness::kRealPid);
+  // 450 ms -> slices at 200/400/600: the third call observes the exit
+  // and the loop stops immediately (no budget drain).
+  EXPECT_EQ(waiter.waits.size(), 3u);
+  EXPECT_EQ(waiter.waited_ms, 600u);
+}
+
+// A genuinely stuck packaged app (the REAL pid never exits) is STILL
+// refused honestly within the bounded budget — and the refusal is now
+// backed by waiting on the REAL app pid (not the blind broker). The
+// polling stays bounded: <= 20 slice waits, each <= 200 ms, total
+// <= 4000 ms. (Pre-fix this test ALSO refuses, but on the blind broker
+// pid — the pid assertion below is what makes it a true regression
+// guard for the fix.)
+TEST(AppCloseService, PackagedAppStuckRealProcessIsRefusedAfterBoundedBudget) {
+  PackagedCloseHarness h;
+  h.control.close_outcome = core::WindowCloseOutcome::Refused;
+  PackagedBlindWaiter waiter;
+  waiter.real_pid = PackagedCloseHarness::kRealPid;
+  waiter.exit_at_ms = UINT32_MAX;  // the real app NEVER exits
+  core::AppCloseService svc(
+      &h.launch, &h.registry, &h.control, &h.probe, &waiter);
+  auto r = svc.handle(h.req(), /*paired=*/true);
+  EXPECT_EQ(r.error_code, "close_refused");
+  EXPECT_FALSE(r.ok);
+  EXPECT_FALSE(r.safe_message.empty());
+  // The refusal is backed by waiting on the REAL app pid for the full
+  // bounded budget — never the blind broker pid.
+  ASSERT_FALSE(waiter.waits.empty());
+  for (const auto& w : waiter.waits)
+    EXPECT_EQ(w.pid, PackagedCloseHarness::kRealPid);
+  EXPECT_LE(waiter.waits.size(), 20u);
+  uint64_t total_ms = 0;
+  for (const auto& w : waiter.waits) {
+    EXPECT_LE(w.timeout_ms, 200u);
+    total_ms += w.timeout_ms;
+  }
+  EXPECT_LE(total_ms, 4000u);
+  // The window-decision slice is unchanged (300 ms).
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  EXPECT_EQ(h.control.close_posts[0].wait_ms, 300u);
+}
+
+// CLASSIC regression guard (constraint i): the classic launch path
+// retains a process handle — the exit-wait must keep using the RETAINED
+// HANDLE (authoritative: it keeps the process object queryable after
+// termination). The packaged window-owner-pid resolution is ADDITIVE
+// (used only when NO handle was retained) and must not touch this
+// path. (Passes pre-fix by construction — it guards the classic path
+// against the fix regressing it.)
+TEST(AppCloseService, ClassicRetainedHandlePathUnchangedWaitsOnHandle) {
+  ClassicHandleHarness h;
+  PackagedBlindWaiter waiter;  // records (pid, handle, timeout)
+  core::AppCloseService svc(
+      &h.launch, &h.registry, &h.control, &h.probe, &waiter);
+  auto r = svc.handle(h.req(), /*paired=*/true);
+  EXPECT_TRUE(r.ok);
+  EXPECT_TRUE(r.error_code.empty());
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  // The exit-wait ran and was addressed to the RETAINED HANDLE + the
+  // session pid — the classic path is UNCHANGED by the fix.
+  ASSERT_FALSE(waiter.waits.empty());
+  EXPECT_EQ(waiter.waits[0].handle, &h.fake_handle_storage);
+  EXPECT_EQ(waiter.waits[0].pid, ClassicHandleHarness::kPid);
 }
 
 TEST(AppCloseService, SweepReportsClosedAfterSuccessfulClose) {
