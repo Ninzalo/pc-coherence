@@ -7,9 +7,11 @@
 // WaitForSingleObjectEx on the retained launch handle (preferred — the
 // ShellExecuteExW SEE_MASK_NOCLOSEPROCESS handle keeps the process
 // object queryable after termination, so a natural exit is observed
-// reliably), or an OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)
-// fallback by pid. NEVER terminates the process — there is no
-// TerminateProcess surface at all (FR-12 v1 is graceful-only).
+// reliably), or an OpenProcess(QLI | SYNCHRONIZE —
+// core::kExitWaitProcessAccessMask, core/exit_wait_access.hpp) fallback
+// by pid (SYNCHRONIZE is required for the handle to be waitable —
+// FIX-PROCESSWAITER-SYNCHRONIZE). NEVER terminates the process — there
+// is no TerminateProcess surface at all (FR-12 v1 is graceful-only).
 
 #ifdef _WIN32
 
@@ -23,11 +25,15 @@ namespace remotewindows::win32 {
 //   - retained handle present: WaitForSingleObjectEx(handle,
 //     timeout_ms). WAIT_OBJECT_0 -> Exited; WAIT_TIMEOUT (still
 //     running) or WAIT_FAILED (error) -> StillRunning.
-//   - no handle, pid != 0: OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)
-//     then the same wait. OpenProcess failure (already reaped, access
-//     denied) is indistinguishable from a running process we cannot
-//     query -> StillRunning (the exit was NOT observed — the same
-//     conservative rule as Win32ProcessProbe::isAlive).
+//   - no handle, pid != 0: OpenProcess(core::kExitWaitProcessAccessMask
+//     = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) then the same
+//     wait. SYNCHRONIZE is load-bearing: without it the handle is not
+//     waitable and every slice fails instantly (WAIT_FAILED ->
+//     StillRunning -> the bounded budget drains in ~20 ms -> false
+//     close_refused for a live process). OpenProcess failure (already
+//     reaped, access denied) is indistinguishable from a running
+//     process we cannot query -> StillRunning (the exit was NOT
+//     observed — the same conservative rule as Win32ProcessProbe::isAlive).
 //   - nothing to wait on (pid == 0, no handle): StillRunning.
 class Win32ProcessWaiter : public core::IProcessWaiter {
  public:

@@ -59,14 +59,13 @@ constexpr uint32_t kProcessQueryLimitedInformation =
     0x001000;  // PROCESS_QUERY_LIMITED_INFORMATION
 constexpr uint32_t kSynchronize = 0x00100000;  // SYNCHRONIZE
 
-// The access mask the exit-wait pid-fallback OpenProcess MUST use.
-// SYNCHRONIZE is the load-bearing bit: without it the handle is not
+// The access mask the exit-wait pid-fallback OpenProcess MUST use:
+// PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE (0x00101000).
+// SYNCHRONIZE is the load-bearing bit — without it the handle is not
 // waitable and every WaitForSingleObjectEx slice fails instantly
-// (the close_refused @~320 ms defect). Pre-fix value here is QLI ONLY
-// (the defect); the fix adds kSynchronize — the guard test below fails
-// until then.
+// (the close_refused @~320 ms defect, PROVEN A/B 2026-12-13).
 constexpr uint32_t kExitWaitProcessAccessMask =
-    kProcessQueryLimitedInformation;  // 0x001000 — PRE-FIX (defective)
+    kProcessQueryLimitedInformation | kSynchronize;  // 0x00101000
 
 }  // namespace remotewindows::core
 
