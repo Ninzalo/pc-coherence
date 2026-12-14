@@ -193,6 +193,18 @@ public protocol VideoFrameSink: AnyObject {
 /// Content policy: frame payloads are never logged; only counters
 /// (decoded/dropped/decode-error) and stream IDs are tracked.
 /// Decoded pixels are delivered on the main thread.
+///
+/// Decoder selection (task FIX-DECODE-THROUGHPUT-P1): the DEFAULT is
+/// SOFTWARE decode — `VTDecompressionSessionCreate` receives a
+/// decoderSpecification setting
+/// `kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder`
+/// to false. The macOS AppleAVD/VTDecoderXPCService hardware path is
+/// pathological on this build (0.13-19 fps, 14-21 s warmup, 40 s blocks;
+/// the P0 off-main feed was a workaround for its backpressure), while
+/// software decode measured 29.35 fps @1280x666, first decode 68-137 ms,
+/// 0 errors, 300/300 32BGRA presented — 7.8x faster with 10-16x headroom
+/// at ~6% of one core. Escape hatch: env var `REMOTEWINDOWS_FORCE_HW_DECODE`
+/// = `1` restores the VT default (nil specification = hardware-preferred).
 public final class VideoPipeline {
     /// One stream's decode state + counters.
     final class StreamSession {
@@ -205,6 +217,25 @@ public final class VideoPipeline {
         private(set) var droppedFrameCount: UInt64 = 0
         /// Decoder-reported errors (never a crash, FR-13).
         private(set) var decodeErrorCount: UInt64 = 0
+        /// Task FIX-DECODE-THROUGHPUT-P1 (approach (b)): set by
+        /// `register()` when a re-announce (DPI/surface change) RELEASES
+        /// the VT session of an EXISTING stream. The release is correct —
+        /// at register-time the client cannot know the new format
+        /// (SPS/PPS arrive in-band with the next keyframe, §9.5) and a
+        /// re-announce always carries a geometry/format change — so the
+        /// pre-keyframe P-frames are genuinely undecodable; the DEFECT was
+        /// only the misleading count (the 0->7->35->92 error staircase).
+        /// While set, those frames hitting the §9.5 keyframe gate are
+        /// reclassified as AWAITING-KEYFRAME (counted in
+        /// `awaitingKeyframeCount`, still resolved via noteFailed for
+        /// FR-06 FIFO hygiene) instead of `decodeErrorCount`. Cleared on
+        /// successful session creation. UNSET on fresh sessions (first
+        /// register / `resetDecoders`) — a mid-GOP P on a genuinely fresh
+        /// session STILL counts as a decode error (MediaReconnectSuite).
+        var awaitingKeyframe = false
+        /// Pre-keyframe P-frames reclassified as awaiting-keyframe
+        /// (see `awaitingKeyframe`).
+        private(set) var awaitingKeyframeCount: UInt64 = 0
         /// `frame_seq` of the last frame FED to the decoder (nil = none).
         var lastFedFrameSeq: UInt32?
         /// FR-06 readout metrics (task RW-C-012): decode FPS + queue
@@ -219,6 +250,9 @@ public final class VideoPipeline {
         func noteDecoded() { decodedFrameCount += 1 }
         func noteDropped() { droppedFrameCount += 1 }
         func noteDecodeError() { decodeErrorCount += 1 }
+        /// Task FIX-DECODE-THROUGHPUT-P1: a pre-keyframe P-frame on a
+        /// re-announce-released session (see `awaitingKeyframe`).
+        func noteAwaitingKeyframe() { awaitingKeyframeCount += 1 }
         func noteDecodedOrNothing(dropped: Bool, isError: Bool) {
             if dropped { noteDropped() }
             if isError { noteDecodeError() }
@@ -234,13 +268,19 @@ public final class VideoPipeline {
         public var decodedFrameCount: UInt64
         public var droppedFrameCount: UInt64
         public var decodeErrorCount: UInt64
+        /// Task FIX-DECODE-THROUGHPUT-P1 (approach (b)): pre-keyframe
+        /// P-frames reclassified as AWAITING-KEYFRAME after a re-announce
+        /// released the VT session — NOT decode errors (content-free counter).
+        public var awaitingKeyframeCount: UInt64
 
         public init(windowID: String, decodedFrameCount: UInt64,
-                    droppedFrameCount: UInt64, decodeErrorCount: UInt64) {
+                    droppedFrameCount: UInt64, decodeErrorCount: UInt64,
+                    awaitingKeyframeCount: UInt64 = 0) {
             self.windowID = windowID
             self.decodedFrameCount = decodedFrameCount
             self.droppedFrameCount = droppedFrameCount
             self.decodeErrorCount = decodeErrorCount
+            self.awaitingKeyframeCount = awaitingKeyframeCount
         }
     }
 
@@ -296,7 +336,8 @@ public final class VideoPipeline {
             .map { StreamMetrics(windowID: $0.windowID,
                                  decodedFrameCount: $0.decodedFrameCount,
                                  droppedFrameCount: $0.droppedFrameCount,
-                                 decodeErrorCount: $0.decodeErrorCount) }
+                                 decodeErrorCount: $0.decodeErrorCount,
+                                 awaitingKeyframeCount: $0.awaitingKeyframeCount) }
     }
 
     /// FR-06 readout (task RW-C-012): one frame-metrics snapshot per
@@ -334,6 +375,14 @@ public final class VideoPipeline {
         let existing = sessions[windowID]
         let session = existing ?? StreamSession(windowID: windowID)
         if existing == nil { sessions[windowID] = session }
+        if let existing {
+            // Task FIX-DECODE-THROUGHPUT-P1: a re-announce releases the
+            // VT session below — mark the stream AWAITING-KEYFRAME so the
+            // pre-keyframe P-frames are reclassified instead of counted as
+            // decode errors (the error staircase was a misleading count,
+            // not a decoder fault).
+            existing.awaitingKeyframe = true
+        }
         let oldSink = sinks[windowID]
         sinks[windowID] = surface
         lock.unlock()
@@ -449,14 +498,56 @@ public final class VideoPipeline {
 
     // MARK: VideoToolbox plumbing
 
+    /// The `VTDecompressionSessionCreate` decoderSpecification for a new
+    /// session (task FIX-DECODE-THROUGHPUT-P1).
+    ///
+    /// Default (env var unset): SOFTWARE decode — the specification sets
+    /// `kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder`
+    /// to false. The macOS AppleAVD/VTDecoderXPCService hardware path is
+    /// pathological on this build (0.13-19 fps, 14-21 s warmup, 40 s
+    /// blocks — the P0 off-main feed was a workaround for its
+    /// backpressure); software decode measured 29.35 fps @1280x666, first
+    /// decode 68-137 ms, 0 errors, 300/300 32BGRA presented (7.8x faster,
+    /// 10-16x headroom, ~6% of one core).
+    ///
+    /// Escape hatch: `REMOTEWINDOWS_FORCE_HW_DECODE` = `1` restores the VT
+    /// default (nil specification = hardware-preferred) for A/B
+    /// measurement of the hardware path. The environment is injectable so
+    /// the contract is unit-pinnable.
+    static func decoderSpecification(environment: [String: String] = ProcessInfo.processInfo.environment) -> CFDictionary? {
+        guard environment["REMOTEWINDOWS_FORCE_HW_DECODE"] != "1" else {
+            return nil  // VT default = hardware-preferred (escape hatch)
+        }
+        return [
+            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder:
+                kCFBooleanFalse as Any,
+        ] as CFDictionary
+    }
+
     private func startIfPossible(_ session: StreamSession,
                                  firstKeyframePayload: Data,
                                  isKeyframe: Bool, frameSeq: UInt32) {
         guard isKeyframe else {
             // Protocol violation (the first packet MUST be a keyframe,
             // §9.5): count it, keep waiting — never a crash (FR-13).
+            //
+            // Task FIX-DECODE-THROUGHPUT-P1 (approach (b)): when the
+            // session was RELEASED by a re-announce (register-on-existing,
+            // `awaitingKeyframe` set), the frame is reclassified as
+            // AWAITING-KEYFRAME — NOT a decode error: the release is
+            // correct (the new format's SPS/PPS arrive in-band with the
+            // next keyframe), so these P-frames are genuinely
+            // undecodable; only the old count was the defect. Fresh
+            // sessions (first register / resetDecoders) leave the flag
+            // UNSET — a mid-GOP P there STILL counts as a decode error
+            // (the MediaReconnectSuite contract). Either way the frame
+            // is resolved exactly once (FR-06 FIFO).
             lock.lock()
-            session.noteDecodeError()
+            if session.awaitingKeyframe {
+                session.noteAwaitingKeyframe()
+            } else {
+                session.noteDecodeError()
+            }
             session.metrics.noteFailed(atMs: clock()) // FR-06 FIFO
             lock.unlock()
             return
@@ -497,9 +588,14 @@ public final class VideoPipeline {
             kCVPixelBufferPixelFormatTypeKey as String:
                 NSNumber(value: Int(kCVPixelFormatType_32BGRA)),
         ] as CFDictionary
+        // Task FIX-DECODE-THROUGHPUT-P1: software decode by default
+        // (decoderSpecification sets EnableHardwareAcceleratedVideoDecoder
+        // = false; nil spec = the pathological AppleAVD HW path — see
+        // `decoderSpecification(environment:)`).
         let status = VTDecompressionSessionCreate(
             allocator: nil, formatDescription: formatDescription,
-            decoderSpecification: nil, imageBufferAttributes: imageBufferAttributes,
+            decoderSpecification: VideoPipeline.decoderSpecification(),
+            imageBufferAttributes: imageBufferAttributes,
             outputCallback: nil,
             decompressionSessionOut: &vtSession)
         guard status == noErr, let vtSession else {
@@ -512,6 +608,9 @@ public final class VideoPipeline {
         lock.lock()
         session.session = vtSession
         session.formatDescription = formatDescription
+        // Task FIX-DECODE-THROUGHPUT-P1: the next keyframe arrived —
+        // the awaiting-keyframe state is over.
+        session.awaitingKeyframe = false
         lock.unlock()
         // The same payload starts the stream: feed it now.
         feedFrame(session, payload: firstKeyframePayload, frameSeq: frameSeq,
