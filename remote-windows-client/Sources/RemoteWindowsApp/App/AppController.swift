@@ -69,20 +69,56 @@ final class AppController: NSObject, NSWindowDelegate,
     // render pipeline. Video windows are real NSWindows owned by the
     // pipeline (one per host window_id).
     private let pipeline = VideoPipeline()
-    /// Dedicated background SERIAL queue for the video DECODE FEED
-    /// (task FIX-DECODE-OFF-MAIN, P0): `VTDecompressionSessionDecodeFrame`
-    /// applies SYNCHRONOUS BACKPRESSURE — it blocked the feeding thread
-    /// 7-24 s per frame under the slow AppleAVD HW decoder in this
-    /// environment (~0.1-1.4 fps). Pre-fix the feed was dispatched onto
-    /// the MAIN thread, so those blocks froze the main runloop (UI
-    /// freeze + decode collapse + latency + the E2E harness "hang").
-    /// SERIAL = frame ordering into the VT session is preserved (the
-    /// channel delivers frames in order; a concurrent queue would
-    /// reorder them). Presentation/render is NOT on this queue — the
-    /// pipeline's output handler still hops noteDecode ->
-    /// `VideoFrameSink.present` (CAMetalLayer) onto the main thread.
-    private let decodeQueue = DispatchQueue(label: "remotewindows.video.decode",
-                                            qos: .userInitiated)
+    /// Dedicated background SERIAL decode-feed queues — ONE PER windowID
+    /// (tasks FIX-DECODE-OFF-MAIN P0 + FIX-DECODE-THROUGHPUT-P1):
+    /// `VTDecompressionSessionDecodeFrame` applies SYNCHRONOUS
+    /// BACKPRESSURE — it blocked the feeding thread 7-24 s per frame
+    /// under the slow AppleAVD HW decoder in this environment (~0.1-1.4
+    /// fps). Pre-P0 the feed was dispatched onto the MAIN thread, so
+    /// those blocks froze the main runloop (UI freeze + decode collapse
+    /// + latency + the E2E harness "hang"). P0 moved the feed onto ONE
+    /// shared background serial queue; P1 replaces it with a
+    /// PER-WINDOWID registry: one shared queue is a head-of-line
+    /// bottleneck — a slow stream's VT backpressure stalls EVERY other
+    /// window's feed (DIAG: charmap longestStall 14846 ms -> 0 with
+    /// per-stream queues). SERIAL per stream preserves frame ordering
+    /// into that stream's VT session (the channel delivers frames in
+    /// order; a concurrent queue would reorder them), and each window
+    /// owns a distinct VTDecompressionSession/StreamSession — no shared
+    /// VT state — so cross-window feeds proceed in PARALLEL. Queues are
+    /// created on first feed and removed on teardown/session stop (the
+    /// registry must not grow unboundedly). Presentation/render is NOT
+    /// on these queues — the pipeline's output handler still hops
+    /// noteDecode -> `VideoFrameSink.present` (CAMetalLayer) onto the
+    /// main thread.
+    private let decodeQueuesLock = NSLock()
+    private var decodeQueues: [String: DispatchQueue] = [:]
+
+    /// The stream's serial decode-feed queue (created on first feed).
+    private func decodeQueue(for windowID: String) -> DispatchQueue {
+        decodeQueuesLock.lock()
+        defer { decodeQueuesLock.unlock() }
+        if let queue = decodeQueues[windowID] { return queue }
+        let queue = DispatchQueue(label: "remotewindows.video.decode.\(windowID)",
+                                  qos: .userInitiated)
+        decodeQueues[windowID] = queue
+        return queue
+    }
+
+    /// Drop one stream's queue (window teardown). Idempotent.
+    private func removeDecodeQueue(windowID: String) {
+        decodeQueuesLock.lock()
+        decodeQueues.removeValue(forKey: windowID)
+        decodeQueuesLock.unlock()
+    }
+
+    /// Drop EVERY stream's queue (media-channel / session stop).
+    private func removeAllDecodeQueues() {
+        decodeQueuesLock.lock()
+        decodeQueues.removeAll()
+        decodeQueuesLock.unlock()
+    }
+
     private var streamState: MediaStreamState?
     /// Media-channel AUTO-RECONNECT (task RW-C-015, the client half of
     /// the Host's merged RW-H-023): when the media channel (47988)
@@ -2000,17 +2036,20 @@ final class AppController: NSObject, NSWindowDelegate,
         }
         channel.onFrame = { [weak self] frame in
             // Arrives on the channel's queue — feed decode on the
-            // DEDICATED BACKGROUND SERIAL DECODE QUEUE (task
-            // FIX-DECODE-OFF-MAIN, P0). Pre-fix this hopped onto the
-            // MAIN thread: VTDecompressionSessionDecodeFrame applies
-            // synchronous backpressure (7-24 s blocks per frame under
-            // the slow AppleAVD HW decoder), which FROZE THE MAIN
-            // RUNLOOP — UI freeze + decode collapse + latency + the
-            // harness "hang". The serial queue preserves frame
-            // ordering; presentation/render stays on the main thread
-            // (the pipeline's output handler hops noteDecode ->
+            // window's OWN serial decode queue (tasks
+            // FIX-DECODE-OFF-MAIN P0 + FIX-DECODE-THROUGHPUT-P1:
+            // per-windowID registry — per-stream ordering preserved,
+            // cross-window feeds parallel; pre-P1 the ONE shared queue
+            // head-of-line-stalled every stream behind a slow one's VT
+            // backpressure). Pre-P0 this hopped onto the MAIN thread:
+            // VTDecompressionSessionDecodeFrame applies synchronous
+            // backpressure (7-24 s blocks per frame under the slow
+            // AppleAVD HW decoder), which FROZE THE MAIN RUNLOOP — UI
+            // freeze + decode collapse + latency + the harness "hang".
+            // Presentation/render stays on the main thread (the
+            // pipeline's output handler hops noteDecode ->
             // VideoFrameSink.present onto main — unchanged).
-            self?.decodeQueue.async {
+            self?.decodeQueue(for: frame.windowID).async {
                 self?.pipeline.feed(windowID: frame.windowID,
                                     payload: frame.payload,
                                     isKeyframe: frame.isKeyframe,
@@ -2058,6 +2097,7 @@ final class AppController: NSObject, NSWindowDelegate,
         mediaReconnect.stop()
         streamState = nil
         pipeline.removeAll()   // closes every video NSWindow
+        removeAllDecodeQueues() // task FIX-DECODE-THROUGHPUT-P1: the per-stream queue registry goes with the session
         windowGraph.reset()
         // Dismissal state + status line go with the session (task
         // RW-C-008): no pending request survives a re-pairing.
@@ -2318,6 +2358,9 @@ final class AppController: NSObject, NSWindowDelegate,
         // + policy + readout) goes with the window it describes.
         frameRate.removeWindow(windowID)
         pipeline.remove(windowID: windowID) // closes the NSWindow
+        // Task FIX-DECODE-THROUGHPUT-P1: the stream's decode-feed queue
+        // goes with the window (the registry must not grow unboundedly).
+        removeDecodeQueue(windowID: windowID)
         applyPresentationPlan()
         refreshVideoSizeUI()
         refreshFpsUI()
