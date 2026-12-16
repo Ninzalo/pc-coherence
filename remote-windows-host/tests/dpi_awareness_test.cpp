@@ -82,11 +82,15 @@ size_t CountOccurrences(const std::string& haystack,
 //
 // The rwh-host executable must embed an application manifest declaring
 // Per-Monitor v2 DPI awareness (plus the dpiAware true fallback for
-// pre-Anniversary-Update loaders). Pre-fix NO manifest exists, so this pin
-// FAILS for the right reason — the process is DPI-unaware and the
-// physical-pixel geometry contract is broken. The integrator's behavioral
-// partial revert (remove the /MANIFEST:EMBED link option, keep the manifest
-// file so the suite still compiles) flips this pin RED again.
+// pre-Anniversary-Update loaders) via the RT_MANIFEST-resource route:
+// app/resources/rwh-host.manifest.rc (resource id 1 / type 24) compiled
+// into the rwh-host target, with app/resources on the target's include
+// path so rc.exe resolves the bare manifest reference. Pre-fix NO manifest
+// exists, so this pin FAILS for the right reason — the process is
+// DPI-unaware and the physical-pixel geometry contract is broken. The
+// integrator's behavioral partial revert (remove the .rc source line from
+// the rwh-host target, keep the .rc + .manifest files so the suite still
+// compiles) flips this pin RED again.
 // ---------------------------------------------------------------------------
 TEST(DpiAwareness, RwhHostEmbedsPerMonitorV2Manifest) {
   // (a) The manifest FILE exists ...
@@ -120,27 +124,91 @@ TEST(DpiAwareness, RwhHostEmbedsPerMonitorV2Manifest) {
       << "manifest lacks the SMI/2005 WindowsSettings namespace (the "
       << "dpiAware element's namespace)";
 
-  // (c) The rwh-host target EMBEDS it via the linker manifest options,
-  //     scoped to the rwh-host executable target. Anchor on the actual
-  //     target_link_options(rwh-host ...) CALL and assert both manifest
-  //     options live inside it — searching FORWARD from the call, so a
-  //     prose mention of the option names in a comment ABOVE the call
-  //     cannot false-negative the scoping check.
+  // (c) The rwh-host target COMPILES the RT_MANIFEST resource script that
+  //     embeds the manifest. The .rc -> rc.exe -> .res -> link path is the
+  //     one en-US.rc already proves under CMake+Ninja+MSVC; it does NOT
+  //     depend on CMake's vs_link_exe/mt.exe manifest handling (the raw
+  //     /MANIFEST:EMBED + /MANIFESTINPUT link options are NOT honored
+  //     there — mt.exe c10100a7, empty manifest-input list, link failure,
+  //     no RT_MANIFEST in the image — and are regression-guarded below).
+  //     Pins anchor on the real CALLS in CMakeLists.txt, searching FORWARD
+  //     from each call, so a prose mention cannot false-negative the
+  //     scoping check.
+  const std::string rc_rel = "app/resources/rwh-host.manifest.rc";
+  const std::filesystem::path rc_path =
+      std::filesystem::path(RWH_TEST_HOST_SRC_DIR) / rc_rel;
+  ASSERT_TRUE(std::filesystem::exists(rc_path))
+      << "the RT_MANIFEST resource script " << rc_rel
+      << " is missing — the manifest is not wired into the rwh-host "
+      << "executable via the .rc -> rc.exe -> .res -> link route, so the "
+      << "process is DPI-unaware";
+  const std::string rc = ReadHostSource(rc_rel);
+  EXPECT_NE(rc.find("1 24 \"rwh-host.manifest\""), std::string::npos)
+      << rc_rel << " lacks the RT_MANIFEST resource line '1 24 "
+      << "\"rwh-host.manifest\"' (id 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID, "
+      << "type 24 = RT_MANIFEST) referencing the manifest file";
+
   const std::string cmake = ReadHostSource("CMakeLists.txt");
-  const size_t tlo = cmake.find("target_link_options(rwh-host");
-  ASSERT_NE(tlo, std::string::npos)
-      << "CMakeLists.txt has no target_link_options(rwh-host ...) call — "
-      << "the manifest is not wired into the rwh-host executable target";
-  const size_t call_end = cmake.find(')', tlo);
-  ASSERT_NE(call_end, std::string::npos);
-  const std::string call = cmake.substr(tlo, call_end - tlo + 1);
-  EXPECT_NE(call.find("/MANIFEST:EMBED"), std::string::npos)
-      << "the target_link_options(rwh-host ...) call lacks /MANIFEST:EMBED";
-  EXPECT_NE(call.find("/MANIFESTINPUT:"), std::string::npos)
-      << "the target_link_options(rwh-host ...) call lacks /MANIFESTINPUT:";
-  EXPECT_NE(call.find("rwh-host.manifest"), std::string::npos)
-      << "the target_link_options(rwh-host ...) call does not reference "
-      << "rwh-host.manifest";
+
+  // (c1) The add_executable(rwh-host ...) SOURCES list compiles the .rc
+  //      into the executable target.
+  const size_t exe = cmake.find("add_executable(rwh-host");
+  ASSERT_NE(exe, std::string::npos)
+      << "CMakeLists.txt has no add_executable(rwh-host ...) call";
+  const size_t exe_end = cmake.find(')', exe);
+  ASSERT_NE(exe_end, std::string::npos);
+  const std::string exe_call = cmake.substr(exe, exe_end - exe + 1);
+  EXPECT_NE(exe_call.find("app/resources/rwh-host.manifest.rc"),
+            std::string::npos)
+      << "the add_executable(rwh-host ...) SOURCES list does not compile "
+      << "app/resources/rwh-host.manifest.rc — the RT_MANIFEST resource is "
+      << "not wired into the rwh-host executable target";
+
+  // (c2) app/resources is on the rwh-host target's include path so rc.exe
+  //      resolves the bare "rwh-host.manifest" FILE reference: RC's
+  //      documented search order for resource files is current directory
+  //      -> /i -> INCLUDE, and CMake+Ninja run rc.exe with cwd = build
+  //      root (where the manifest is NOT present); CMake passes
+  //      target_include_directories entries to rc.exe as -I.
+  bool resources_on_rc_include_path = false;
+  size_t tic_pos = 0;
+  while ((tic_pos =
+              cmake.find("target_include_directories(rwh-host", tic_pos)) !=
+          std::string::npos) {
+    const size_t tic_end = cmake.find(')', tic_pos);
+    if (tic_end == std::string::npos) break;
+    const size_t res = cmake.find("app/resources", tic_pos);
+    if (res != std::string::npos && res < tic_end) {
+      resources_on_rc_include_path = true;
+      break;
+    }
+    tic_pos = tic_end + 1;
+  }
+  EXPECT_TRUE(resources_on_rc_include_path)
+      << "CMakeLists.txt has no target_include_directories(rwh-host ...) "
+      << "adding app/resources — rc.exe cannot resolve the bare "
+      << "rwh-host.manifest reference (RC's documented search order is "
+      << "current dir -> /i -> INCLUDE, and CMake+Ninja run rc.exe with "
+      << "cwd = build root)";
+
+  // (c3) Regression guard: the raw linker-manifest route is NOT honored by
+  //      CMake+Ninja+MSVC (mt.exe c10100a7: empty manifest-input list ->
+  //      link failure -> no RT_MANIFEST in the image; MSVC compile gate
+  //      FAIL 2026-12-16). No target_link_options(rwh-host ...) call may
+  //      carry a /MANIFEST option; the RT_MANIFEST resource (.rc) is the
+  //      wiring.
+  size_t tlo_pos = 0;
+  while ((tlo_pos = cmake.find("target_link_options(rwh-host", tlo_pos)) !=
+          std::string::npos) {
+    const size_t tlo_end = cmake.find(')', tlo_pos);
+    if (tlo_end == std::string::npos) break;
+    const std::string tlo_call = cmake.substr(tlo_pos, tlo_end - tlo_pos + 1);
+    EXPECT_EQ(tlo_call.find("/MANIFEST"), std::string::npos)
+        << "target_link_options(rwh-host ...) carries a /MANIFEST option — "
+        << "the raw linker-manifest route is NOT honored by CMake+Ninja+MSVC "
+        << "(mt.exe c10100a7); the RT_MANIFEST resource (.rc) is the wiring";
+    tlo_pos = tlo_end + 1;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -154,9 +222,10 @@ TEST(DpiAwareness, RwhHostEmbedsPerMonitorV2Manifest) {
 // constraint). This guard walks the shared source tree (core/, win32/,
 // network/, media/, app/) and asserts ZERO declaration tokens. The ONLY
 // legal homes of the declaration — app/resources/rwh-host.manifest (the
-// executable's .manifest resource, pinned by Test 1) and the rwh-host
-// target_link_options in CMakeLists.txt (.txt build wiring) — are NOT
-// .cpp/.hpp/.h shared sources, so they are naturally outside this scan.
+// manifest), app/resources/rwh-host.manifest.rc (the .rc declaring the
+// RT_MANIFEST resource, pinned by Test 1), and the rwh-host wiring in
+// CMakeLists.txt (.txt build wiring) — are NOT .cpp/.hpp/.h shared
+// sources, so they are naturally outside this scan.
 // ---------------------------------------------------------------------------
 TEST(DpiAwareness, DeclarationScopedToRwhHostExecutableOnly) {
   static const char* kForbiddenTokens[] = {

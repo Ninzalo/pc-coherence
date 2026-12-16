@@ -205,8 +205,9 @@ set(RWH_TESTS
   catalog_source_composite_test
   # DPI-AWARENESS FIX (host, D1b/D1d/D1h): the source-shape pins for the
   # Per-Monitor v2 application manifest embedded into the rwh-host
-  # EXECUTABLE (app/resources/rwh-host.manifest via /MANIFEST:EMBED +
-  # /MANIFESTINPUT in CMakeLists.txt) + the scope guard (the declaration
+  # EXECUTABLE (app/resources/rwh-host.manifest via the RT_MANIFEST
+  # resource app/resources/rwh-host.manifest.rc, wired in CMakeLists.txt)
+  # + the scope guard (the declaration
   # must NOT leak into any rwh_win32_* / rwh_core shared lib or shared
   # header — the test executables link those and must stay DPI-unaware so
   # the portable suite's fixed-box VirtualScreen assumptions hold) + the
@@ -317,8 +318,8 @@ target_compile_definitions(capture_pipeline_test PRIVATE
   RWH_TEST_HOST_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/..")
 
 # DPI-AWARENESS FIX (host): dpi_awareness_test reads the production TEXT
-# (CMakeLists.txt + app/resources/rwh-host.manifest) — point it at the
-# remote-windows-host tree root, same as capture_pipeline_test.
+# (CMakeLists.txt + app/resources/rwh-host.manifest + its .rc) — point it
+# at the remote-windows-host tree root, same as capture_pipeline_test.
 target_compile_definitions(dpi_awareness_test PRIVATE
   RWH_TEST_HOST_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/..")
 

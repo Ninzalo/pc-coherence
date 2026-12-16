@@ -1,0 +1,12 @@
+// rwh-host application manifest -- embedded as the process manifest resource
+// (resource id 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID, type 24 = RT_MANIFEST)
+// so the Windows Host process loads as Per-Monitor v2 DPI-aware. This is the
+// .rc -> rc.exe -> .res -> link path that en-US.rc already uses; it does not
+// depend on CMake's vs_link_exe / mt.exe manifest handling (the raw
+// /MANIFEST:EMBED + /MANIFESTINPUT linker options are NOT honored by
+// CMake+Ninja+MSVC -- mt.exe c10100a7, empty manifest-input list -- and have
+// been removed). The manifest file (rwh-host.manifest) sits next to this
+// script, and app/resources is on the rwh-host RC include path (CMakeLists.txt
+// target_include_directories) so rc.exe resolves the bare reference below via
+// its documented search order (current dir -> /i -> INCLUDE).
+1 24 "rwh-host.manifest"
