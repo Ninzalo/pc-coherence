@@ -1,17 +1,20 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- DPI-AWARENESS FIX (host, D1b/D1d/D1h): declare Per-Monitor v2 DPI
      awareness for the Windows Host executable. Embedded into rwh-host
-     ONLY (CMakeLists.txt target_link_options /MANIFEST:EMBED +
-     /MANIFESTINPUT) — NEVER into a rwh_win32_* / rwh_core shared lib or
-     shared header: the test executables link those and must stay
-     DPI-unaware so the portable suite's fixed-box VirtualScreen
-     assumptions hold (pinned by tests/dpi_awareness_test.cpp). The
-     manifest applies at PROCESS LOAD — before any static init, window
-     creation, or geometry read — so GetWindowRect / GetSystemMetrics
-     return PHYSICAL pixels on >100% displays, restoring the
-     physical-pixel geometry contract (mouse landing, announce/crop
-     sizing, resize). dpiAware=true is the pre-Anniversary-Update
-     fallback; dpiAwareness=PerMonitorV2 is the operative declaration. -->
+     ONLY — declared as an rwh-host TARGET SOURCE in CMakeLists.txt
+     (CMake classifies .manifest sources as manifests and the Ninja
+     generator passes them to the vs_link_exe manifests list, which
+     merges them into the single embedded RT_MANIFEST resource) — NEVER
+     into a rwh_win32_* / rwh_core shared lib or shared header: the
+     test executables link those and must stay DPI-unaware so the
+     portable suite's fixed-box VirtualScreen assumptions hold (pinned
+     by tests/dpi_awareness_test.cpp). The manifest applies at PROCESS
+     LOAD — before any static init, window creation, or geometry read —
+     so GetWindowRect / GetSystemMetrics return PHYSICAL pixels on
+     >100% displays, restoring the physical-pixel geometry contract
+     (mouse landing, announce/crop sizing, resize). dpiAware=true is
+     the pre-Anniversary-Update fallback; dpiAwareness=PerMonitorV2 is
+     the operative declaration. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>

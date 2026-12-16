@@ -207,7 +207,7 @@ if(WIN32)
     app/window_emitter.cpp
     app/Win32PairingCodePipe.cpp
     app/resources/en-US.rc
-    app/resources/rwh-host.manifest.rc)
+    app/resources/rwh-host.manifest)
   # RW-H-014: production media pipeline — the real MF H.264 backend
   # (rwh_win32_video), WGC capture (rwh_win32_capture), window
   # discovery (rwh_win32_windows), and the PROTOCOL §9 media channel
@@ -218,32 +218,39 @@ if(WIN32)
     bcrypt shell32 user32)
   # DPI-AWARENESS FIX (host, D1b/D1d/D1h): embed the Per-Monitor v2
   # application manifest (app/resources/rwh-host.manifest) into the
-  # rwh-host EXECUTABLE ONLY, as an RT_MANIFEST resource (id 1, type 24)
-  # compiled from app/resources/rwh-host.manifest.rc — the proven
-  # .rc -> rc.exe -> .res -> link path en-US.rc already uses. The previous
-  # raw linker-manifest route (/MANIFEST:EMBED + /MANIFESTINPUT as link
-  # options) is NOT honored by CMake+Ninja+MSVC — the MSVC compile gate
-  # (2026-12-16) caught mt.exe c10100a7 (EMPTY manifest-input list) and
-  # the linked image carrying no RT_MANIFEST — so it is removed; the
-  # resource-only route needs no /MANIFEST link flag and the exe carries
-  # exactly one manifest. The manifest applies at PROCESS LOAD — before
-  # any static init, window creation, or geometry read — so
-  # GetWindowRect / GetSystemMetrics return PHYSICAL pixels on >100%
-  # displays, restoring the physical-pixel geometry contract the
-  # capture/input/resize paths already specify (the host was
-  # DPI-unaware: those returned virtualized LOGICAL values, breaking
-  # mouse landing / announce-crop sizing / resize — D1h). SCOPE
-  # CONSTRAINT (binding): the manifest + its .rc resource live on the
-  # rwh-host EXECUTABLE target ONLY — NEVER on a rwh_win32_* / rwh_core
-  # shared lib or shared header; the test executables link those and must
-  # stay DPI-unaware so the portable suite's fixed-box VirtualScreen
-  # assumptions hold (pinned by tests/dpi_awareness_test.cpp). app/resources
-  # is on the target's include path so rc.exe resolves the bare manifest
-  # reference: RC's documented search order for resource files is current
-  # directory -> /i -> INCLUDE, and CMake+Ninja run rc.exe with cwd = build
-  # root (the .rc's own directory is not in that order).
-  target_include_directories(rwh-host PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/app/resources)
+  # rwh-host EXECUTABLE ONLY by declaring the .manifest file itself as a
+  # TARGET SOURCE — the mechanism CMake 4.5.1 + Ninja + MSVC honors
+  # end-to-end. CMake classifies .manifest sources as manifests
+  # (SourceKindManifest) and the Ninja generator feeds them to the link
+  # wrapper as `cmake -E vs_link_exe ... --manifests <abs path> --`;
+  # vs_link_exe then seeds embed.manifest from it (mt.exe), compiles it
+  # (rc.exe -> manifest.res), links, and MERGES the linker-generated
+  # intermediate.manifest with the user manifest into ONE embedded
+  # RT_MANIFEST id-1 resource (RC pass 2 + FINAL LINK) — the exe carries
+  # exactly one manifest, the merged PerMonitorV2 one. This is CMake's
+  # own RunCMake-tested route (Tests/RunCMake/BuildDepends/
+  # C-Exe-Manifest.cmake: add_executable(main main.c test.manifest) +
+  # an MSVC binary-content check that the manifest is embedded). The
+  # manifest applies at PROCESS LOAD — before any static init, window
+  # creation, or geometry read — so GetWindowRect / GetSystemMetrics
+  # return PHYSICAL pixels on >100% displays, restoring the
+  # physical-pixel geometry contract the capture/input/resize paths
+  # already specify (the host was DPI-unaware: those returned
+  # virtualized LOGICAL values, breaking mouse landing / announce-crop
+  # sizing / resize — D1h). TWO EARLIER WIRINGS FAILED the MSVC compile
+  # gate and are regression-guarded by tests/dpi_awareness_test.cpp:
+  # (1) raw /MANIFEST:EMBED + /MANIFESTINPUT link options (8488ee5) —
+  # CMake does NOT parse link options into vs_link_exe's --manifests
+  # list -> mt.exe c10100a7 (empty input), no RT_MANIFEST in the image;
+  # (2) an RT_MANIFEST .rc resource (15a2f99) — a SECOND RT_MANIFEST
+  # id-1 resource on the link line, colliding with the manifest.res
+  # vs_link_exe itself generates and appends -> CVTRES CVT1100
+  # (duplicate resource) / LNK1123. SCOPE CONSTRAINT (binding): the
+  # manifest lives on the rwh-host EXECUTABLE target ONLY — NEVER on a
+  # rwh_win32_* / rwh_core shared lib or shared header; the test
+  # executables link those and must stay DPI-unaware so the portable
+  # suite's fixed-box VirtualScreen assumptions hold (pinned by
+  # tests/dpi_awareness_test.cpp).
 endif()
 
 enable_testing()
