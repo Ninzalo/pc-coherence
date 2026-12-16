@@ -422,11 +422,25 @@ class CaptureSessionManager : public IFrameConsumer {
                           const std::string& encoder,
                           const std::string& fallback_detail);
   // HI-BOX-CLOSE-FREEZE-PHASE3 (H-FOUND): forward the paced wrapper's
-  // full-recycle lifecycle marker (CountingSink -> app sink). No
-  // metrics: the recycle is a generation event (the stall/recovery
-  // accounting rides the existing channels — encoder_stalled /
-  // encoder_recovered / encoder_recycle_exhausted).
-  void noteEncoderRecycled(const std::string& window_id);
+  // full-recycle lifecycle marker (CountingSink -> app sink).
+  // P1 (delivery-layer gap-episode fix, D1a 2026-12-16): `trigger`
+  // attributes the recycle's cause (see IEncodedFrameConsumer::
+  // onEncoderRecycled) and drives the exhaustion-accounting fold —
+  // failure-class recycles ("meerror" / "other"; "gap_keyframe" /
+  // "stall" would be forensic) feed the SAME shared sliding window
+  // the watchdog's recycles ride (no parallel counter); the by-design
+  // envelope recycle ("recreate") keeps the logging but does NOT
+  // consume the budget.
+  void noteEncoderRecycled(const std::string& window_id,
+                           const std::string& trigger);
+  // P1 (delivery-layer gap-episode fix): pure forwards of the wrapper's
+  // gap-episode accounting + in-stream keyframe result emissions
+  // (CountingSink -> app sink; no metrics — the app layer logs
+  // capture.keyframe_requested / capture.keyframe_instream).
+  void noteKeyframeRequested(const std::string& window_id, uint64_t requests,
+                             uint64_t frame_seq);
+  void noteKeyframeInstream(const std::string& window_id,
+                            const std::string& result);
   uint64_t nowUs() const;
 };
 

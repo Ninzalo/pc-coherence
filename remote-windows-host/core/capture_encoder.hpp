@@ -130,21 +130,61 @@ class IEncodedFrameConsumer {
   virtual void onEncoderRecovered(const std::string& window_id) {}
   // HI-BOX-CLOSE-FREEZE-PHASE3 (H-FOUND): a FULL encoder recycle
   // completed (drain + EOS + fresh MFT generation — the paced
-  // wrapper's recycle() chokepoint, which covers EVERY recycle path:
-  // the manager's proactive stall recycle, the client keyframe request
-  // (requestKeyframe == recycle while data is in flight), and the
-  // backend's MEError re-establishment). Before this hook the ~20
-  // per-start "[h264-enc] selected=.../smoke ok" stderr pairs of the
-  // 2026-12-10 run had NO structured host.log counterpart (the
-  // adoption report is gated to once per session — the later batches
-  // re-adopt silently), so encoder churn could not be correlated with
-  // the transient delivery bursts from host.log alone. The app layer
-  // logs the INFO event capture.encoder_recycled (window identity +
-  // short tokens only — never payload or OS text). Fires once per
-  // recycle() call on the encoder worker thread (the sink-callback
-  // thread contract). A sink without a logging need ignores it
-  // (default no-op — the onEncoderRecovered pattern).
-  virtual void onEncoderRecycled(const std::string& window_id) {}
+  // wrapper's recycle() chokepoint, which covers EVERY recycle path).
+  // Before this hook the ~20 per-start "[h264-enc] selected=.../smoke ok"
+  // stderr pairs of the 2026-12-10 run had NO structured host.log
+  // counterpart (the adoption report is gated to once per session — the
+  // later batches re-adopt silently), so encoder churn could not be
+  // correlated with the transient delivery bursts from host.log alone.
+  // The app layer logs the INFO event capture.encoder_recycled
+  // (window identity + short tokens only — never payload or OS text).
+  // Fires once per recycle() call on the encoder worker thread (the
+  // sink-callback thread contract). A sink without a logging need
+  // ignores it (default no-op — the onEncoderRecovered pattern).
+  //
+  // P1 (delivery-layer gap-episode fix, D1a CONFIRMED 2026-12-16):
+  // `trigger` attributes the recycle's CAUSE so the exhaustion
+  // accounting and the log can tell the paths apart: "meerror" (the
+  // backend reported an MFT-level MEError — the instance was unusable;
+  // failure class), "other" (an MFT C++ exception unwound the
+  // encode/pump path — failure class), "recreate" (the async/hardware
+  // batch envelope re-establishing by design — NOT failure class; the
+  // only trigger that does NOT consume the exhaustion budget), and
+  // the FORENSIC values "gap_keyframe" / "stall" — which MUST NOT fire
+  // post-P1 (a gap-episode keyframe request resolves IN-STREAM now —
+  // see onKeyframeRequested; a stall recycle is accounted where it
+  // happens, in checkEncoderStall). Pre-P1 every recycle fired this
+  // hook unattributed and the gap-episode path recycled (the
+  // 2026-12-10 storm: ~25 full MFT recycles/min on a HEALTHY share).
+  virtual void onEncoderRecycled(const std::string& window_id,
+                                 const std::string& trigger) {}
+  // P1 (delivery-layer gap-episode fix): a keyframe request ARRIVED
+  // at the encoder with data in flight — the gap-episode entry point
+  // (the MediaServer gap hook routes here through the manager). The
+  // request resolves IN-STREAM (the wrapper delegates to the backend:
+  // ICodecAPI ForceKeyFrame preferred, COMMAND_FLUSH fallback —
+  // probe-verified 2026-12-16); it does NOT recycle. `requests` is
+  // the session-cumulative count of such arrivals (the coalesced-
+  // request counter the wrapper keeps); `frame_seq` is the wrapper's
+  // stream high-water mark (last assigned seq + 1 — the seq domain
+  // the MediaServer gap-drop judges; `last_sent` lives in the media
+  // layer and is not available at this seam). Structured
+  // observability only: the app layer logs capture.keyframe_requested
+  // (window identity + counts only — never payload or window
+  // contents). Default no-op (the onEncoderRecovered pattern).
+  virtual void onKeyframeRequested(const std::string& window_id,
+                                   uint64_t requests,
+                                   uint64_t frame_seq) {}
+  // P1: the in-stream keyframe REQUEST RESULT for that arrival — the
+  // mechanism the backend applied: "codecapi" (ICodecAPI::SetValue
+  // ForceKeyFrame — the P1 preferred path), "flush" (the COMMAND_FLUSH
+  // fallback), "fresh" (the stream was fresh — the first output is an
+  // IDR anyway, request skipped), "unavailable" (no mechanism
+  // applied), or "contained" (the wrapper contained an exception from
+  // the inner call — it NEVER falls back to recycle). The app layer
+  // logs capture.keyframe_instream. Default no-op.
+  virtual void onKeyframeInstream(const std::string& window_id,
+                                  const std::string& result) {}
 };
 
 // Portable video encoder seam — ONE INSTANCE PER CAPTURE SESSION

@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -370,6 +371,28 @@ class EncodedSink : public core::IEncodedFrameConsumer {
     std::lock_guard<std::mutex> lk(mu_);
     recovered_.push_back(window_id);
   }
+  // P1 (delivery-layer gap-episode fix): the recycle generation event
+  // now carries its TRIGGER (the wrapper's recycle() chokepoint tags
+  // every path: meerror / recreate / other post-P1; gap_keyframe /
+  // stall are forensic values that must NOT fire post-P1).
+  void onEncoderRecycled(const std::string& window_id,
+                         const std::string& trigger) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    recycled_.emplace_back(window_id, trigger);
+  }
+  // P1: the gap-episode accounting + in-stream keyframe result lines
+  // (the wrapper's emissions, forwarded through CountingSink -> the
+  // manager -> this app-side sink).
+  void onKeyframeRequested(const std::string& window_id, uint64_t requests,
+                           uint64_t frame_seq) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    keyframe_requested_.emplace_back(window_id, requests, frame_seq);
+  }
+  void onKeyframeInstream(const std::string& window_id,
+                          const std::string& result) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    keyframe_instream_.emplace_back(window_id, result);
+  }
   int countFor(const std::string& window_id) const {
     std::lock_guard<std::mutex> lk(mu_);
     int n = 0;
@@ -470,6 +493,51 @@ class EncodedSink : public core::IEncodedFrameConsumer {
     return false;
   }
 
+  // P1 (delivery-layer gap-episode fix) queries.
+  int recycledCount(const std::string& window_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    int n = 0;
+    for (const auto& [id, t] : recycled_)
+      if (id == window_id) n++;
+    return n;
+  }
+  // True when an onEncoderRecycled with EXACTLY this (window_id,
+  // trigger) was recorded (the trigger-field observability pin).
+  bool hasRecycledWithTrigger(const std::string& window_id,
+                              const std::string& trigger) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& [id, t] : recycled_)
+      if (id == window_id && t == trigger) return true;
+    return false;
+  }
+  int keyframeRequestedCount(const std::string& window_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    int n = 0;
+    for (const auto& e : keyframe_requested_)
+      if (std::get<0>(e) == window_id) n++;
+    return n;
+  }
+  // True when the (window_id, requests, frame_seq) gap-episode
+  // accounting tuple was recorded.
+  bool hasKeyframeRequested(const std::string& window_id, uint64_t requests,
+                            uint64_t frame_seq) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& e : keyframe_requested_)
+      if (std::get<0>(e) == window_id && std::get<1>(e) == requests &&
+          std::get<2>(e) == frame_seq)
+        return true;
+    return false;
+  }
+  // True when the (window_id, result) in-stream keyframe result tuple
+  // was recorded.
+  bool hasKeyframeInstream(const std::string& window_id,
+                           const std::string& result) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& [id, r] : keyframe_instream_)
+      if (id == window_id && r == result) return true;
+    return false;
+  }
+
  private:
   mutable std::mutex mu_;
   std::vector<core::EncodedFrame> frames_;
@@ -479,6 +547,10 @@ class EncodedSink : public core::IEncodedFrameConsumer {
   std::vector<std::pair<std::string, core::CaptureError>> autostart_results_;
   std::vector<std::tuple<std::string, std::string, std::string>> adopted_;
   std::vector<std::string> recovered_;
+  // P1 recorders.
+  std::vector<std::pair<std::string, std::string>> recycled_;
+  std::vector<std::tuple<std::string, uint64_t, uint64_t>> keyframe_requested_;
+  std::vector<std::pair<std::string, std::string>> keyframe_instream_;
 };
 
 // ---------------------------------------------------------------- helpers
@@ -505,6 +577,63 @@ bool waitFor(Pred pred, int timeout_ms = 5000) {
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
   return pred();
+}
+
+// ---------------------------------------------------------------------------
+// P1 (delivery-layer gap-episode fix, D1a CONFIRMED 2026-12-16) helpers:
+// source-shape pins for the Win32-only encoder seam. The production
+// encoder files (app/PacedMfH264Encoder.hpp, win32/video/h264_encoder_mf.cpp,
+// app/AppController.cpp) do NOT compile on macOS (house rule — AGENTS.md),
+// so the seam behavior cannot be executed portably. Per the P1 sub-plan
+// TDD escape hatch the discriminator is a SOURCE-SHAPE PIN: it reads the
+// production TEXT and asserts the dispatch shape. Pre-fix it fails RED for
+// the right reason (the wrapper's requestKeyframe recycles — the storm
+// trigger); the integrator's behavioral partial revert (the wrapper
+// returning to recycle(), keeping the new API surface) flips it RED again.
+// ---------------------------------------------------------------------------
+
+// Read a whole text file from the remote-windows-host tree root
+// (RWH_TEST_HOST_SRC_DIR, set in tests/CMakeLists.txt).
+std::string ReadHostSource(const std::string& rel_path) {
+  const std::string path = std::string(RWH_TEST_HOST_SRC_DIR) + "/" + rel_path;
+  std::ifstream f(path);
+  EXPECT_TRUE(f.good()) << "cannot open " << path;
+  if (!f.good()) return std::string();
+  return std::string((std::istreambuf_iterator<char>(f)),
+                     std::istreambuf_iterator<char>());
+}
+
+// Extract the body of the function whose definition starts with
+// `signature` (brace-matched). The pinned bodies carry no braces inside
+// comments or string literals (verified against both definitions at pin
+// time — keep it that way when editing them).
+std::string ExtractFunctionBody(const std::string& text,
+                                const std::string& signature) {
+  const size_t sig = text.find(signature);
+  if (sig == std::string::npos) return std::string();
+  const size_t open = text.find('{', sig);
+  if (open == std::string::npos) return std::string();
+  int depth = 0;
+  for (size_t i = open; i < text.size(); ++i) {
+    if (text[i] == '{') {
+      ++depth;
+    } else if (text[i] == '}') {
+      --depth;
+      if (depth == 0) return text.substr(open + 1, i - open - 1);
+    }
+  }
+  return std::string();
+}
+
+size_t CountOccurrences(const std::string& haystack,
+                        const std::string& needle) {
+  size_t n = 0;
+  size_t pos = haystack.find(needle);
+  while (pos != std::string::npos) {
+    ++n;
+    pos = haystack.find(needle, pos + needle.size());
+  }
+  return n;
 }
 
 // Full first-sight observation (mirrors tests/window_registry_test.cpp).
@@ -2533,28 +2662,32 @@ TEST(CapturePipeline, EncoderStallRecycleBoundEndsStream) {
   EXPECT_EQ(mgr.leakedSessionCount(), 0u);
 }
 
-// HI-BOX-HOST-MEM-LEAK (P0): KEYFRAME-DRIVEN recycles must ride the SAME
-// exhaustion bound as the watchdog's. Every recycle leaks one MFT COM set
-// under the bounded-leak model (stop() never releases a used MFT — the
-// 2026-12-01 caller-driven-release fault), so an unbounded recycle source
-// IS an unbounded leak. MEASURED 2026-12-10 (live sweep, host PID 8772):
-// a self-sustaining gap-episode loop (MediaServer push-loop keyframe hook
-// -> CaptureSessionManager::requestKeyframe -> worker -> full recycle ->
-// fresh generation -> the drop-obsolete slot re-arms the episode) recycled
-// ~25x/min FOREVER — each generation leaking ~93 MB + ~14 threads
-// (private commit 111 GB and climbing at 2.27 GB/min; delivered_fps
-// 46 -> 0.5; obsolete_drops ~30/s). The exhaustion accounting
-// (stall_recycles window / unrecovered streak) existed ONLY in
-// checkEncoderStall — the keyframe_pending path bypassed it entirely
-// (ZERO encoder_recycle_exhausted events across the whole sweep). This
-// test drives the EXACT production entry point (requestKeyframe — the
-// same call the media gap hook makes) repeatedly: the session must END
-// with encoder_recycle_exhausted after at most encoder_recycle_max
-// keyframe recycles instead of recycling forever. Pre-fix: requestKeyframe
-// is unbounded — the session stays Running and the bound never trips
-// (RED: the exhaustion wait times out). Post-fix: the sliding-window
-// bound trips -> exhaustEncoder -> Ended + bounded recycles (GREEN).
-TEST(CapturePipeline, KeyframeDrivenRecycleBoundEndsStream) {
+// P1 (delivery-layer gap-episode fix, D1a CONFIRMED 2026-12-16): a
+// delivery-layer seq-gap episode must resolve with ONE in-stream IDR
+// request — NOT a full MFT recycle generation, and NOT the exhaustion
+// budget. The 2026-12-10 live sweep (host PID 8772) measured the pre-P1
+// failure: the MediaServer gap hook -> requestKeyframe -> the wrapper's
+// recycle() storm (~25x/min; ~93 MB + ~14 threads per generation)
+// tripped the exhaustion bound and killed a HEALTHY share (all 26
+// encoded_error events encoder_recycle_exhausted; encode_failed=0 — the
+// encoder NEVER failed; the delivery layer's intentional drops were
+// misread as encoder discontinuities). LINEAGE: this test's predecessor
+// KeyframeDrivenRecycleBoundEndsStream (HI-BOX-HOST-MEM-LEAK P0) pinned
+// the OPPOSITE contract — that keyframe-driven RECYCLES ride the shared
+// exhaustion bound. P1 removes the recycles at the source (the wrapper
+// delegates IN-STREAM), so the keyframe path consumes NO budget; the
+// bound still applies to the recycles that remain (stall path:
+// EncoderStallRecycleBoundEndsStream /
+// EncoderStallSlowRecycleCadenceStillExhausts; failure-class wrapper
+// recycles: MeerrorRecycleEmissionsShareExhaustionBudget). Drives the
+// EXACT production entry point (requestKeyframe — the same call the gap
+// hook makes) PAST the old bound: the session must stay Running with
+// zero encoder_recycle_exhausted and EXACTLY one in-stream request per
+// drive at the encoder seam. RED pre-fix: the handler consumed the
+// budget and ended the session at/after drive 2 (the wait for the
+// in-stream request times out / the session is no longer Running).
+// GREEN post-fix.
+TEST(CapturePipeline, KeyframeRequestsResolveInStreamWithoutExhaustion) {
   FakeSource source;
   FakeEncoderFactory factory;
   EncodedSink sink;
@@ -2564,9 +2697,9 @@ TEST(CapturePipeline, KeyframeDrivenRecycleBoundEndsStream) {
   core::CaptureSessionManager mgr(source, factory, sink, config);
 
   core::WindowRecord rec;
-  rec.window_id = "kf-exhaust-1";
-  rec.hwnd = "0xSE";
-  rec.pid = 4245;
+  rec.window_id = "kf-instream-1";
+  rec.hwnd = "0xKI";
+  rec.pid = 4246;
   rec.width_px = 640;
   rec.height_px = 480;
   rec.dpi_scale_percent = 100;
@@ -2576,41 +2709,371 @@ TEST(CapturePipeline, KeyframeDrivenRecycleBoundEndsStream) {
   rec.app_session_id = "sess";
   ASSERT_EQ(mgr.shareWindow(rec), core::CaptureError::None);
   ASSERT_TRUE(waitFor([&] {
-    return mgr.stateOf("kf-exhaust-1") == core::CaptureSessionState::Running;
+    return mgr.stateOf("kf-instream-1") == core::CaptureSessionState::Running;
   }));
   // The encoder's requestKeyframe counter includes the START IDR request
-  // (the direct call at session start); the bound counts only the
-  // DEFERRED (keyframe_pending -> worker) recycles — measure against
-  // this baseline (same convention as EncoderStallRecycleBoundEndsStream).
-  const int base_requests = factory.current("kf-exhaust-1")->keyframe_requests.load();
+  // (the direct call at session start) — measure against this baseline
+  // (same convention as the predecessor bound tests).
+  const int base_requests =
+      factory.current("kf-instream-1")->keyframe_requests.load();
 
   // Drive the EXACT production entry point the media gap hook calls,
-  // spaced so the worker processes each request (the live loop's
-  // episode cadence: gap -> hook -> request -> recycle -> IDR -> gap).
-  const auto drive_deadline =
+  // PAST the old bound (5 > encoder_recycle_max=2). Each drive must
+  // resolve with EXACTLY ONE in-stream request at the encoder seam —
+  // waited per drive (deterministic; no coalescing ambiguity).
+  for (int i = 0; i < 5; ++i) {
+    const int before =
+        factory.current("kf-instream-1")->keyframe_requests.load();
+    ASSERT_TRUE(mgr.requestKeyframe("kf-instream-1"))
+        << "drive " << i
+        << ": the session must still be Running — pre-P1 the handler "
+           "consumed the exhaustion budget on keyframe drives and ended "
+           "the session (the 2026-12-10 gap-episode storm; D1a "
+           "CONFIRMED 2026-12-16)";
+    ASSERT_TRUE(waitFor([&] {
+      return factory.current("kf-instream-1")->keyframe_requests.load() >
+             before;
+    }, 2000))
+        << "drive " << i
+        << ": a delivery-layer gap episode must resolve with one "
+           "in-stream request at the encoder seam";
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_EQ(factory.current("kf-instream-1")->keyframe_requests.load(),
+              before + 1)
+        << "drive " << i
+        << ": exactly ONE in-stream request per drive — no recycle "
+           "generation, no duplication";
+  }
+  EXPECT_FALSE(sink.hasError("kf-instream-1", "encoder_recycle_exhausted"))
+      << "a gap-episode keyframe request must NOT consume the recycle "
+         "budget: the 2026-12-10 storm exhausted a HEALTHY share "
+         "(encoder_recycle_exhausted x26, encode_failed=0)";
+  EXPECT_EQ(mgr.stateOf("kf-instream-1"), core::CaptureSessionState::Running)
+      << "the session must survive the gap episodes (in-stream IDR)";
+  // The session is released normally (no leak of the entry).
+  EXPECT_EQ(mgr.unshareWindow("kf-instream-1"), core::CaptureError::None);
+  EXPECT_EQ(mgr.leakedSessionCount(), 0u);
+}
+
+// P1 discriminator (source-shape pin — the Win32 encoder seam does NOT
+// compile on macOS; see the helper block above): a gap-episode keyframe
+// request must resolve IN-STREAM — the wrapper delegates to the inner
+// backend's requestKeyframe (exactly one in-stream request at the
+// backend seam) and must NOT recycle (zero MFT generation replacements).
+// The backend must prefer ICodecAPI::SetValue(CODECAPI_AVEncVideoForce-
+// KeyFrame) — probe-verified on the live software MFT (probe_p1,
+// 2026-12-16, run_force_codecapi_session0.txt: S_OK, key consumed, IDR
+// on the NEXT input AU, no stream break) — with the existing FLUSH path
+// as fallback, and the probe-proven silent no-op attribute-store
+// SetUINT32 call must be GONE. RED pre-fix: the wrapper body contains
+// recycle(kRecycleDrainMs) (the storm trigger) and no in-stream
+// delegation; the backend body contains the attribute-store no-op and
+// no ICodecAPI path.
+TEST(CapturePipeline, P1KeyframeRequestResolvesInStreamNotRecycle) {
+  const std::string wrapper = ReadHostSource("app/PacedMfH264Encoder.hpp");
+  const std::string body = ExtractFunctionBody(
+      wrapper, "void PacedMfH264Encoder::requestKeyframe()");
+  ASSERT_FALSE(body.empty())
+      << "PacedMfH264Encoder::requestKeyframe body not found — the pin "
+         "must track the production definition";
+  // (a) ZERO recycles: the storm-trigger call must be GONE from the body.
+  EXPECT_EQ(CountOccurrences(body, "recycle(kRecycleDrainMs)"), 0u)
+      << "P1: a gap-episode keyframe request must NOT recycle (the "
+         "2026-12-10 storm: ~25 full MFT recycles/min, ~93 MB + ~14 "
+         "threads per generation -> encoder_recycle_exhausted on a "
+         "HEALTHY share; D1a CONFIRMED 2026-12-16)";
+  // (b) EXACTLY ONE in-stream request at the backend seam.
+  EXPECT_EQ(CountOccurrences(body, "inner_->requestKeyframe()"), 1u)
+      << "P1: the wrapper must delegate to the inner encoder's "
+         "in-stream requestKeyframe exactly once";
+
+  const std::string backend = ReadHostSource("win32/video/h264_encoder_mf.cpp");
+  const std::string backend_body = ExtractFunctionBody(
+      backend, "void MfH264Encoder::requestKeyframe()");
+  ASSERT_FALSE(backend_body.empty())
+      << "MfH264Encoder::requestKeyframe body not found — the pin must "
+         "track the production definition";
+  // Preferred mechanism: ICodecAPI::SetValue(ForceKeyFrame).
+  EXPECT_NE(backend_body.find("ICodecAPI"), std::string::npos)
+      << "P1: the backend must prefer ICodecAPI (probe-verified on the "
+         "live software MFT: S_OK + IDR on the next input AU)";
+  EXPECT_NE(backend_body.find("CODECAPI_AVEncVideoForceKeyFrame"),
+            std::string::npos)
+      << "P1: the backend must set CODECAPI_AVEncVideoForceKeyFrame";
+  // The probe-proven silent no-op must be GONE (the attribute-store
+  // path answers S_OK but the key is IGNORED —
+  // run_force_attr_session0.txt).
+  EXPECT_EQ(CountOccurrences(
+                backend_body,
+                "mft_attrs_->SetUINT32(CODECAPI_AVEncVideoForceKeyFrame"),
+            0u)
+      << "P1: the attribute-store SetUINT32(ForceKeyFrame) call is a "
+         "probe-proven silent no-op and must be removed";
+  // The stream_fresh_ skip is KEPT (the measured DX12 wedge guard).
+  EXPECT_NE(backend_body.find("stream_fresh_"), std::string::npos)
+      << "P1: the stream_fresh_ skip (the measured DX12 wedge guard) "
+         "must be kept";
+}
+
+// ---------------------------------------------------------------------------
+// P1 accounting fakes + tests (the MEError/encode_exception recycle path
+// and the gap-episode observability chain).
+// ---------------------------------------------------------------------------
+
+// P1 (delivery-layer gap-episode fix, D1a Q3) accounting fake: models the
+// paced wrapper's MEError/encode_exception recycle path — every accepted
+// feed emits ONE onEncoderRecycled(window, "meerror") through the sink
+// chain (CountingSink -> noteEncoderRecycled) and delivers NOTHING (the
+// stall shape). P1 folds that emission into the SAME shared exhaustion
+// window the watchdog's recycles ride (no parallel counter): after
+// encoder_recycle_max failure-class emissions inside the window, the
+// deferred-bound check ends the session (encoder_recycle_exhausted).
+// Pre-fold (pure forward — the P0-era state where the wrapper-internal
+// recycles were the residual UNCOUNTED generation source): the emissions
+// feed NOTHING — the session stays Running (RED: the exhaustion wait
+// times out). GREEN post-fold.
+class MeerrorRecyclingEncoder : public core::IVideoEncoder {
+ public:
+  MeerrorRecyclingEncoder(std::string id, core::IEncodedFrameConsumer& sink)
+      : id_(std::move(id)), sink_(sink) {}
+  bool start(uint32_t, uint32_t, uint32_t) override { return true; }
+  std::string lastStartDetail() const override { return std::string(); }
+  bool encodeFrame(const core::CapturedFrame&) override {
+    // The wrapper's recycle() chokepoint fires onEncoderRecycled after
+    // the generation is replaced — modeled here as one emission per
+    // accepted feed (the MEError storm shape: ~25/min on 2026-12-10).
+    sink_.onEncoderRecycled(id_, "meerror");
+    return true;  // feed accepted; NOTHING delivered (the stall shape)
+  }
+  void requestKeyframe() override {}
+  void stop() override { stopped_ = true; }
+  bool stopped() const { return stopped_; }
+
+ private:
+  std::string id_;
+  core::IEncodedFrameConsumer& sink_;
+  bool stopped_ = false;
+};
+
+class MeerrorRecyclingEncoderFactory : public core::IVideoEncoderFactory {
+ public:
+  std::unique_ptr<core::IVideoEncoder> create(
+      const std::string& window_id,
+      core::IEncodedFrameConsumer& sink) override {
+    return std::make_unique<MeerrorRecyclingEncoder>(window_id, sink);
+  }
+};
+
+// P1 observability fake: models the wrapper's gap-episode accounting
+// emissions — ONE onKeyframeRequested + ONE onKeyframeInstream on the
+// first feed (the in-stream resolution shape), then healthy keyframe
+// delivery. Pins the emission chain: encoder seam -> CountingSink ->
+// the manager's note forwards -> the app-side sink.
+class KeyframeEpisodeEncoder : public core::IVideoEncoder {
+ public:
+  KeyframeEpisodeEncoder(std::string id, core::IEncodedFrameConsumer& sink)
+      : id_(std::move(id)), sink_(sink) {}
+  bool start(uint32_t, uint32_t, uint32_t) override { return true; }
+  std::string lastStartDetail() const override { return std::string(); }
+  bool encodeFrame(const core::CapturedFrame& frame) override {
+    if (!episode_reported_) {
+      episode_reported_ = true;
+      sink_.onKeyframeRequested(id_, 1, 42);
+      sink_.onKeyframeInstream(id_, "codecapi");
+    }
+    core::EncodedFrame ef;
+    ef.window_id = id_;
+    ef.source_seq = frame.seq;
+    ef.frame_seq = 0;
+    ef.keyframe = true;
+    ef.payload = {0xAB};
+    sink_.onEncodedFrame(ef);
+    return true;
+  }
+  void requestKeyframe() override {}
+  void stop() override {}
+
+ private:
+  std::string id_;
+  core::IEncodedFrameConsumer& sink_;
+  bool episode_reported_ = false;
+};
+
+class KeyframeEpisodeEncoderFactory : public core::IVideoEncoderFactory {
+ public:
+  std::unique_ptr<core::IVideoEncoder> create(
+      const std::string& window_id,
+      core::IEncodedFrameConsumer& sink) override {
+    return std::make_unique<KeyframeEpisodeEncoder>(window_id, sink);
+  }
+};
+
+// P1 accounting test (D1a Q3): the wrapper-internal MEError/
+// encode_exception recycle path must ride the SAME exhaustion accounting
+// as the watchdog's recycles (the residual UNCOUNTED generation source —
+// the pre-P0 state let ~25 full MFT recycles/min leak unboundedly; the
+// P0 fold covered the DEFERRED keyframe path only). One feed = one
+// failure-class recycle emission; after encoder_recycle_max emissions in
+// the window the session must END (encoder_recycle_exhausted). RED
+// pre-fold: the emissions feed nothing (pure forward) — the session
+// stays Running and the exhaustion wait times out. GREEN post-fold.
+TEST(CapturePipeline, MeerrorRecycleEmissionsShareExhaustionBudget) {
+  FakeSource source;
+  MeerrorRecyclingEncoderFactory factory;
+  EncodedSink sink;
+  core::CaptureManagerConfig config;
+  config.encoder_recycle_max = 2;
+  config.encoder_recycle_window_ms = 5000;  // the drive loop fits inside
+  config.encoder_stall_watchdog_ms = 0;  // ISOLATE: the exhaustion must
+                                         // come from the chokepoint fold,
+                                         // not the watchdog (the stall
+                                         // tests cover the watchdog).
+  core::CaptureSessionManager mgr(source, factory, sink, config);
+
+  core::WindowRecord rec;
+  rec.window_id = "meerror-budget-1";
+  rec.hwnd = "0xME";
+  rec.pid = 4247;
+  rec.width_px = 640;
+  rec.height_px = 480;
+  rec.dpi_scale_percent = 100;
+  rec.minimized = false;
+  rec.visible = true;
+  rec.surface_kind = core::WindowSurfaceKind::IndependentTopLevel;
+  rec.app_session_id = "sess";
+  ASSERT_EQ(mgr.shareWindow(rec), core::CaptureError::None);
+  ASSERT_TRUE(waitFor([&] {
+    return mgr.stateOf("meerror-budget-1") == core::CaptureSessionState::Running;
+  }));
+
+  // Feed frames: each accepted feed emits ONE meerror recycle through
+  // the sink chain. The shared window fills after encoder_recycle_max
+  // (2) failure-class emissions -> the deferred-bound check ends the
+  // session (exhaustEncoder MUST NOT run inside the sink callback — it
+  // re-enters wrapper teardown — the worker checks the flag between
+  // feeds, the same seam as keyframe_pending).
+  uint64_t seq = 1;
+  const auto feed_deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
-  while (std::chrono::steady_clock::now() < drive_deadline &&
-         !sink.hasError("kf-exhaust-1", "encoder_recycle_exhausted")) {
-    mgr.requestKeyframe("kf-exhaust-1");
-    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  while (std::chrono::steady_clock::now() < feed_deadline &&
+         !sink.hasError("meerror-budget-1", "encoder_recycle_exhausted")) {
+    const uint64_t s = seq++;
+    source.emit(frame("meerror-budget-1", s, s * 1000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   ASSERT_TRUE(
       waitFor([&] {
-        return sink.hasError("kf-exhaust-1", "encoder_recycle_exhausted");
+        return sink.hasError("meerror-budget-1", "encoder_recycle_exhausted");
       }, 3000))
-      << "keyframe-driven recycles must ride the SAME exhaustion bound as "
-         "the watchdog's: after encoder_recycle_max recycles in the window "
-         "the session must END instead of leaking one MFT COM set per "
-         "recycle forever (HI-BOX-HOST-MEM-LEAK — measured ~25 recycles/min "
-         "= 2.27 GB/min on the 2026-12-10 live sweep)";
-  EXPECT_EQ(mgr.stateOf("kf-exhaust-1"), core::CaptureSessionState::Ended);
-  // BOUNDED: at most encoder_recycle_max (2) keyframe-driven recycles
-  // beyond the start IDR — the live storm did ~25/min FOREVER.
-  EXPECT_LE(factory.current("kf-exhaust-1")->keyframe_requests.load(),
-            base_requests + 2);
+      << "the MEError/encode_exception recycle path must ride the SAME "
+         "exhaustion accounting as the watchdog's (D1a Q3 — the residual "
+         "UNCOUNTED generation source): after encoder_recycle_max "
+         "failure-class recycles in the window the session must END "
+         "instead of recycling forever";
+  EXPECT_EQ(mgr.stateOf("meerror-budget-1"), core::CaptureSessionState::Ended);
+  // The emissions carried their trigger through the whole chain.
+  EXPECT_GE(sink.recycledCount("meerror-budget-1"), 2);
+  EXPECT_TRUE(sink.hasRecycledWithTrigger("meerror-budget-1", "meerror"));
   // The ended session is released normally (no leak of the entry).
-  EXPECT_EQ(mgr.unshareWindow("kf-exhaust-1"), core::CaptureError::None);
+  EXPECT_EQ(mgr.unshareWindow("meerror-budget-1"), core::CaptureError::None);
   EXPECT_EQ(mgr.leakedSessionCount(), 0u);
+}
+
+// P1 observability pin: the recycle generation event carries its TRIGGER
+// through the whole chain (encoder seam -> CountingSink ->
+// noteEncoderRecycled -> the app-side sink). The app layer logs the
+// trigger (capture.encoder_recycled trigger=...) — the attribution the
+// D1a re-aim asked for (encoder_recycled had NO cause field; the Q3
+// attribution gap). Behavioral half here (the manager seam); the
+// app-layer log line is pinned by P1EncoderRecycledLogCarriesTrigger
+// (source-shape — AppController.cpp is Win32-only).
+TEST(CapturePipeline, EncoderRecycledEventCarriesTriggerThroughChain) {
+  FakeSource source;
+  MeerrorRecyclingEncoderFactory factory;  // emits onEncoderRecycled("meerror")
+  EncodedSink sink;
+  core::CaptureManagerConfig config;
+  config.encoder_stall_watchdog_ms = 0;  // isolate: no watchdog interference
+  core::CaptureSessionManager mgr(source, factory, sink, config);
+
+  core::WindowRecord rec;
+  rec.window_id = "kf-trigger-1";
+  rec.hwnd = "0xKT";
+  rec.pid = 4248;
+  rec.width_px = 640;
+  rec.height_px = 480;
+  rec.dpi_scale_percent = 100;
+  rec.minimized = false;
+  rec.visible = true;
+  rec.surface_kind = core::WindowSurfaceKind::IndependentTopLevel;
+  rec.app_session_id = "sess";
+  ASSERT_EQ(mgr.shareWindow(rec), core::CaptureError::None);
+  ASSERT_TRUE(waitFor([&] {
+    return mgr.stateOf("kf-trigger-1") == core::CaptureSessionState::Running;
+  }));
+
+  // One feed -> ONE meerror emission through the chain.
+  source.emit(frame("kf-trigger-1", 1, 1000));
+  ASSERT_TRUE(waitFor([&] { return sink.recycledCount("kf-trigger-1") >= 1; }))
+      << "the recycle generation event must reach the app-side sink";
+  EXPECT_TRUE(sink.hasRecycledWithTrigger("kf-trigger-1", "meerror"))
+      << "the emission must carry its trigger (the observability pin)";
+  EXPECT_EQ(mgr.unshareWindow("kf-trigger-1"), core::CaptureError::None);
+}
+
+// P1 observability pin: the gap-episode accounting line + the in-stream
+// keyframe result line reach the app-side sink through the chain
+// (encoder seam -> CountingSink -> noteKeyframeRequested /
+// noteKeyframeInstream -> the app-side sink). The app layer logs
+// capture.keyframe_requested / capture.keyframe_instream.
+TEST(CapturePipeline, KeyframeEpisodeHooksReachTheAppSink) {
+  FakeSource source;
+  KeyframeEpisodeEncoderFactory factory;
+  EncodedSink sink;
+  core::CaptureManagerConfig config;
+  config.encoder_stall_watchdog_ms = 0;
+  core::CaptureSessionManager mgr(source, factory, sink, config);
+
+  core::WindowRecord rec;
+  rec.window_id = "kf-episode-1";
+  rec.hwnd = "0xKE";
+  rec.pid = 4249;
+  rec.width_px = 640;
+  rec.height_px = 480;
+  rec.dpi_scale_percent = 100;
+  rec.minimized = false;
+  rec.visible = true;
+  rec.surface_kind = core::WindowSurfaceKind::IndependentTopLevel;
+  rec.app_session_id = "sess";
+  ASSERT_EQ(mgr.shareWindow(rec), core::CaptureError::None);
+  ASSERT_TRUE(waitFor([&] {
+    return mgr.stateOf("kf-episode-1") == core::CaptureSessionState::Running;
+  }));
+
+  source.emit(frame("kf-episode-1", 1, 1000));
+  ASSERT_TRUE(
+      waitFor([&] { return sink.keyframeRequestedCount("kf-episode-1") >= 1; }))
+      << "the gap-episode accounting line must reach the app-side sink";
+  EXPECT_TRUE(sink.hasKeyframeRequested("kf-episode-1", 1, 42))
+      << "the accounting tuple (window, requests, frame_seq) must ride "
+         "the chain";
+  EXPECT_TRUE(sink.hasKeyframeInstream("kf-episode-1", "codecapi"))
+      << "the in-stream keyframe result line must reach the app-side sink";
+  EXPECT_EQ(mgr.unshareWindow("kf-episode-1"), core::CaptureError::None);
+}
+
+// P1 regression guard (value pin): the exhaustion budget defaults are
+// PINNED at 3 recycles / 60 s window (the production values — AppController
+// does not override them; the sub-plan forbids changing them). A drift
+// here silently changes the exhaustion semantics the whole P0/P1 chain
+// accounts against.
+TEST(CapturePipeline, EncoderRecycleBudgetDefaultsPinned) {
+  core::CaptureManagerConfig config;
+  EXPECT_EQ(3u, config.encoder_recycle_max)
+      << "P1 regression guard: encoder_recycle_max must stay pinned at 3 "
+         "(the sub-plan forbids changing the value)";
+  EXPECT_EQ(60000u, config.encoder_recycle_window_ms)
+      << "P1 regression guard: the recycle window must stay pinned at "
+         "60000 ms (3-in-60s)";
 }
 
 // HI-BOX-REVERT6-AND-LIVELOCK: the recycle bound must be REACHABLE at

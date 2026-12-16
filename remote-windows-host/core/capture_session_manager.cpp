@@ -91,6 +91,14 @@ struct CaptureSessionManager::Session {
   // leaks one MFT COM set regardless of trigger, so the leak-rate bound
   // must count all of them.
   std::vector<uint64_t> stall_recycles;
+  // P1 (delivery-layer gap-episode fix, D1a Q3): a failure-class recycle
+  // emission folded into the shared window above (the wrapper-internal
+  // MEError/encode_exception path — onEncoderRecycled with trigger
+  // meerror/other) sets this so the WORKER can run exhaustEncoder between
+  // feeds. The exhaust MUST NOT run inside the sink callback
+  // (noteEncoderRecycled fires from encodeFrame — it re-enters wrapper
+  // teardown). Set under impl_->mu, consumed by the worker.
+  std::atomic<bool> exhaust_encoder_deferred{false};
   // HI-BOX-REVERT6-AND-LIVELOCK: consecutive watchdog recycles that did
   // NOT restore delivery (the sliding window above is UNREACHABLE at the
   // production cadence — a ~30 s drainLocked per recycle makes 3
@@ -161,11 +169,23 @@ struct CountingSink : public IEncodedFrameConsumer {
     mgr.noteEncoderAdopted(window_id, encoder, fallback_detail);
   }
   // HI-BOX-CLOSE-FREEZE-PHASE3 (H-FOUND): forward the paced wrapper's
-  // full-recycle lifecycle marker to the app-layer sink (no metrics —
-  // the recycle is a generation event; the stall/recovery accounting
-  // rides the existing channels).
-  void onEncoderRecycled(const std::string& window_id) override {
-    mgr.noteEncoderRecycled(window_id);
+  // full-recycle lifecycle marker to the app-layer sink. P1: `trigger`
+  // rides along (the exhaustion-accounting fold lives in
+  // noteEncoderRecycled — the manager side).
+  void onEncoderRecycled(const std::string& window_id,
+                         const std::string& trigger) override {
+    mgr.noteEncoderRecycled(window_id, trigger);
+  }
+  // P1 (delivery-layer gap-episode fix): forward the wrapper's
+  // gap-episode accounting + in-stream keyframe result emissions
+  // (pure forwards — no metrics; the app layer logs them).
+  void onKeyframeRequested(const std::string& window_id, uint64_t requests,
+                           uint64_t frame_seq) override {
+    mgr.noteKeyframeRequested(window_id, requests, frame_seq);
+  }
+  void onKeyframeInstream(const std::string& window_id,
+                          const std::string& result) override {
+    mgr.noteKeyframeInstream(window_id, result);
   }
 };
 
@@ -839,59 +859,47 @@ CaptureError CaptureSessionManager::startSession(const WindowRecord& record,
               });
         }
         if (s->stop_worker.load() && s->gate.depth() == 0) break;
+        // P1 (delivery-layer gap-episode fix, D1a Q3): the wrapper-internal
+        // MEError/encode_exception recycle path is accounted by
+        // noteEncoderRecycled into the SAME shared sliding window the
+        // watchdog's recycles ride (no parallel counter). The exhaust
+        // runs HERE — between feeds on the worker — NOT inside the sink
+        // callback (it re-enters wrapper teardown; noteEncoderRecycled
+        // fires from encodeFrame on this very thread).
+        if (s->exhaust_encoder_deferred.exchange(false)) {
+          exhaustEncoder(*s);
+          break;
+        }
         // HI-BOX-ENCODE-CRASH-FIX (H3): a keyframe request deferred
         // from the resume path (registry-notify thread) runs HERE —
         // on the worker thread, the only thread that touches the
-        // encoder. requestKeyframe -> recycle mutates the encoder's
-        // inner state (drain + EOS + fresh MFT); calling it from the
-        // notify thread while this worker could still be draining
-        // pre-minimize frames was a data race (UAF/double-free class).
-        // Skipped while stopping (the session is ending;
-        // joinAndRelease stops the encoder right after the join).
+        // encoder (the in-stream request mutates the encoder's inner
+        // state; calling it from the notify thread while this worker
+        // could still be draining pre-minimize frames was a data race
+        // (UAF/double-free class)). Skipped while stopping (the session
+        // is ending; joinAndRelease stops the encoder right after the
+        // join).
         if (s->keyframe_pending.exchange(false) && !s->stop_worker.load()) {
           if (s->encoder) {
-            // HI-BOX-HOST-MEM-LEAK (P0): keyframe-driven recycles ride
-            // the SAME sliding-window exhaustion bound as the watchdog's.
-            // Every recycle leaks one MFT COM set under the bounded-leak
-            // model (stop() never releases a used MFT — the 2026-12-01
-            // caller-driven-release fault), so an UNBOUNDED recycle source
-            // IS an unbounded leak. Measured 2026-12-10 (live sweep, host
-            // PID 8772): a self-sustaining gap-episode loop (MediaServer
-            // push-loop keyframe hook -> requestKeyframe -> full recycle ->
-            // fresh generation -> the drop-obsolete slot re-arms the
-            // episode) recycled ~25x/min FOREVER, each generation leaking
-            // ~93 MB + ~14 threads (private commit 111 GB and climbing at
-            // 2.27 GB/min). The exhaustion accounting existed ONLY in
-            // checkEncoderStall — this path (the client/gap-driven entry
-            // point) bypassed it. Count toward the SHARED window (the
-            // leak-rate bound: every recycle leaks a COM set regardless of
-            // trigger); EXHAUST when the bound trips (exhaustEncoder — the
-            // established end-of-leak backstop, same as the watchdog).
-            // WORKER-THREAD ONLY (stall_recycles is worker-thread-local,
-            // same invariant as checkEncoderStall's accounting).
-            const uint64_t kf_now = monotonicUs();
-            const uint64_t kf_window_us = static_cast<uint64_t>(
-                                              impl_->config.encoder_recycle_window_ms) *
-                                          1000;
-            while (!s->stall_recycles.empty() &&
-                   kf_now - s->stall_recycles.front() > kf_window_us) {
-              s->stall_recycles.erase(s->stall_recycles.begin());
-            }
-            if (s->stall_recycles.size() >=
-                impl_->config.encoder_recycle_max) {
-              exhaustEncoder(*s);
-              break;
-            }
-            s->stall_recycles.push_back(kf_now);
+            // P1 (delivery-layer gap-episode fix, D1a CONFIRMED
+            // 2026-12-16): the keyframe request resolves IN-STREAM —
+            // the wrapper delegates to the backend (ICodecAPI
+            // ForceKeyFrame preferred, COMMAND_FLUSH fallback;
+            // probe-verified 2026-12-16 on the live software MFT). It
+            // does NOT recycle, so it does NOT ride the exhaustion
+            // budget: the P0 HI-BOX-HOST-MEM-LEAK fold bounded
+            // keyframe-driven RECYCLES (the self-sustaining gap-episode
+            // loop recycled ~25x/min, ~93 MB + ~14 threads per
+            // generation, 2026-12-10 live sweep host PID 8772); post-
+            // P1 there are no recycles on this path. The in-stream IDR
+            // CLOSES the gap (the next AU is an IDR with in-band
+            // SPS/PPS), so the drop-obsolete slot does not re-arm the
+            // episode — the loop terminates naturally. The stall
+            // accounting is NOT reset: an in-stream IDR keeps the same
+            // generation (no fresh MFT), and resetting would mask a
+            // real stall. WORKER-THREAD ONLY (the sole encoder thread,
+            // H3 invariant).
             s->encoder->requestKeyframe();
-            // HI-BOX-MFT-STALL-FIX (Part 2): requestKeyframe == full
-            // recycle (fresh encoder generation) — reset the watchdog
-            // feed/output accounting so the fresh generation gets its
-            // fair window from its first feed instead of being judged
-            // against the stale generation's state (see
-            // resetStallAccountingForRecycle). The EXHAUSTION accounting
-            // (stall_recycles, pushed above) is deliberately NOT reset.
-            resetStallAccountingForRecycle(*s);
           }
         }
         // HI-BOX-WEDGE-ENCODER-FIX (#3): mid-stream encoder-stall
@@ -1669,14 +1677,66 @@ void CaptureSessionManager::noteEncoderAdopted(
 }
 
 void CaptureSessionManager::noteEncoderRecycled(
-    const std::string& window_id) {
-  // HI-BOX-CLOSE-FREEZE-PHASE3 (H-FOUND): pure forward — the recycle
-  // is a generation event (no metrics; the stall/recovery accounting
-  // rides encoder_stalled / encoder_recovered /
-  // encoder_recycle_exhausted). Outside the lock like the sibling
+    const std::string& window_id, const std::string& trigger) {
+  // HI-BOX-CLOSE-FREEZE-PHASE3 (H-FOUND): forward — the recycle is a
+  // generation event (no metrics; the stall/recovery accounting rides
+  // encoder_stalled / encoder_recovered / encoder_recycle_exhausted).
+  // Outside the lock like the sibling notes (the app sink may log).
+  // Encoder-worker thread (the sink-callback thread contract).
+  //
+  // P1 (delivery-layer gap-episode fix, D1a Q3) exhaustion-accounting
+  // fold: the wrapper-internal recycle path (MEError re-establishment —
+  // trigger "meerror"; MFT C++ exception — "other") rides the SAME
+  // shared sliding window the watchdog's recycles ride — no parallel
+  // counter. The forensic "gap_keyframe" / "stall" values are counted
+  // too (a recycle tagged with either is a recycle — the pre-P1 shapes;
+  // post-P1 they must not fire). The by-design envelope recycle
+  // ("recreate" — the async/hardware batch envelope re-establishing
+  // after the startup grace) keeps the logging but does NOT consume the
+  // budget: it is not a failure class (the 2026-12-10 storm was
+  // failure-class recycles on a HEALTHY share). The exhaust itself is
+  // DEFERRED to the worker loop top (this runs INSIDE the sink callback
+  // — exhaustEncoder re-enters wrapper teardown).
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    auto it = impl_->sessions.find(window_id);
+    if (it != impl_->sessions.end()) {
+      Session& s = *it->second;
+      if (trigger == "meerror" || trigger == "other" ||
+          trigger == "gap_keyframe" || trigger == "stall") {
+        const uint64_t now = nowUs();
+        const uint64_t window_us = static_cast<uint64_t>(
+                                       impl_->config.encoder_recycle_window_ms) *
+                                   1000;
+        while (!s.stall_recycles.empty() &&
+               now - s.stall_recycles.front() > window_us)
+          s.stall_recycles.erase(s.stall_recycles.begin());
+        if (s.stall_recycles.size() >= impl_->config.encoder_recycle_max) {
+          s.exhaust_encoder_deferred.store(true);
+        } else {
+          s.stall_recycles.push_back(now);
+        }
+      }
+    }
+  }
+  impl_->encoded_sink.onEncoderRecycled(window_id, trigger);
+}
+
+void CaptureSessionManager::noteKeyframeRequested(
+    const std::string& window_id, uint64_t requests, uint64_t frame_seq) {
+  // P1 (delivery-layer gap-episode fix): pure forward — the gap-episode
+  // accounting line (no metrics). Outside the lock like the sibling
   // notes (the app sink may log). Encoder-worker thread (the sink-
   // callback thread contract).
-  impl_->encoded_sink.onEncoderRecycled(window_id);
+  impl_->encoded_sink.onKeyframeRequested(window_id, requests, frame_seq);
+}
+
+void CaptureSessionManager::noteKeyframeInstream(
+    const std::string& window_id, const std::string& result) {
+  // P1: pure forward — the in-stream keyframe result line (no metrics).
+  // Outside the lock like the sibling notes (the app sink may log).
+  // Encoder-worker thread (the sink-callback thread contract).
+  impl_->encoded_sink.onKeyframeInstream(window_id, result);
 }
 
 }  // namespace remotewindows::core

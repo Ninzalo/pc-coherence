@@ -74,6 +74,7 @@
 #include <d3d11.h>
 #include <d3d12.h>
 #include <codecapi.h>
+#include <icodecapi.h>
 
 #include <algorithm>
 #include <chrono>
@@ -2001,16 +2002,57 @@ bool MfH264Encoder::encodeFrame(const CapturedFrame& frame) {
 void MfH264Encoder::requestKeyframe() {
   if (!started_ || dead_ || !mft_) return;
   try {
-    // Best-effort codec-API property (codecapi.h): honored by MFTs that
-    // implement the Codec API; harmless otherwise.
-    if (mft_attrs_) {
-      mft_attrs_->SetUINT32(CODECAPI_AVEncVideoForceKeyFrame, 1);
-    }
+    // P1 (delivery-layer gap-episode fix, D1a CONFIRMED 2026-12-16):
+    // the gap-episode keyframe request resolves IN-STREAM — the next
+    // ProcessInput emits an IDR whose first AU carries in-band SPS+PPS.
+    // Probe-verified 2026-12-16 (probe_p1, run_force_codecapi_session0.txt,
+    // live software MFT mfh264enc.dll 10.0.26100.9818): the ICodecAPI
+    // SetValue below answers S_OK, the key is CONSUMED (readback 0), the
+    // IDR lands on the NEXT input AU with no stream break
+    // (fed=delivered=120, 0 hard errors) and the GOP re-anchors. The
+    // attribute-store SetUINT32 call the pre-P1 code made is a PROVEN
+    // SILENT NO-OP on this MFT (S_OK but the key is IGNORED —
+    // run_force_attr_session0.txt) and is REMOVED.
+    //
     // Fresh stream: the next output is already going to be an IDR with
-    // fresh in-band SPS/PPS — skip the flush. Measured 2026-11-28 (dev
-    // PC): an empty COMMAND_FLUSH right after START_OF_STREAM leaves
-    // the Microsoft AVC DX12 encoder producing no output at all.
-    if (stream_fresh_) return;
+    // fresh in-band SPS/PPS — skip the in-stream request. Measured
+    // 2026-11-28 (dev PC): an empty COMMAND_FLUSH right after
+    // START_OF_STREAM leaves the Microsoft AVC DX12 encoder producing
+    // no output at all. The result line reports the skip (unavailable —
+    // no mechanism applied; the IDR is coming anyway).
+    if (stream_fresh_) {
+      sink_.onKeyframeInstream(window_id_, "unavailable");
+      return;
+    }
+    // Preferred mechanism: ICodecAPI::SetValue(CODECAPI_AVEncVideoForce-
+    // KeyFrame, VT_UI4=1) — QI per call (the probe's proven sequence;
+    // no cached member: the codec API is a request-time concern and the
+    // MFT may be replaced by a re-establishment). Probe-proven one-shot,
+    // consumed-on-use semantics.
+    ICodecAPI* codec_api = nullptr;
+    const HRESULT hq = mft_->QueryInterface(IID_PPV_ARGS(&codec_api));
+    if (SUCCEEDED(hq) && codec_api) {
+      VARIANT v;
+      VariantInit(&v);
+      v.vt = VT_UI4;
+      v.ulVal = 1;
+      const HRESULT hr =
+          codec_api->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
+      VariantClear(&v);
+      codec_api->Release();
+      if (SUCCEEDED(hr)) {
+        sink_.onKeyframeInstream(window_id_, "codecapi");
+        return;
+      }
+      // SetValue failed (e.g. E_NOTIMPL) — fall through to the FLUSH
+      // fallback below.
+    } else if (codec_api) {
+      codec_api->Release();
+    }
+    // Fallback: the existing FLUSH path (probe-verified: the same
+    // IDR-on-next-input-AU result on the software MFT). Sync transform
+    // processes COMMAND_FLUSH inline; async follows the DrainComplete
+    // shape with the bounded wait.
     if (sync_mft_) {
       // HI-BOX-ENCODER-SYNC-FALLBACK: a sync transform processes
       // COMMAND_FLUSH inline — there is no DrainComplete EVENT to wait
@@ -2026,6 +2068,7 @@ void MfH264Encoder::requestKeyframe() {
       LeaveCriticalSection(&q_cs_);
       stream_fresh_ = true;
       last_output_ms_ = now_ms();  // restart the wedge timer
+      sink_.onKeyframeInstream(window_id_, "flush");
       return;
     }
     // Data in flight: MFT_MESSAGE_COMMAND_FLUSH (verified mftransform.h
@@ -2058,6 +2101,7 @@ void MfH264Encoder::requestKeyframe() {
       flush_pending_ = false;
       LeaveCriticalSection(&q_cs_);
     }
+    sink_.onKeyframeInstream(window_id_, "flush");
   } catch (...) {
     markMftAbort();
   }

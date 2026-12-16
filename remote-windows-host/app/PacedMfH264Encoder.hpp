@@ -201,6 +201,14 @@ class PacedMfH264Encoder final : public core::IVideoEncoder {
         return;
       owner.real_sink_.onEncoderAdopted(window_id, encoder, fallback_detail);
     }
+    // P1 (delivery-layer gap-episode fix): forward the inner backend's
+    // in-stream keyframe result line (codecapi / flush / unavailable)
+    // to the real sink. The gap-episode accounting line (onKeyframe-
+    // Requested) is emitted by the wrapper itself, not the backend.
+    void onKeyframeInstream(const std::string& window_id,
+                            const std::string& result) override {
+      owner.real_sink_.onKeyframeInstream(window_id, result);
+    }
   };
 
   // Create + start a fresh inner MFT at the current geometry. The
@@ -214,7 +222,8 @@ class PacedMfH264Encoder final : public core::IVideoEncoder {
   // Re-establish: fully drain the current session, EOS + release it
   // (the bounded wedge-leak), create + start a fresh MFT (fresh
   // IDR on its first output). Bounded; on failure `inner_` is null.
-  void recycle(uint32_t drain_timeout_ms);
+  void recycle(uint32_t drain_timeout_ms,
+               const std::string& trigger = "other");
 
   // Bounded drain before the EOS teardown (measured: the first frame
   // of a fresh stream takes several seconds; a full batch at the
@@ -246,6 +255,12 @@ class PacedMfH264Encoder final : public core::IVideoEncoder {
   // header). Atomic: written on the worker thread, read by
   // ensureInner (both threads documented above).
   std::atomic<uint32_t> next_frame_seq_{0};
+  // P1 (delivery-layer gap-episode fix): the session-cumulative count
+  // of gap-episode keyframe requests delegated IN-STREAM (the
+  // coalesced-request counter reported on the gap-episode accounting
+  // line). Written on the worker thread (requestKeyframe); atomic for
+  // the cross-thread read.
+  std::atomic<uint64_t> gap_keyframe_requests_{0};
   // HI-BOX-NO-VIDEO-FIX-V5: the adopted inner backend is the SYNC
   // (software) MFT -> CONTINUOUS FEED (one instance for the stream's
   // lifetime: feed -> pump the READY outputs -> next feed; no 8-frame
@@ -353,7 +368,8 @@ void PacedMfH264Encoder::drainLocked(uint32_t timeout_ms) {
   }
 }
 
-void PacedMfH264Encoder::recycle(uint32_t drain_timeout_ms) {
+void PacedMfH264Encoder::recycle(uint32_t drain_timeout_ms,
+                                 const std::string& trigger) {
   if (inner_) {
     // Measured probe7e clean-release sequence: all outputs consumed,
     // END_OF_STREAM, release. The release is the bounded wedge-leak
@@ -367,13 +383,21 @@ void PacedMfH264Encoder::recycle(uint32_t drain_timeout_ms) {
   if (width_ != 0 && height_ != 0) ensureInner();  // fresh MFT -> fresh IDR
   // HI-BOX-CLOSE-FREEZE-PHASE3 (H-FOUND): the lifecycle marker for the
   // recycle itself — ONE structured event per recycle() call, at the
-  // chokepoint every recycle path rides (manager proactive stall
-  // recycle / client keyframe request / backend MEError re-establish).
-  // Fires on the encoder worker thread (the sink-callback thread
-  // contract — same as onEncodedFrame/onEncoderError). Fires even when
-  // ensureInner() failed (the recycle DID happen — the old generation
-  // is gone; the failure rides the established error channel).
-  real_sink_.onEncoderRecycled(window_id_);
+  // chokepoint every recycle path rides. P1 (delivery-layer gap-episode
+  // fix, D1a 2026-12-16): the event now carries the recycle's TRIGGER
+  // so the exhaustion accounting and the log can tell the paths apart:
+  // "meerror" (the backend reported an MFT-level MEError — failure
+  // class; the manager folds it into the shared 3-in-60s exhaustion
+  // window), "recreate" (the async/hardware batch envelope
+  // re-establishing by design — NOT failure class; does NOT consume the
+  // budget), "other" (defensive catch-all). The gap-episode + stall
+  // keyframe paths resolve IN-STREAM now (requestKeyframe) and do NOT
+  // ride this chokepoint. Fires on the encoder worker thread (the
+  // sink-callback thread contract — same as onEncodedFrame/onEncoderError).
+  // Fires even when ensureInner() failed (the recycle DID happen — the
+  // old generation is gone; the failure rides the established error
+  // channel).
+  real_sink_.onEncoderRecycled(window_id_, trigger);
 }
 
 bool PacedMfH264Encoder::start(uint32_t width, uint32_t height,
@@ -422,8 +446,10 @@ bool PacedMfH264Encoder::encodeFrame(const core::CapturedFrame& frame) {
       if (!ensureInner()) return false;
     } else if (inner_->dead()) {
       // MEError: the instance is unusable; re-establish (fresh MFT ->
-      // fresh IDR) before the next input.
-      recycle(kRecycleDrainMs);
+      // fresh IDR) before the next input. P1: the recycle rides the
+      // chokepoint with the "meerror" trigger — the manager folds it
+      // into the shared exhaustion accounting (D1a Q3).
+      recycle(kRecycleDrainMs, "meerror");
       if (!inner_) return false;
     }
     if (continuous_) {
@@ -454,8 +480,11 @@ bool PacedMfH264Encoder::encodeFrame(const core::CapturedFrame& frame) {
       // The measured <=8-frame batch envelope: this MFT session is
       // spent. Re-establish BEFORE feeding the next input (EOS ->
       // fresh MFT -> IDR; the in-box MFT wedges on sustained
-      // interleaved input past the envelope).
-      recycle(kRecycleDrainMs);
+      // interleaved input past the envelope). P1: the recycle rides
+      // the chokepoint with the "recreate" trigger — by-design envelope
+      // re-establishment, NOT failure class (does NOT consume the
+      // exhaustion budget).
+      recycle(kRecycleDrainMs, "recreate");
       if (!inner_) return false;
     } else if (batch_count_ > delivered_this_session_.load()) {
       // In-flight outputs: keep the pipeline drained between feeds.
@@ -487,18 +516,33 @@ bool PacedMfH264Encoder::encodeFrame(const core::CapturedFrame& frame) {
 void PacedMfH264Encoder::requestKeyframe() {
   if (!started_ || !inner_) return;
   if (batch_count_ == 0) return;  // fresh stream: next output is an IDR
-  // Data in flight: re-establish instead of the measured-wedge
-  // mid-stream COMMAND_FLUSH (drain + EOS + fresh MFT -> the next
-  // output is a fresh stream-start IDR with in-band SPS/PPS).
+  // P1 (delivery-layer gap-episode fix, D1a CONFIRMED 2026-12-16):
+  // resolve the gap-episode keyframe request IN-STREAM — delegate to
+  // the inner backend's requestKeyframe (ICodecAPI ForceKeyFrame
+  // preferred, COMMAND_FLUSH fallback — probe-verified 2026-12-16 on
+  // the live software MFT). The pre-P1 code called recycle() here —
+  // a FULL MFT generation replacement — and the MediaServer gap-hook
+  // episode loop recycled ~25x/min (~93 MB + ~14 threads per
+  // generation) until the exhaustion bound killed a HEALTHY share
+  // (2026-12-10 live sweep, host PID 8772). NEVER fall back to
+  // recycle(): that re-introduces the storm under another name.
+  //
+  // Gap-episode accounting line (structured; window UUID + counts +
+  // seq high-water only — never payload or window contents). The
+  // count is the session-cumulative in-stream delegations (the
+  // manager coalesces arrivals into one keyframe_pending flag).
+  const uint64_t requests = ++gap_keyframe_requests_;
+  real_sink_.onKeyframeRequested(window_id_, requests,
+                                 next_frame_seq_.load());
   try {
-    recycle(kRecycleDrainMs);
+    inner_->requestKeyframe();
   } catch (...) {
-    if (inner_) {
-      inner_->stop();
-      inner_.reset();
-    }
-    batch_count_ = 0;
-    delivered_this_session_ = 0;
+    // Contain — a throw from the in-stream path is NOT a wedge signal;
+    // log it through the established sink seam and keep the session
+    // alive. Do NOT tear the inner down and do NOT recycle (the backend
+    // contains its own failures via markMftAbort; a dead instance is
+    // picked up by the MEError re-establish path on the next feed).
+    real_sink_.onKeyframeInstream(window_id_, "contained");
   }
 }
 

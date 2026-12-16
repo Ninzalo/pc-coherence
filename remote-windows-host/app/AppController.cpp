@@ -1351,9 +1351,11 @@ int AppController::runGui(const Options& opts) {
     // recovered closes the stall->recycle->recovery loop (the manager
     // fires it at most once per stall episode); capture.encoder_
     // recycled marks EVERY full recycle (the paced wrapper's
-    // chokepoint — manager proactive recycle / client keyframe request
-    // / backend MEError re-establishment). INFO; window identity +
-    // short tokens only — never payload or OS text (rule 9).
+    // chokepoint — P1 2026-12-16: the backend MEError re-establishment
+    // "meerror" and the async/hardware batch envelope "recreate"; the
+    // gap-episode + stall keyframe paths resolve IN-STREAM now and no
+    // longer ride this chokepoint). INFO; window identity + short
+    // tokens only — never payload or OS text (rule 9).
     void onEncoderRecovered(const std::string& window_id) override {
       if (log) {
         log->write(app::LogLevel::Info, "capture.encoder_recovered",
@@ -1361,12 +1363,40 @@ int AppController::runGui(const Options& opts) {
       }
       inner->onEncoderRecovered(window_id);
     }
-    void onEncoderRecycled(const std::string& window_id) override {
+    void onEncoderRecycled(const std::string& window_id,
+                           const std::string& trigger) override {
       if (log) {
+        // P1 (delivery-layer gap-episode fix, D1a 2026-12-16): the
+        // recycle generation event now carries its TRIGGER so host.log
+        // can attribute the churn (meerror / recreate / other post-P1;
+        // gap_keyframe / stall are forensic values that must NOT fire).
         log->write(app::LogLevel::Info, "capture.encoder_recycled",
-                   {{"window", window_id}});
+                   {{"window", window_id}, {"trigger", trigger}});
       }
-      inner->onEncoderRecycled(window_id);
+      inner->onEncoderRecycled(window_id, trigger);
+    }
+    // P1 (delivery-layer gap-episode fix, D1a 2026-12-16): the gap-
+    // episode accounting line + the in-stream keyframe result line
+    // (the paced wrapper's emissions, forwarded through the manager).
+    // INFO; window identity + counts / result tokens only — never
+    // payload or window contents (rule 9).
+    void onKeyframeRequested(const std::string& window_id, uint64_t requests,
+                             uint64_t frame_seq) override {
+      if (log) {
+        log->write(app::LogLevel::Info, "capture.keyframe_requested",
+                   {{"window", window_id},
+                    {"requests", std::to_string(requests)},
+                    {"frame_seq", std::to_string(frame_seq)}});
+      }
+      inner->onKeyframeRequested(window_id, requests, frame_seq);
+    }
+    void onKeyframeInstream(const std::string& window_id,
+                            const std::string& result) override {
+      if (log) {
+        log->write(app::LogLevel::Info, "capture.keyframe_instream",
+                   {{"window", window_id}, {"result", result}});
+      }
+      inner->onKeyframeInstream(window_id, result);
     }
   } resume_log_sink{&frame_store, &log};
   win32::WgcCaptureSource capture_source;

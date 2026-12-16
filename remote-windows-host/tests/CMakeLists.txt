@@ -291,6 +291,15 @@ endforeach()
 target_compile_definitions(tray_status_format_test PRIVATE
   RWH_TEST_RESOURCES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../app/resources")
 
+# P1 (delivery-layer gap-episode fix): capture_pipeline_test carries the
+# source-shape pins for the Win32-only encoder seam (app/PacedMfH264Encoder.hpp,
+# win32/video/h264_encoder_mf.cpp, app/AppController.cpp). Those files do NOT
+# compile on macOS (house rule — AGENTS.md), so the seam behavior cannot be
+# executed portably; the pins read the production TEXT (RWH_TEST_HOST_SRC_DIR
+# = the remote-windows-host tree root).
+target_compile_definitions(capture_pipeline_test PRIVATE
+  RWH_TEST_HOST_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/..")
+
 # --- portable media core tests (RW-H-007, PROTOCOL §9) --------------------
 set(RWH_MEDIA_TESTS
   media_framing_test
