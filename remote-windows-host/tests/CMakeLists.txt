@@ -202,7 +202,23 @@ set(RWH_TESTS
   # logic — run on any host; the Win32 enumeration/activation adapters
   # are compile-gated on the Windows runner (packaged_app_source_test).
   launch_gate_test
-  catalog_source_composite_test)
+  catalog_source_composite_test
+  # DPI-AWARENESS FIX (host, D1b/D1d/D1h): the source-shape pins for the
+  # Per-Monitor v2 application manifest embedded into the rwh-host
+  # EXECUTABLE (app/resources/rwh-host.manifest via /MANIFEST:EMBED +
+  # /MANIFESTINPUT in CMakeLists.txt) + the scope guard (the declaration
+  # must NOT leak into any rwh_win32_* / rwh_core shared lib or shared
+  # header — the test executables link those and must stay DPI-unaware so
+  # the portable suite's fixed-box VirtualScreen assumptions hold) + the
+  # no-change guard (input mapping math / VirtualScreen provider / frame
+  # pool sizing / encoder geometry / resize bounds untouched — the fix
+  # RESTORES the physical-pixel contract, it does not rewrite the math).
+  # Real DPI virtualization needs the >100%-DPI device, so the pins read
+  # the production TEXT (house pattern cf. the P1 pins in
+  # capture_pipeline_test.cpp). The Win32 manifest embed itself is NOT RUN
+  # on macOS by design (the Windows runner / MSVC compile gate is its
+  # gate).
+  dpi_awareness_test)
 
 # session_auth_test additionally compiles the portable app-layer session
 # state machine + logger (RW-H-004) so the full handler is testable on
@@ -298,6 +314,12 @@ target_compile_definitions(tray_status_format_test PRIVATE
 # executed portably; the pins read the production TEXT (RWH_TEST_HOST_SRC_DIR
 # = the remote-windows-host tree root).
 target_compile_definitions(capture_pipeline_test PRIVATE
+  RWH_TEST_HOST_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+# DPI-AWARENESS FIX (host): dpi_awareness_test reads the production TEXT
+# (CMakeLists.txt + app/resources/rwh-host.manifest) — point it at the
+# remote-windows-host tree root, same as capture_pipeline_test.
+target_compile_definitions(dpi_awareness_test PRIVATE
   RWH_TEST_HOST_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/..")
 
 # --- portable media core tests (RW-H-007, PROTOCOL §9) --------------------
