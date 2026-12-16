@@ -48,10 +48,12 @@ void InputRouter::mapPoint(const WindowRecord& rec, int32_t logical_x,
                            int32_t logical_y, const VirtualScreen& vs,
                            int32_t* norm_x, int32_t* norm_y) {
   // The client sends logical coordinates in the window's CLIENT space
-  // (the captured surface). The registry record carries the client-area
-  // origin in PHYSICAL screen pixels + the window's effective DPI:
+  // (the captured surface). The registry record carries the WINDOW-rect
+  // origin in screen pixels (PHYSICAL post-DPI-fix — Per-Monitor v2
+  // declared via app/resources/rwh-host.manifest) + the window's
+  // effective DPI:
   //   physical offset = logical * dpi / 100
-  //   screen point    = client origin + physical offset
+  //   screen point    = window origin + physical offset
   //   normalized      = (screen - virtual origin) * 65535 / (extent - 1)
   // Out-of-client-area coordinates are NOT clamped to the window (a
   // drag may leave it); only the SendInput absolute space is clamped.

@@ -73,7 +73,7 @@ class IFrameConsumer {
 struct CaptureSurfaceRequest {
   std::string window_id;   // durable remote identity (registry UUID)
   std::string hwnd;        // transient native handle (registry opaque token)
-  uint32_t width_px = 0;   // expected client-area size, physical pixels
+  uint32_t width_px = 0;   // expected window-rect size, physical pixels
   uint32_t height_px = 0;
   uint32_t dpi_scale_percent = 100;
   // HI-BOX-VIDEO-FIX (H-MEDIA): the PERIODIC FRAME-REQUEST CADENCE for

@@ -1159,11 +1159,17 @@ struct InitialGrabPixels {
 // wedge the shared escalation worker (the wedge class). Top-down 32bpp
 // DIB (negative biHeight) so the pixels are top-down BGRA — the SAME
 // layout the WGC frame handler produces (CapturedFrame::pixels, tight
-// w*h*4). Geometry = the request geometry (w x h): PrintWindow renders
-// the window's physical content 1:1 (the host is DPI-unaware), top-left
-// anchored, cropped to the DIB — the SAME crop the WGC delivery path
-// produces (pool max = request geometry), so the grabbed first frame is
-// geometrically consistent with the streamed frames. hwnd/w/h are read
+// w*h*4). Geometry = the request geometry (w x h) = the WINDOW rect,
+// PHYSICAL post-DPI-fix (the host declares Per-Monitor v2 awareness via
+// app/resources/rwh-host.manifest): PrintWindow renders the window's
+// physical content 1:1 into a physical-sized DIB — top-left anchored,
+// UNCROPPED — so the grabbed first frame stays geometrically consistent
+// with the streamed frames. (Pre-fix the host was DPI-unaware: the
+// request geometry was virtualized LOGICAL, the DIB logical-sized, and
+// the physical content cropped to the DIB — the Calculator-crop class.
+// The UNCROPPED/consistency claim is verified live in the batched PC
+// cycle — incl. mixed-awareness targets — not assumed here.) hwnd/w/h
+// are read
 // ONCE on the calling thread (the caller re-validated them under
 // impl_->mu).
 static void grabWindowContentDetached(HWND hwnd, uint32_t w, uint32_t h,

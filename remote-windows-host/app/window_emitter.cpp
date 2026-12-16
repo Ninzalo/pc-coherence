@@ -48,7 +48,9 @@ bool WindowSignalEmitter::buildAnnounce(const core::WindowRecord& record,
   wa.visible = record.visible;
   wa.z_order = record.z_order_rank;
   wa.title = record.title;
-  // Client-area geometry in physical pixels (the WGC capture surface).
+  // Window-rect geometry (the WGC capture surface — the streamed-geometry
+  // decision, core/stream_geometry.hpp) in physical pixels (true
+  // post-DPI-fix: Per-Monitor v2 declared via app/resources/rwh-host.manifest).
   wa.x = record.x;
   wa.y = record.y;
   wa.width_px = record.width_px;

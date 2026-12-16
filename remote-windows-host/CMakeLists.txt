@@ -215,6 +215,24 @@ if(WIN32)
     rwh_network rwh_media rwh_win32_catalog rwh_win32_capture
     rwh_win32_input rwh_win32_video rwh_win32_windows rwh_win32_power
     bcrypt shell32 user32)
+  # DPI-AWARENESS FIX (host, D1b/D1d/D1h): embed the Per-Monitor v2
+  # application manifest (app/resources/rwh-host.manifest) into the
+  # rwh-host EXECUTABLE ONLY. The manifest applies at PROCESS LOAD —
+  # before any static init, window creation, or geometry read — so
+  # GetWindowRect / GetSystemMetrics return PHYSICAL pixels on >100%
+  # displays, restoring the physical-pixel geometry contract the
+  # capture/input/resize paths already specify (the host was
+  # DPI-unaware: those returned virtualized LOGICAL values, breaking
+  # mouse landing / announce-crop sizing / resize — D1h). SCOPE
+  # CONSTRAINT (binding): these manifest options live on the rwh-host
+  # target ONLY — NEVER on a rwh_win32_* / rwh_core shared lib or shared
+  # header; the test executables link those and must stay DPI-unaware so
+  # the portable suite's fixed-box VirtualScreen assumptions hold (pinned
+  # by tests/dpi_awareness_test.cpp). /MANIFEST:EMBED embeds the merged
+  # manifest into the image; /MANIFESTINPUT feeds rwh-host.manifest.
+  target_link_options(rwh-host PRIVATE
+    "/MANIFEST:EMBED"
+    "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/app/resources/rwh-host.manifest")
 endif()
 
 enable_testing()
