@@ -56,6 +56,22 @@
 //     stuck packaged app is still refused within the bounded budget;
 //     and the CLASSIC retained-handle path is unchanged (regression
 //     guard)
+//   - FIX-P6-RESUME-ON-REFUSAL (2026-12-17): a degraded (suspended-
+//     like) PACKAGED close — the window survives the decision slice
+//     and the process never processes the posted WM_CLOSE (the P6
+//     probe's lifecycle-degraded repro) — must ATTEMPT a bounded
+//     resume (ONE activate on the registry-resolved session window,
+//     mechanism B: the existing IWindowControl::activate seam) plus a
+//     bounded second close attempt with the SAME un-inflated exit
+//     budgets; a genuinely stuck app still returns a bounded, HONEST
+//     close_refused (the resume must never turn a real refusal into
+//     a lie); a HEALTHY packaged close (exit observed on the first
+//     attempt) NEVER sees the resume step (budget protection — the
+//     probe measured ~3.9-4.5 s healthy packaged close latency
+//     against the ~4.3 s budget, headroom only ~0-500 ms); the
+//     resume never blind-posts to a window the registry no longer
+//     tracks (stale-token safety); and the handle-retained classic
+//     path is unchanged
 //   - after a successful close, the EXISTING app_status sweep reports
 //     state = closed for the session (the client's "app is gone"
 //     signal — no new signal is introduced)
@@ -145,8 +161,20 @@ class FakeWindowControl : public core::IWindowControl {
   };
   std::vector<Close> close_posts;
   core::WindowCloseOutcome close_outcome = core::WindowCloseOutcome::Closed;
+  // FIX-P6-RESUME-ON-REFUSAL: recorded activate calls (the resume
+  // step) + a configurable result. The production seam documents
+  // activate() as returning false on the foreground-lock limitation
+  // (Win32WindowControl setForeground: SetForegroundWindow ->
+  // AttachThreadInput escalation); the resume step treats the result
+  // as ADVISORY (one bounded attempt, no retry loop), so tests
+  // exercise both shapes.
+  std::vector<std::string> activates;
+  bool activate_result = true;
 
-  bool activate(const std::string&) override { return true; }
+  bool activate(const std::string& hwnd) override {
+    activates.push_back(hwnd);
+    return activate_result;
+  }
   bool minimize(const std::string&) override { return true; }
   bool restore(const std::string&) override { return true; }
   core::WindowCloseOutcome requestClose(const std::string& hwnd,
@@ -226,10 +254,28 @@ class PackagedBlindWaiter : public core::IProcessWaiter {
   uint32_t real_pid = 0;     // the REAL app process — exits at exit_at_ms
   uint32_t exit_at_ms = 0;   // virtual time at which real_pid exits
   uint64_t waited_ms = 0;    // cumulative virtual wait on real_pid
+  // FIX-P6-RESUME-ON-REFUSAL (optional, default OFF): model the
+  // session window being DESTROYED while the exit-wait runs — the
+  // FIRST waitExit call applies a registry Destroy event for
+  // `destroy_hwnd` (production: the registry processes the window's
+  // destruction). Stale-token safety test: after the window is gone,
+  // the resume step must NOT blind-post to the (possibly recycled)
+  // handle token — Windows reuses HWND values after destruction.
+  core::WindowRegistry* destroy_registry = nullptr;
+  std::string destroy_hwnd;
+  bool destroy_applied = false;
 
   core::ProcessExitWait waitExit(uint32_t pid, void* handle,
                                  uint32_t timeout_ms) override {
     waits.push_back({pid, handle, timeout_ms});
+    if (!destroy_applied && destroy_registry != nullptr &&
+        !destroy_hwnd.empty()) {
+      destroy_applied = true;
+      core::NativeWindowInfo di;
+      di.hwnd = destroy_hwnd;
+      di.pid = pid;
+      destroy_registry->applyEvent({core::WinEventKind::Destroy, di});
+    }
     if (handle != nullptr)
       return core::ProcessExitWait::Exited;  // classic: handle authoritative
     if (pid != real_pid)
@@ -1011,6 +1057,243 @@ TEST(AppCloseService, PackagedAppStuckRealProcessIsRefusedAfterBoundedBudget) {
   // The window-decision slice is unchanged (300 ms).
   ASSERT_EQ(h.control.close_posts.size(), 1u);
   EXPECT_EQ(h.control.close_posts[0].wait_ms, 300u);
+}
+
+// ------------------------- FIX-P6-RESUME-ON-REFUSAL (RED, 2026-12-17)
+
+// The P6 defect (Area 9 hard FAIL): close_app returns close_refused
+// for a suspended / lifecycle-degraded PACKAGED (UWP) app. D1c +
+// p6_probe established the refusing layer is CORRECT (an honest
+// bounded exit-wait — a degraded app simply does not process the
+// posted WM_CLOSE within the ~4.3 s budget); the defect is UPSTREAM:
+// the close path has NO resume/activate step, so a degraded app is
+// never given a chance to pump the close. Fix shape (ADOPTED):
+// resume-on-REFUSAL — a SECOND bounded attempt (ONE activate via the
+// existing IWindowControl::activate seam + bounded settle + re-post +
+// the SAME un-inflated exit-wait) fired ONLY after the first attempt
+// ends without an observed exit; NOT resume-first (the probe measured
+// healthy packaged closes at ~3.9-4.5 s against the ~4.3 s budget —
+// pre-close latency on every close would flip marginal-healthy
+// closes to refused). Trigger on QUERYABLE state: the packaged class
+// (structurally: NO retained process handle — App Model suspension is
+// NOT OS-queryable, p6_probe) + no observed exit. This test drives the
+// degraded shape (Refused decision + the process NEVER processes the
+// close — the probe's Phase B lifecycle-degraded repro) and asserts
+// the resume was attempted and the second attempt is bounded. On
+// CURRENT production (no resume step) this FAILS: no activate is
+// recorded and the close is posted only once.
+TEST(AppCloseService, PackagedRefusedCloseAttemptsResumeThenSecondBoundedClose) {
+  PackagedCloseHarness h;
+  // The degraded (suspended-like) packaged app: the UWP window
+  // survives the decision slice (Refused — the live shape) and the
+  // process NEVER processes the posted WM_CLOSE.
+  h.control.close_outcome = core::WindowCloseOutcome::Refused;
+  PackagedBlindWaiter waiter;
+  waiter.real_pid = PackagedCloseHarness::kRealPid;
+  waiter.exit_at_ms = UINT32_MAX;  // the degraded app never exits
+  core::AppCloseService svc(
+      &h.launch, &h.registry, &h.control, &h.probe, &waiter);
+  auto r = svc.handle(h.req(), /*paired=*/true);
+  // (1) The refusal stays HONEST: a genuinely stuck app is still
+  // refused — the resume step never turns a real refusal into a lie.
+  EXPECT_EQ(r.error_code, "close_refused");
+  EXPECT_FALSE(r.ok);
+  EXPECT_FALSE(r.safe_message.empty());
+  // (2) The resume WAS attempted: exactly ONE activate, on the
+  // session's registry-resolved MAIN window (never a wild handle,
+  // never an unrelated window). Pre-fix: NO activate at all.
+  ASSERT_EQ(h.control.activates.size(), 1u);
+  EXPECT_EQ(h.control.activates[0], PackagedCloseHarness::kMainHwnd);
+  // (3) The close was RE-POSTed to the SAME resolved window at the
+  // UNCHANGED 300 ms decision slice (budgets un-inflated).
+  ASSERT_EQ(h.control.close_posts.size(), 2u);
+  EXPECT_EQ(h.control.close_posts[1].hwnd, PackagedCloseHarness::kMainHwnd);
+  EXPECT_EQ(h.control.close_posts[1].wait_ms, 300u);
+  // (4) The second attempt is BOUNDED: first budget (<= 20 slices)
+  // + one settle slice + second budget (<= 20 slices), every slice
+  // <= 200 ms, total <= 8200 ms — every wait on the REAL app pid
+  // (packaged class: the window-owner pid, no retained handle).
+  ASSERT_GE(waiter.waits.size(), 21u);
+  EXPECT_LE(waiter.waits.size(), 41u);
+  uint64_t total_ms = 0;
+  for (const auto& w : waiter.waits) {
+    EXPECT_EQ(w.pid, PackagedCloseHarness::kRealPid);
+    EXPECT_TRUE(w.handle == nullptr);
+    EXPECT_LE(w.timeout_ms, 200u);
+    total_ms += w.timeout_ms;
+  }
+  EXPECT_LE(total_ms, 8200u);
+}
+
+// The payoff shape (and the honest-refusal counterpart): the degraded
+// app is resumed by the activate and processes the ALREADY-QUEUED
+// first WM_CLOSE (PostMessage succeeds even for a suspended app — the
+// message waits in the thread queue, p6_probe) and exits at 4100 ms
+// of cumulative virtual wait — JUST past the first 4000 ms budget.
+// Pre-fix: the first budget drains without an observed exit ->
+// close_refused (the defect: the app was never given a chance to
+// pump the close). Post-fix: the resume activate gives the app its
+// chance; the bounded settle slice (ONE poll interval, the existing
+// exit_poll_interval_ms — no new budget) observes the exit -> ok, and
+// the re-post is not needed. The resume path can therefore flip a
+// marginal refusal into a VERIFIED ok — never a false one (the exit
+// is observed through the same exit-wait seam).
+TEST(AppCloseService, PackagedResumeSettleObservesExitIsOk) {
+  PackagedCloseHarness h;
+  h.control.close_outcome = core::WindowCloseOutcome::Refused;
+  PackagedBlindWaiter waiter;
+  waiter.real_pid = PackagedCloseHarness::kRealPid;
+  waiter.exit_at_ms = 4100;  // exits just past the first budget
+  core::AppCloseService svc(
+      &h.launch, &h.registry, &h.control, &h.probe, &waiter);
+  auto r = svc.handle(h.req(), /*paired=*/true);
+  EXPECT_TRUE(r.ok);
+  EXPECT_TRUE(r.error_code.empty());
+  EXPECT_TRUE(r.safe_message.empty());
+  // The resume WAS attempted (one activate on the MAIN window)...
+  ASSERT_EQ(h.control.activates.size(), 1u);
+  EXPECT_EQ(h.control.activates[0], PackagedCloseHarness::kMainHwnd);
+  // ...and the settle observed the exit BEFORE any re-post: the close
+  // was posted exactly ONCE (no second WM_CLOSE needed).
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  // Accounting: 20 first-budget slices (4000 ms) + 1 settle slice
+  // (200 ms) = 21 calls; the exit observed at 4200 >= 4100.
+  ASSERT_EQ(waiter.waits.size(), 21u);
+  EXPECT_EQ(waiter.waited_ms, 4200u);
+}
+
+// The mechanism-B reliability caveat, pinned: SetForegroundWindow MAY
+// be foreground-locked from the host process (the P6 probe's harness
+// observed gle=1407 with the AttachThreadInput escalation failing —
+// UNPROVEN from the host's context; deferred to the P6 live gate).
+// The activate result is ADVISORY: ONE bounded attempt, NO retry
+// loop, and the bounded second attempt proceeds regardless. If the
+// app is still stuck after the resume attempt, the refusal stays
+// honest and bounded.
+TEST(AppCloseService, PackagedResumeActivateFailureStillRefusesHonestly) {
+  PackagedCloseHarness h;
+  h.control.close_outcome = core::WindowCloseOutcome::Refused;
+  h.control.activate_result = false;  // the foreground-lock shape
+  PackagedBlindWaiter waiter;
+  waiter.real_pid = PackagedCloseHarness::kRealPid;
+  waiter.exit_at_ms = UINT32_MAX;  // still stuck after the resume attempt
+  core::AppCloseService svc(
+      &h.launch, &h.registry, &h.control, &h.probe, &waiter);
+  auto r = svc.handle(h.req(), /*paired=*/true);
+  EXPECT_EQ(r.error_code, "close_refused");
+  EXPECT_FALSE(r.ok);
+  EXPECT_FALSE(r.safe_message.empty());
+  // The resume was attempted exactly once (no unbounded retry)...
+  ASSERT_EQ(h.control.activates.size(), 1u);
+  EXPECT_EQ(h.control.activates[0], PackagedCloseHarness::kMainHwnd);
+  // ...and the bounded second attempt ran anyway (re-post at the
+  // unchanged 300 ms slice + the same bounded exit-wait budgets).
+  ASSERT_EQ(h.control.close_posts.size(), 2u);
+  EXPECT_EQ(h.control.close_posts[1].wait_ms, 300u);
+  ASSERT_GE(waiter.waits.size(), 21u);
+  EXPECT_LE(waiter.waits.size(), 41u);
+  uint64_t total_ms = 0;
+  for (const auto& w : waiter.waits) {
+    EXPECT_LE(w.timeout_ms, 200u);
+    total_ms += w.timeout_ms;
+  }
+  EXPECT_LE(total_ms, 8200u);
+}
+
+// BUDGET PROTECTION (the probe's key constraint): a HEALTHY packaged
+// close — the process exits within the FIRST bounded attempt — NEVER
+// sees the resume step: no activate, no re-post, ONE bounded exit-
+// wait. (Passes pre-fix by construction — it guards the fix against
+// adding latency to the healthy path. The probe measured healthy
+// packaged closes at ~3.9-4.5 s against the ~4.3 s budget: a resume-
+// FIRST design would flip marginal-healthy closes to refused.)
+TEST(AppCloseService, HealthyPackagedCloseNeverTriggersResume) {
+  PackagedCloseHarness h;
+  h.control.close_outcome = core::WindowCloseOutcome::Refused;
+  PackagedBlindWaiter waiter;
+  waiter.real_pid = PackagedCloseHarness::kRealPid;
+  waiter.exit_at_ms = 2500;  // healthy: exits within the FIRST budget
+  core::AppCloseService svc(
+      &h.launch, &h.registry, &h.control, &h.probe, &waiter);
+  auto r = svc.handle(h.req(), /*paired=*/true);
+  EXPECT_TRUE(r.ok);
+  EXPECT_TRUE(r.error_code.empty());
+  EXPECT_TRUE(h.control.activates.empty());
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  EXPECT_EQ(h.control.close_posts[0].wait_ms, 300u);
+  ASSERT_EQ(waiter.waits.size(), 13u);  // 2500/200 -> 13 slices
+  EXPECT_EQ(waiter.waited_ms, 2600u);
+  EXPECT_LE(waiter.waited_ms, 4000u);
+}
+
+// STALE-TOKEN SAFETY (plan Forbidden: never blind-post to an
+// unrelated window): the window closed within the decision slice and
+// the registry processed its destruction while the exit-wait ran (the
+// waiter fakes the Destroy event on the first slice). The process
+// lingers. Once the registry no longer tracks the window, the resume
+// step must NOT activate/re-post to the stale (possibly RECYCLED —
+// Windows reuses HWND values after destruction) handle token. The
+// window actions are skipped; the second bounded exit-wait still runs
+// (process observation is window-independent — it still catches the
+// marginal-healthy late exit). Pre-fix this FAILS on the wait count
+// (no second attempt at all: 20 waits, not 41).
+TEST(AppCloseService, PackagedResumeSkipsWindowActionsWhenWindowGone) {
+  PackagedCloseHarness h;
+  h.control.close_outcome = core::WindowCloseOutcome::Closed;
+  PackagedBlindWaiter waiter;
+  waiter.real_pid = PackagedCloseHarness::kRealPid;
+  waiter.exit_at_ms = UINT32_MAX;  // the process never exits
+  waiter.destroy_registry = &h.registry;
+  waiter.destroy_hwnd = PackagedCloseHarness::kMainHwnd;
+  core::AppCloseService svc(
+      &h.launch, &h.registry, &h.control, &h.probe, &waiter);
+  auto r = svc.handle(h.req(), /*paired=*/true);
+  EXPECT_EQ(r.error_code, "close_refused");
+  EXPECT_FALSE(r.ok);
+  // No blind activate/re-post to the gone window...
+  EXPECT_TRUE(h.control.activates.empty());
+  ASSERT_EQ(h.control.close_posts.size(), 1u);  // no re-post
+  // ...but the bounded second attempt still ran: 20 first-budget
+  // slices + 1 settle + 20 second-budget slices, every slice <= 200
+  // ms, total <= 8200 ms, all on the REAL app pid.
+  ASSERT_EQ(waiter.waits.size(), 41u);
+  uint64_t total_ms = 0;
+  for (const auto& w : waiter.waits) {
+    EXPECT_EQ(w.pid, PackagedCloseHarness::kRealPid);
+    EXPECT_LE(w.timeout_ms, 200u);
+    total_ms += w.timeout_ms;
+  }
+  EXPECT_LE(total_ms, 8200u);
+}
+
+// CLASSIC PATH UNCHANGED (FIX_PLAN acceptance): a handle-retained
+// classic launch that is stuck NEVER sees the resume step — no
+// activate, exactly ONE close post, the SINGLE bounded exit-wait
+// budget on the retained handle. (Passes pre-fix by construction —
+// it guards the classic path against the fix regressing it.)
+TEST(AppCloseService, ClassicStuckCloseNeverTriggersResume) {
+  ClassicHandleHarness h;
+  h.control.close_outcome = core::WindowCloseOutcome::Refused;
+  FakeProcessWaiter stuck;  // records (pid, handle, timeout)
+  stuck.result = core::ProcessExitWait::StillRunning;  // never exits
+  core::AppCloseService svc(
+      &h.launch, &h.registry, &h.control, &h.probe, &stuck);
+  auto r = svc.handle(h.req(), /*paired=*/true);
+  EXPECT_EQ(r.error_code, "close_refused");
+  EXPECT_FALSE(r.ok);
+  EXPECT_TRUE(h.control.activates.empty());
+  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  EXPECT_EQ(h.control.close_posts[0].wait_ms, 300u);
+  // The SINGLE bounded exit-wait budget on the RETAINED handle.
+  ASSERT_FALSE(stuck.waits.empty());
+  EXPECT_LE(stuck.waits.size(), 20u);
+  uint64_t total_ms = 0;
+  for (const auto& w : stuck.waits) {
+    EXPECT_EQ(w.handle, &h.fake_handle_storage);
+    EXPECT_LE(w.timeout_ms, 200u);
+    total_ms += w.timeout_ms;
+  }
+  EXPECT_LE(total_ms, 4000u);
 }
 
 // CLASSIC regression guard (constraint i): the classic launch path
