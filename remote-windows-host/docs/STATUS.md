@@ -10,6 +10,135 @@
 > steps, and all operational knowledge: **`NO_VIDEO_HANDOFF.md`** (this
 > directory. Read it before touching the no-video path.
 
+## FIX-P4A-RESIZE-ACK-TRUTHFULNESS INTEGRATION merge record — FF-merged @ 6b85d3dfea7397bb6cb36b6244f3f16858d713a1 (base f4022a00b192e10ecd17caeb219837b01ba5df05; 2 additive commits — RED 559478f14fd21ec1b7836a249fb4e448adc3dfc8 + fix 6b85d3dfea7397bb6cb36b6244f3f16858d713a1; branch `fix/p4a-resize-ack-truthfulness` left on origin at 6b85d3d, NOT deleted per the DPI/P5 precedent); the resize ack was a TAUTOLOGICAL ECHO — `WindowResizeService::handle` reported the post-clamp REQUEST in actual_width_px/actual_height_px and never re-read the window (D1d secondary finding; the DPI fix explicitly reserved the ack echo as a SEPARATE packet — d1h_dpi_consumer_audit.md row 28 / D6). P4a (owner H-WINDOWS, Windows Host): the IWindowResizeControl seam gains a pure-virtual `queryAppliedSize(hwnd_key, out_w, out_h)`; after a successful resizeWindow the service RE-READS the actually-applied rect through the seam and reports THAT on the ack, with a documented fallback to the clamped request if the re-read fails (a successful resize is never turned into a reported failure; the re-announce remains the client's authoritative geometry source per RW-H-017); the Win32 adapter queryAppliedSize is a bare GetWindowRect re-read. Coordinate space is PHYSICAL px (post-DPI-fix) — the same space the wire request and the client's actual_* field live in — with NO DPI conversion introduced (a conversion would re-virtualize and re-break the DPI fix — documented as a hard prohibition in both the seam and the adapter), so the merged FIX-HOST-DPI-AWARENESS coordinate behavior is untouched; clamp math, the 64/38400 floor-ceiling, the SIZE-ONLY SWP flags, the protocol, and the client are all UNCHANGED.
+
+**Independent review verdict: CONFIRMED.** SCOPE EXACTLY 7 HOST FILES (+322/-20, `git diff f4022a0..6b85d3d --name-only`): core/resize_service.hpp (seam + documented ack-truthfulness contract), core/resize_service.cpp (the re-read orchestration + fallback), win32/windows/Win32WindowResize.hpp/.cpp (queryAppliedSize = bare GetWindowRect re-read; malformed-token short-circuit before any Win32 call), tests/resize_service_test.cpp (4 new P4a cases + the fake's applied-rect scripting), tests/win32_window_resize_smoke_test.cpp (queryAppliedSize malformed-token pins), tests/dpi_awareness_test.cpp (pin-(e) co-change). ZERO remote-windows-client files, ZERO protocol/ files, ZERO other-owner paths (ownership H-WINDOWS: core/resize_service + win32/windows + their tests). NO secrets (diff scan: every "token" hit is the hwnd-key/handle-token sense — never credentials), NO window titles or contents logged (no GetWindowText anywhere in the diff), NO en-US.rc / Localizable change (rule 3 intact — no new user-facing strings; the ack fields are wire numbers). HISTORY additive: f4022a00b192e10ecd17caeb219837b01ba5df05 verified ancestor of 6b85d3dfea7397bb6cb36b6244f3f16858d713a1 (`git merge-base --is-ancestor`); exactly 2 single-parent commits (559478f -> 6b85d3d), no merge commits, no rewrites/force-push. FIX vs D1d: the ack now reports the RE-READ applied rect, not the clamped-request echo; the failed-re-read fallback to the clamped request is documented in handle() and in the hpp contract; physical-px coordinate space with NO DPI conversion. The dpi_awareness_test pin-(e) co-change is a REQUIRED, justified update: the DPI fix deliberately pinned the OLD echo shape (`r.actual_width_px = w;` / `r.actual_height_px = h;` PRESENT) with a comment reserving the ack echo for a separate packet ("the ack echo stays a SEPARATE packet; pinning it here keeps it from being bundled into this fix silently") — P4a IS that packet; the updated pin now guards the post-P4a contract (re-read through the seam AFTER the platform resize; ack carries the re-read rect; the echo shape GONE) while the clamp-math pins (the two std::clamp lines) and the floor/ceiling pins (floor_min_width_px(64) / ceiling_max_width_px(38400)) are BYTE-IDENTICAL (verified: the extracted pin lines diff empty between f4022a0 and 6b85d3d). TESTS NON-VACUOUS: the 4 P4a cases exercise the REAL WindowResizeService::handle re-read + ack-construction logic and the REAL SessionAuth dispatch (the fake only supplies the applied-rect override / re-read failure — the service logic under test is real, not mocked); discrimination confirmed by the RED re-confirm below (each case fails when the orchestration is absent).
+
+**RED independently re-confirmed by the INTEGRATOR (house rule — not the implementer): METHOD = checkout of the RED commit 559478f14fd21ec1b7836a249fb4e448adc3dfc8 itself** (the task-sanctioned equivalent shortcut: 559478f already IS the pre-fix state — the seam + Win32 impl + all 4 tests exist there and only resize_service.cpp's re-read orchestration is absent; the dpi pin is still the old echo-shape version at 559478f, so it PASSES there; a resize_service.cpp-only partial revert at 6b85d3d would instead fail 5 tests — the 4 P4a cases PLUS the new pin-(e), which requires the re-read shape). At 559478f, clean tree: `cmake --build remote-windows-host/build -j` BUILD_RC=0 (a compile failure is NOT a RED — the suite COMPILES and RUNS), `ctest --test-dir remote-windows-host/build --output-on-failure`: **517/521 passed — EXACTLY the 4 P4a cases FAILED, for the right reason** (the ack echoes the clamped request — 800/600 and 1600/1200 instead of the applied 400/300 and 1500/1100; `applied_reads.size()` 0 vs 1 in every case — the re-read NEVER ran). Verbatim failing output:
+
+```
+Test project /Users/nnzlgg/pc-coherence/remote-windows-host/build
+    Start 245: ResizeService.AckReportsReReadAppliedRectWhenWindowKeepsItsSize
+1/4 Test #245: ResizeService.AckReportsReReadAppliedRectWhenWindowKeepsItsSize ......***Failed    0.00 sec
+Running main() from /Users/nnzlgg/pc-coherence/remote-windows-host/vendor/googletest/googletest/src/gtest_main.cc
+Note: Google Test filter = ResizeService.AckReportsReReadAppliedRectWhenWindowKeepsItsSize
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from ResizeService
+[ RUN      ] ResizeService.AckReportsReReadAppliedRectWhenWindowKeepsItsSize
+/Users/nnzlgg/pc-coherence/remote-windows-host/tests/resize_service_test.cpp:463: Failure
+Expected equality of these values:
+  r.actual_width_px
+    Which is: 800
+  400u
+    Which is: 400
+
+/Users/nnzlgg/pc-coherence/remote-windows-host/tests/resize_service_test.cpp:464: Failure
+Expected equality of these values:
+  r.actual_height_px
+    Which is: 600
+  300u
+    Which is: 300
+
+/Users/nnzlgg/pc-coherence/remote-windows-host/tests/resize_service_test.cpp:467: Failure
+Expected equality of these values:
+  h.control.applied_reads.size()
+    Which is: 0
+  1u
+    Which is: 1
+
+[  FAILED  ] ResizeService.AckReportsReReadAppliedRectWhenWindowKeepsItsSize (0 ms)
+[----------] 1 test from ResizeService (0 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (0 ms total)
+[  PASSED  ] 0 tests.
+[  FAILED  ] 1 test, listed below:
+[  FAILED  ] ResizeService.AckReportsReReadAppliedRectWhenWindowKeepsItsSize
+
+    Start 246: ResizeService.AckReportsReReadAppliedRectUnderClampAndPlatformSnap
+2/4 Test #246: ResizeService.AckReportsReReadAppliedRectUnderClampAndPlatformSnap ...***Failed    0.00 sec
+[ RUN      ] ResizeService.AckReportsReReadAppliedRectUnderClampAndPlatformSnap
+/Users/nnzlgg/pc-coherence/remote-windows-host/tests/resize_service_test.cpp:485: Failure
+Expected equality of these values:
+  r.actual_width_px
+    Which is: 1600
+  1500u
+    Which is: 1500
+
+/Users/nnzlgg/pc-coherence/remote-windows-host/tests/resize_service_test.cpp:486: Failure
+Expected equality of these values:
+  r.actual_height_px
+    Which is: 1200
+  1100u
+    Which is: 1100
+
+/Users/nnzlgg/pc-coherence/remote-windows-host/tests/resize_service_test.cpp:490: Failure
+Expected equality of these values:
+  h.control.applied_reads.size()
+    Which is: 0
+  1u
+    Which is: 1
+
+[  FAILED  ] ResizeService.AckReportsReReadAppliedRectUnderClampAndPlatformSnap (0 ms)
+
+    Start 247: ResizeService.AppliedRectReReadFailureFallsBackToClampedRequest
+3/4 Test #247: ResizeService.AppliedRectReReadFailureFallsBackToClampedRequest ......***Failed    0.00 sec
+[ RUN      ] ResizeService.AppliedRectReReadFailureFallsBackToClampedRequest
+/Users/nnzlgg/pc-coherence/remote-windows-host/tests/resize_service_test.cpp:508: Failure
+Expected equality of these values:
+  h.control.applied_reads.size()
+    Which is: 0
+  1u
+    Which is: 1
+
+[  FAILED  ] ResizeService.AppliedRectReReadFailureFallsBackToClampedRequest (0 ms)
+
+    Start 252: ResizeDispatch.PairedResizeAckReportsReReadAppliedRectNotEcho
+4/4 Test #252: ResizeDispatch.PairedResizeAckReportsReReadAppliedRectNotEcho ........***Failed    0.00 sec
+[ RUN      ] ResizeDispatch.PairedResizeAckReportsReReadAppliedRectNotEcho
+/Users/nnzlgg/pc-coherence/remote-windows-host/tests/resize_service_test.cpp:683: Failure
+Expected equality of these values:
+  r->actual_width_px
+    Which is: 800
+  400u
+    Which is: 400
+
+/Users/nnzlgg/pc-coherence/remote-windows-host/tests/resize_service_test.cpp:684: Failure
+Expected equality of these values:
+  r->actual_height_px
+    Which is: 600
+  300u
+    Which is: 300
+
+/Users/nnzlgg/pc-coherence/remote-windows-host/tests/resize_service_test.cpp:688: Failure
+Expected equality of these values:
+  h.control.applied_reads.size()
+    Which is: 0
+  1u
+    Which is: 1
+
+[  FAILED  ] ResizeDispatch.PairedResizeAckReportsReReadAppliedRectNotEcho (0 ms)
+
+0% tests passed, 4 tests failed out of 4
+
+The following tests FAILED:
+	245 - ResizeService.AckReportsReReadAppliedRectWhenWindowKeepsItsSize (Failed)
+	246 - ResizeService.AckReportsReReadAppliedRectUnderClampAndPlatformSnap (Failed)
+	247 - ResizeService.AppliedRectReReadFailureFallsBackToClampedRequest (Failed)
+	252 - ResizeDispatch.PairedResizeAckReportsReReadAppliedRectNotEcho (Failed)
+```
+
+Full-suite RED summary line (same run, all 521): `99% tests passed, 4 tests failed out of 521`. Elision note: every assertion-failure block (file:line + Expected equality + actual-vs-expected), every FAILED summary line, and the ctest failure list above are VERBATIM and complete; the elided lines are only per-test gtest banner/tear-down boilerplate (`[==========] Running...`, `[----------] Global test environment...`, `[ RUN ]` banners repeated per test, `1 FAILED TEST` counters). Restore: `git checkout 6b85d3d` + tree verified byte-identical (`git diff 6b85d3d` EMPTY, 0 bytes; `git status` clean apart from the untracked .hermes/ scratch dir) BEFORE the merge — the RED state was never committed.
+
+**GREEN at the merged head (clean tree, 6b85d3d):** `cmake --build remote-windows-host/build -j` BUILD_RC=0 + `ctest --test-dir remote-windows-host/build --output-on-failure`: **521/521 passed, 0 failed** (baseline at main f4022a0: 517/517; +4 P4a cases), total time 22.35 s. The 4 P4a cases PASS individually: ResizeService.AckReportsReReadAppliedRectWhenWindowKeepsItsSize, ResizeService.AckReportsReReadAppliedRectUnderClampAndPlatformSnap, ResizeService.AppliedRectReReadFailureFallsBackToClampedRequest, ResizeDispatch.PairedResizeAckReportsReReadAppliedRectNotEcho — and the updated guard DpiAwareness.ProtectedGeometryContractsUnchanged PASSES (clamp-math + floor/ceiling pins + the new re-read/echo-gone/seam pins).
+
+**MSVC compile gate: PASS (prerequisite — NOT re-run by the integrator; referenced from deleg_0160fc4e):** fresh full MSVC build of 6b85d3d on the PC (configure_rc=0, build_rc=0, 248/248 steps, 0 errors); a full-repo survey found EXACTLY TWO IWindowResizeControl implementations (Win32WindowResize + the test fake FakeResizeControl — re-verified Mac-side at 6b85d3d: git grep returns exactly those two class declarations) and BOTH define queryAppliedSize, so the zero-error build proves none was missed; PC suite 587 tests = 581 Passed + 6 Skipped (documented session-0 WGC-consent-gated) + 0 Failed; all resize tests + all 3 DPI pins pass; the live host was undisturbed (fingerprint pre==post); scratch cleaned.
+
+**Merge:** `git checkout main` (main == origin/main == f4022a0, clean) -> `git merge --ff-only fix/p4a-resize-ack-truthfulness` — clean FAST-FORWARD, NO merge commit (main advanced f4022a0 -> 6b85d3d) -> `git push origin main` (f4022a0..6b85d3d) -> origin/main re-verified at 6b85d3dfea7397bb6cb36b6244f3f16858d713a1 after `git fetch origin --prune`; branch `fix/p4a-resize-ack-truthfulness` left on origin at 6b85d3d, NOT deleted. This record commit touches ONLY remote-windows-host/docs/STATUS.md.
+
+**NOT RUN (honest — never reported as passed):** on-device resize acceptance at 150% scaling (a deliberately-different-size resize must change the host window's physical rect and the ack must match the actually-applied rect — the D1d FIX SHAPE verification target; needs a live 150% display) — deferred to the batched PC/E2E cycle; real-window behavior (WM_WINDOWPOSCHANGING veto / platform constraint snap on a REAL window; the GetWindowRect physical re-read under PerMonitorV2) — NOT RUN (the portable suite's fake seam scripts the override; the Win32 smoke test only exercises malformed-token short-circuits, never a live window — by design); PC deploy — NOT RUN (the batched PC cycle owns deployment); Win32/host CMake targets on macOS — NOT RUN (they do not compile on macOS; recorded as NOT RUN per AGENTS.md); the GUI was not run; the Windows PC was not touched (Mac-side only).
+
 ## FIX-HOST-DPI-AWARENESS INTEGRATION merge record — FF-merged @ 5046d91870258c054955e894af9be798c11f3778 (base 8b8f491ec7d0e983936314a1b8fa200be3b4c824; 4 commits on top of base — e584dc7 RED test, 8488ee5 wiring attempt 1 (raw /MANIFESTINPUT target_link_options — MSVC gate FAIL #1), 15a2f99 wiring attempt 2 (RT_MANIFEST .rc resource — MSVC gate FAIL #2), 5046d91 WORKING wiring; the two intermediate gate-FAIL commits are DELIBERATELY retained in history per the no-rewrite/no-force-push house rule — this record explains the arc; branch `fix/host-dpi-awareness` left on origin for the record, not deleted); the fix embeds a Per-Monitor v2 DPI application manifest into the Windows Host executable (rwh-host.exe) ONLY, restoring the physical-pixel geometry contract — the shared root cause behind mouse landing ~1.5x off (D1b), Notepad/Calculator announce/crop sizing (P3a), and resize no-op (D1d); D1h audit (d1h_dpi_consumer_audit.md): NO product consumer FUNCTIONALLY BREAKS under PerMonitorV2 — all four flows (capture/input/resize/PrintWindow) IMPROVE; the declaration is scoped to the rwh-host EXECUTABLE only — NEVER a rwh_win32_*/rwh_core shared lib or shared header (the test executables link those and must stay DPI-unaware so the portable suite's fixed-box VirtualScreen assumptions hold); WORKING MECHANISM (5046d91): app/resources/rwh-host.manifest declared as a SOURCE of the rwh-host add_executable target (CMakeLists.txt:210) — CMake classifies .manifest sources as SourceKindManifest, the Ninja generator feeds them to `cmake -E vs_link_exe --manifests <abs path>`, vs_link_exe seeds embed.manifest from the user manifest (mt.exe), compiles it (rc.exe -> manifest.res, a single RT_MANIFEST id-1 resource), links, and MERGES the linker-generated default asInvoker trustInfo with the user manifest into ONE embedded manifest — CMake's own RunCMake-tested route (Tests/RunCMake/BuildDepends/C-Exe-Manifest.cmake); the old rwh-host.manifest.rc (15a2f99) is DELETED at this head; en-US.rc untouched (STRINGTABLE-only; the tray test reads it as text)
 
 **Independent review verdict: CONFIRMED.** SCOPE EXACTLY 8 FILES (+466/-12, `git diff 8b8f491..5046d91`): CMakeLists.txt (rwh-host target block: +1 manifest SOURCES line + explanatory comment — the only change), app/resources/rwh-host.manifest (NEW), tests/CMakeLists.txt (registration + comment), tests/dpi_awareness_test.cpp (NEW, 3 pins), + 4 comment-only co-changes (core/capture_source.hpp, core/input_router.cpp, app/window_emitter.cpp, win32/capture/WgcCaptureSource.cpp). input_router.cpp MATH BYTE-IDENTICAL — the whole-branch diff over it is comment lines only (empty non-comment diff). protocol byte-identical: `git diff 8b8f491..5046d91 -- remote-windows-host/protocol/` EMPTY (0 bytes). en-US.rc byte-identical (empty diff). NO secrets (diff + commit-message scans clean), NO window-title/user-facing-text changes (no Localizable touch — rule 3 intact), NO history rewrite (8b8f491 verified ancestor of 5046d91; the branch is exactly 4 additive commits; no force-push), no harness/scratch leakage (the throwaway revert was restored byte-identical before any commit; this record commit touches ONLY docs/STATUS.md). Manifest scoping: the ONLY references to rwh-host.manifest in CMakeLists.txt are the add_executable(rwh-host ...) SOURCES entry (line 210) + a comment (line 220) — no shared lib/header carries the declaration (runtime-pinned by tests/dpi_awareness_test.cpp Test 2). Tests NON-VACUOUS: the discriminator anchors on the actual add_executable(rwh-host ...) call body (rejecting the ".rc" filename prefix substring trap of the rejected rwh-host.manifest.rc); the scope guard carries a non-vacuity threshold (scanned > 50 shared sources); the no-change guard pins the real math tokens (logicalToPhysical / toSendInputAbsolute / mapPoint / VirtualScreen provider / frame-pool sizing / encoder geometry / resize bounds + clamp / P4a ack-echo kept a SEPARATE packet)
