@@ -103,6 +103,26 @@ class IWindowResizeControl {
   // token or a failed platform call.
   virtual bool resizeWindow(const std::string& hwnd_key, uint32_t width_px,
                             uint32_t height_px) = 0;
+
+  // P4a (D1d secondary finding — ACK TRUTHFULNESS): re-read the
+  // window's ACTUALLY-APPLIED size AFTER a resizeWindow call and
+  // report it in PHYSICAL pixels — the same space the wire request
+  // lives in post-DPI-fix and the space the resize_ack's
+  // actual_width_px / actual_height_px fields carry (the Win32
+  // adapter reads GetWindowRect, which is physical under the
+  // Per-Monitor v2 manifest; NO conversion may be introduced here —
+  // that would re-break the DPI fix). The service reports THIS rect
+  // on the ack instead of echoing the clamped request, so a
+  // WM_WINDOWPOSCHANGING veto or a platform constraint snap is
+  // honestly reported: the window's own state is the source of truth
+  // (the same principle the registry geometry observation follows,
+  // RW-H-017). Returns false for a malformed token or a failed
+  // platform query (outputs untouched — the service then falls back
+  // to the clamped request, documented in handle()). Must be
+  // thread-safe like the rest of the seam.
+  virtual bool queryAppliedSize(const std::string& hwnd_key,
+                                uint32_t& out_width_px,
+                                uint32_t& out_height_px) = 0;
 };
 
 // The window-resize service (the host half of FR-04). Stateless and

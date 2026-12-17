@@ -122,4 +122,32 @@ bool Win32WindowResize::resizeWindow(const std::string& hwnd_key,
                       pos.flags) != FALSE;
 }
 
+bool Win32WindowResize::queryAppliedSize(const std::string& hwnd_key,
+                                         uint32_t& out_width_px,
+                                         uint32_t& out_height_px) {
+  HWND target = HwndFromKey(hwnd_key);
+  if (!target) return false;  // malformed token: no wild handle, ever
+
+  // P4a (D1d secondary finding — ack truthfulness): the rect the
+  // window ACTUALLY has, re-read after SetWindowPos. Under the
+  // Per-Monitor v2 manifest (FIX-HOST-DPI-AWARENESS) GetWindowRect
+  // returns PHYSICAL pixels — the same space SetWindowPos applied
+  // and the same space the resize_ack's actual_* fields carry. NO
+  // DPI conversion is introduced here (that would re-virtualize the
+  // coordinates and re-break the DPI fix). A window that kept its
+  // size (a WM_WINDOWPOSCHANGING veto — see resizeWindow) reads back
+  // its OWN size: the honest answer the portable service reports on
+  // the ack instead of the clamped-request echo (the registry's
+  // geometry observation remains the source of truth the clients
+  // follow for the re-announce, RW-H-017).
+  RECT rc{};
+  if (!GetWindowRect(target, &rc)) return false;
+  const int width = rc.right - rc.left;
+  const int height = rc.bottom - rc.top;
+  if (width <= 0 || height <= 0) return false;  // defensive: never 0
+  out_width_px = static_cast<uint32_t>(width);
+  out_height_px = static_cast<uint32_t>(height);
+  return true;
+}
+
 }  // namespace remotewindows::win32

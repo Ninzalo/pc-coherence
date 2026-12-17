@@ -97,4 +97,21 @@ TEST(Win32WindowResizeSmoke, MalformedTokensFailBeforeAnyWin32Call) {
   EXPECT_FALSE(c.resizeWindow("0x1A2Bjunk", 800, 600));
   EXPECT_FALSE(c.resizeWindow("0x-1", 800, 600));
   EXPECT_FALSE(c.resizeWindow("0x+1", 800, 600));
+
+  // queryAppliedSize (P4a applied-rect re-read, GetWindowRect
+  // surface): malformed -> false, outputs untouched, no Win32 window
+  // API invoked. (A valid token would read a REAL window's rect —
+  // never done from the test suite.)
+  uint32_t applied_w = 7;
+  uint32_t applied_h = 9;
+  EXPECT_FALSE(c.queryAppliedSize("", applied_w, applied_h));
+  EXPECT_FALSE(c.queryAppliedSize("nothex", applied_w, applied_h));
+  EXPECT_FALSE(c.queryAppliedSize("0x", applied_w, applied_h));
+  EXPECT_FALSE(c.queryAppliedSize("0xZZ", applied_w, applied_h));
+  EXPECT_FALSE(c.queryAppliedSize("1A2B", applied_w, applied_h));        // missing "0x"
+  EXPECT_FALSE(c.queryAppliedSize("0x1A2Bjunk", applied_w, applied_h));  // trailing garbage
+  EXPECT_FALSE(c.queryAppliedSize("0x-1", applied_w, applied_h));        // signed
+  EXPECT_FALSE(c.queryAppliedSize("0x+1", applied_w, applied_h));        // signed
+  EXPECT_EQ(applied_w, 7u);  // untouched by the failures
+  EXPECT_EQ(applied_h, 9u);
 }

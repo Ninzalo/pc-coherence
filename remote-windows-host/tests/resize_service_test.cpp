@@ -29,6 +29,13 @@
 //     the injected service (request_id echoed on the resize_ack
 //     envelope); a missing service keeps the legacy not_implemented
 //     placeholder (byte-identical)
+//   - P4a ACK TRUTHFULNESS (D1d secondary finding): the ack reports
+//     the ACTUALLY-APPLIED rect RE-READ through the seam after the
+//     resize (queryAppliedSize) — NOT a tautological echo of the
+//     clamped request. A WM_WINDOWPOSCHANGING veto (the window keeps
+//     its size), a platform constraint snap under a clamp, and a
+//     failed re-read (documented fallback to the clamped request) are
+//     all covered over the scripted fake
 //   - GEOMETRY EMISSION: after the programmatic resize, the registry's
 //     existing geometry-change detection (the WinEvent LOCATIONCHANGE
 //     path — the test drives the same LocationChange event the Win32
@@ -43,6 +50,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "app/SessionAuth.hpp"
@@ -80,11 +88,19 @@ bool validToken(const std::string& t) {
 // `bounds_query_failed` simulates a platform query failure (the
 // service must fall back to its documented floor/ceiling);
 // `resize_fails` simulates a failed platform resize call.
+// P4a (D1d secondary — ACK TRUTHFULNESS): `applied_override` scripts
+// the rect the window ACTUALLY has after resizeWindow returns
+// (nullopt = the platform applied the last request exactly — the
+// normal case); `applied_query_fails` simulates a failed applied-rect
+// re-read. Every queryAppliedSize call is recorded WITH its outcome
+// in `applied_reads`.
 class FakeResizeControl : public core::IWindowResizeControl {
  public:
   core::ResizeBounds bounds{100, 100, 1600, 1200};
   bool bounds_query_failed = false;
   bool resize_fails = false;
+  std::optional<std::pair<uint32_t, uint32_t>> applied_override;
+  bool applied_query_fails = false;
 
   struct Op {
     std::string hwnd;
@@ -93,6 +109,17 @@ class FakeResizeControl : public core::IWindowResizeControl {
   };
   std::vector<Op> resizes;  // every resizeWindow call (the recorded
                             // SetWindowPos sizes)
+
+  // P4a: every queryAppliedSize call (the applied-rect re-reads),
+  // recorded WITH the outcome — reported=false for a failed re-read
+  // (outputs untouched).
+  struct AppliedRead {
+    std::string hwnd;
+    bool reported = false;
+    uint32_t width = 0;
+    uint32_t height = 0;
+  };
+  std::vector<AppliedRead> applied_reads;
   int bounds_queries = 0;
 
   bool querySizeBounds(const std::string& hwnd_key,
@@ -108,6 +135,33 @@ class FakeResizeControl : public core::IWindowResizeControl {
     if (!validToken(hwnd_key)) return false;  // no wild handle, ever
     resizes.push_back({hwnd_key, width_px, height_px});
     return !resize_fails;
+  }
+  // P4a: the applied-rect re-read. Default behavior: report the LAST
+  // recorded resize size (the platform applied the request exactly —
+  // the normal case, so the pre-P4a tests keep their semantics).
+  // `applied_override` simulates a WM_WINDOWPOSCHANGING veto / a
+  // platform constraint snap / rounding (the applied rect DIFFERS
+  // from the request); `applied_query_fails` simulates a failed
+  // re-read (outputs untouched).
+  bool queryAppliedSize(const std::string& hwnd_key, uint32_t& out_width_px,
+                        uint32_t& out_height_px) override {
+    if (!validToken(hwnd_key)) return false;  // no wild handle, ever
+    if (applied_query_fails) {
+      applied_reads.push_back({hwnd_key, false, 0, 0});
+      return false;
+    }
+    if (applied_override.has_value()) {
+      out_width_px = applied_override->first;
+      out_height_px = applied_override->second;
+    } else if (!resizes.empty()) {
+      out_width_px = resizes.back().width;
+      out_height_px = resizes.back().height;
+    } else {
+      applied_reads.push_back({hwnd_key, false, 0, 0});
+      return false;  // nothing applied yet: nothing to report
+    }
+    applied_reads.push_back({hwnd_key, true, out_width_px, out_height_px});
+    return true;
   }
 };
 
@@ -380,6 +434,82 @@ TEST(ResizeService, MaximizedWindowResizeStillApplies) {
   EXPECT_EQ(h.control.resizes[0].width, 800u);
 }
 
+// ------------------------------------------------- P4a ack truthfulness
+// (D1d secondary finding: the ack used to be a TAUTOLOGICAL ECHO of
+// the clamped REQUEST — WindowResizeService built actual_width_px /
+// actual_height_px from the post-clamp request and NEVER re-read the
+// window, so a WM_WINDOWPOSCHANGING veto or a platform constraint
+// snap was reported as the requested size no matter what the window
+// really became. P4a: the service re-reads the ACTUALLY-APPLIED rect
+// through the seam (queryAppliedSize) after the resize and reports
+// THAT — the window's own state is the source of truth, the same
+// principle the registry geometry observation follows, RW-H-017.
+// Post-DPI-fix the re-read is in PHYSICAL pixels — the space the wire
+// request lives in and the space the client expects.)
+
+TEST(ResizeService, AckReportsReReadAppliedRectWhenWindowKeepsItsSize) {
+  ServiceHarness h;
+  // The documented WM_WINDOWPOSCHANGING-VETO case (Win32WindowResize
+  // resizeWindow contract): SetWindowPos returns TRUE but the
+  // application refuses the new size — the window KEEPS ITS CURRENT
+  // SIZE (400x300, the registry record).
+  h.control.applied_override = {400, 300};
+  auto r = h.service.handle(h.request(800, 600), /*paired=*/true);
+  EXPECT_TRUE(r.ok);
+  EXPECT_TRUE(r.error_code.empty());
+  // P4a: the ack reports the ACTUALLY-APPLIED rect (the re-read),
+  // NOT the clamped-request echo — 800x600 would be the old
+  // tautology (the window is really still 400x300).
+  EXPECT_EQ(r.actual_width_px, 400u);
+  EXPECT_EQ(r.actual_height_px, 300u);
+  // The re-read went through the seam against the registry-resolved
+  // target (the opaque HWND token — never the UUID).
+  ASSERT_EQ(h.control.applied_reads.size(), 1u);
+  EXPECT_EQ(h.control.applied_reads[0].hwnd, ServiceHarness::kHwnd);
+  EXPECT_TRUE(h.control.applied_reads[0].reported);
+  // The resize was still ATTEMPTED with the clamped request.
+  ASSERT_EQ(h.control.resizes.size(), 1u);
+  EXPECT_EQ(h.control.resizes[0].width, 800u);
+  EXPECT_EQ(h.control.resizes[0].height, 600u);
+}
+
+TEST(ResizeService, AckReportsReReadAppliedRectUnderClampAndPlatformSnap) {
+  ServiceHarness h;  // fake bounds: 100x100 .. 1600x1200
+  // Request 4000x2000 -> CLAMPED to 1600x1200 -> the platform snaps
+  // the window to 1500x1100 (a constraint / rounding the bounds query
+  // did not capture). The ack must report the RE-READ applied rect —
+  // NEITHER the request (4000x2000) NOR the clamp result (1600x1200).
+  h.control.applied_override = {1500, 1100};
+  auto r = h.service.handle(h.request(4000, 2000), /*paired=*/true);
+  EXPECT_TRUE(r.ok);
+  EXPECT_EQ(r.actual_width_px, 1500u);
+  EXPECT_EQ(r.actual_height_px, 1100u);
+  ASSERT_EQ(h.control.resizes.size(), 1u);
+  EXPECT_EQ(h.control.resizes[0].width, 1600u);  // the clamp was applied
+  EXPECT_EQ(h.control.resizes[0].height, 1200u);
+  ASSERT_EQ(h.control.applied_reads.size(), 1u);
+  EXPECT_TRUE(h.control.applied_reads[0].reported);
+  EXPECT_EQ(h.control.applied_reads[0].hwnd, ServiceHarness::kHwnd);
+}
+
+TEST(ResizeService, AppliedRectReReadFailureFallsBackToClampedRequest) {
+  ServiceHarness h;
+  // The applied-rect re-read itself FAILS (a platform query failure):
+  // the resize call succeeded, so the documented fallback reports the
+  // clamped request — the fallback never turns a successful resize
+  // into a failure, and the re-announce remains the client's
+  // authoritative geometry source (RW-H-017).
+  h.control.applied_query_fails = true;
+  auto r = h.service.handle(h.request(800, 600), /*paired=*/true);
+  EXPECT_TRUE(r.ok);
+  EXPECT_EQ(r.actual_width_px, 800u);
+  EXPECT_EQ(r.actual_height_px, 600u);
+  // The re-read WAS attempted (once, against the resolved target).
+  ASSERT_EQ(h.control.applied_reads.size(), 1u);
+  EXPECT_EQ(h.control.applied_reads[0].hwnd, ServiceHarness::kHwnd);
+  EXPECT_FALSE(h.control.applied_reads[0].reported);
+}
+
 TEST(ResizeService, MissingSeamIsNotImplemented) {
   core::WindowRegistry registry;
   FakeResizeControl control;
@@ -530,6 +660,33 @@ TEST(ResizeDispatch, PairedResizeClampedSizeInAck) {
   ASSERT_EQ(h.control.resizes.size(), 1u);
   EXPECT_EQ(h.control.resizes[0].width, 1600u);
   EXPECT_EQ(h.control.resizes[0].height, 1200u);
+}
+
+TEST(ResizeDispatch, PairedResizeAckReportsReReadAppliedRectNotEcho) {
+  // P4a (D1d secondary): through the REAL request dispatch (the
+  // surface the client actually consumes), the ack must carry the
+  // RE-READ applied rect — not the clamped-request echo. The window
+  // vetoes the resize (WM_WINDOWPOSCHANGING case): SetWindowPos
+  // returns TRUE, the window keeps its size, the ack says so.
+  DispatchHarness h;
+  ASSERT_TRUE(h.pairUp());
+  h.control.applied_override = {400, 300};  // the window keeps 400x300
+  auto replies = h.session->handle(h.resize(800, 600, 12, h.win_id));
+  ASSERT_EQ(replies.size(), 1u);
+  const auto* r = h.ackOf(replies);
+  ASSERT_NE(r, nullptr);
+  EXPECT_TRUE(r->ok);
+  EXPECT_TRUE(r->error_code.empty());
+  EXPECT_EQ(r->window_id, h.win_id);
+  // The TRUTH: 400x300 (what the window really has), NOT 800x600
+  // (the echo of the request).
+  EXPECT_EQ(r->actual_width_px, 400u);
+  EXPECT_EQ(r->actual_height_px, 300u);
+  // The resize was attempted and the re-read went through the seam.
+  ASSERT_EQ(h.control.resizes.size(), 1u);
+  EXPECT_EQ(h.control.resizes[0].width, 800u);
+  ASSERT_EQ(h.control.applied_reads.size(), 1u);
+  EXPECT_TRUE(h.control.applied_reads[0].reported);
 }
 
 TEST(ResizeDispatch, PairedUnknownWindowIsNotFoundTyped) {

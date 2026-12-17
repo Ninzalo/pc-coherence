@@ -58,6 +58,20 @@ class Win32WindowResize final : public core::IWindowResizeControl {
   bool resizeWindow(const std::string& hwnd_key, uint32_t width_px,
                     uint32_t height_px) override;
 
+  // P4a (D1d secondary finding — ack truthfulness): re-read the
+  // window's ACTUALLY-APPLIED size after a resize (GetWindowRect).
+  // Under the Per-Monitor v2 manifest (FIX-HOST-DPI-AWARENESS) this
+  // is PHYSICAL pixels — the same space SetWindowPos applied and the
+  // same space the resize_ack's actual_* fields carry; NO DPI
+  // conversion is introduced here (that would re-break the DPI fix).
+  // A window that kept its size (a WM_WINDOWPOSCHANGING veto — see
+  // resizeWindow) reads back its OWN size: the honest answer the
+  // client needs instead of the clamped-request echo. Returns false
+  // for a malformed token, a failed query, or a non-positive rect
+  // (outputs untouched).
+  bool queryAppliedSize(const std::string& hwnd_key, uint32_t& out_width_px,
+                        uint32_t& out_height_px) override;
+
   // The SetWindowPos flags for the documented SIZE-ONLY resize
   // (position unchanged, no z-order change, no activation).
   static constexpr UINT kResizeFlags =
