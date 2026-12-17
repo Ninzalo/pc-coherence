@@ -164,6 +164,11 @@ void InputRouter::applyTracking(SessionInputState& st,
   }
 }
 
+void InputRouter::set_coordinate_trace_hook(CoordinateTraceHook hook) {
+  std::lock_guard<std::mutex> lk(mu_);
+  trace_hook_ = std::move(hook);
+}
+
 InputRouteResult InputRouter::route(SessionKey session,
                                     const protocol::InputEvent& ev) {
   std::lock_guard<std::mutex> lk(mu_);
@@ -176,18 +181,64 @@ InputRouteResult InputRouter::route(SessionKey session,
   bool injectable = false;
   const std::vector<InputAction> actions =
       buildActions(*rec, ev, vs, &injectable);
-  if (!injectable || actions.empty()) return InputRouteResult::Rejected;
+
+  // P3c DIAGNOSTIC: per-mouse-event coordinate trace (no-op unless a
+  // hook is installed — the production app installs one ONLY behind
+  // RWH_INPUT_TRACE=1). Fires once per MOUSE event whose record
+  // resolved, on every post-resolution outcome. The screen/normalized
+  // values are recomputed with the SAME pure helpers mapPoint uses
+  // (identical inputs -> identical outputs); the injected mouse
+  // actions carry exactly these norm_x/norm_y, and the Win32 sink
+  // passes them to SendInput unchanged. Cannot affect the outcome:
+  // void, guarded, and invoked after each decision is made.
+  const auto* trace_mouse = std::get_if<protocol::MouseInput>(&ev.input);
+  auto fire_trace = [&](bool fronted, bool injected_ok) {
+    if (!trace_hook_ || !trace_mouse) return;
+    CoordinateTrace t;
+    t.window_id = ev.window_id;
+    t.kind = protocol::mouseKindName(trace_mouse->kind);
+    t.button = protocol::mouseButtonName(trace_mouse->button);
+    t.wire_x = trace_mouse->x;
+    t.wire_y = trace_mouse->y;
+    t.rec_x = rec->x;
+    t.rec_y = rec->y;
+    t.rec_width_px = rec->width_px;
+    t.rec_height_px = rec->height_px;
+    t.dpi_scale_percent = rec->dpi_scale_percent;
+    t.cloaked = rec->cloaked;
+    t.vs_x = vs.x;
+    t.vs_y = vs.y;
+    t.vs_width = vs.width;
+    t.vs_height = vs.height;
+    t.screen_x =
+        rec->x + logicalToPhysical(trace_mouse->x, rec->dpi_scale_percent);
+    t.screen_y =
+        rec->y + logicalToPhysical(trace_mouse->y, rec->dpi_scale_percent);
+    t.norm_x = toSendInputAbsolute(t.screen_x, vs.x, vs.width);
+    t.norm_y = toSendInputAbsolute(t.screen_y, vs.y, vs.height);
+    t.brought_to_front = fronted;
+    t.inject_ok = injected_ok;
+    trace_hook_(t);
+  };
+
+  if (!injectable || actions.empty()) {
+    fire_trace(/*fronted=*/false, /*injected_ok=*/false);
+    return InputRouteResult::Rejected;
+  }
 
   // Bring the target window to the foreground FIRST so the injected
   // events land on the window the client is interacting with (the
   // documented approach + foreground-lock limitation live in the
   // Win32SendInput header). A foreground failure is NOT fatal: the
   // input is still injected (it lands on whatever is foreground).
-  sink_->bringToFront(rec->hwnd);
+  const bool fronted = sink_->bringToFront(rec->hwnd);
   bool all_ok = true;
   for (const auto& a : actions)
     all_ok = sink_->inject(a) && all_ok;
-  if (!all_ok) return InputRouteResult::InjectFailed;
+  if (!all_ok) {
+    fire_trace(fronted, /*injected_ok=*/false);
+    return InputRouteResult::InjectFailed;
+  }
 
   // Track state only after a fully successful injection, so a failed
   // injection never leaves "pressed" keys behind that a later reset
@@ -196,6 +247,7 @@ InputRouteResult InputRouter::route(SessionKey session,
   applyTracking(st, ev);
   st.active_hwnd = rec->hwnd;
   st.has_active = true;
+  fire_trace(fronted, /*injected_ok=*/true);
   return InputRouteResult::Injected;
 }
 

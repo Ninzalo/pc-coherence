@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <iterator>
@@ -1448,6 +1449,49 @@ int AppController::runGui(const Options& opts) {
         return vs;
       });
   services.input = &input_router;
+  // P3c DIAGNOSTIC (branch diag/p3c-coordinate-trace): env-gated
+  // per-mouse-event coordinate trace for the input-mapping defect
+  // (foreground clicks inject but produce no remote effect). OFF by
+  // default — the hook is installed ONLY when RWH_INPUT_TRACE=1, so
+  // with the gate unset route() runs the unchanged path (no hook).
+  // When on, ONE structured "input.trace" line per routed MOUSE event
+  // carries the full coordinate chain: wire x/y, the registry record
+  // geometry + DPI + cloak flag, the virtual-screen box, the computed
+  // screen point, the normalized SendInput pair, and the
+  // bringToFront/inject outcomes. Content policy: coordinates /
+  // geometry / window-ids / flags ONLY — never window contents, typed
+  // text, or secrets (the debug gate is the explicit permission for
+  // coordinate values; structured-logs rule otherwise unchanged).
+  // The hook runs under the router mutex and only writes to the
+  // Logger (its own mutex) — no re-entrancy into the router.
+  if (const char* trace_env = std::getenv("RWH_INPUT_TRACE");
+      trace_env != nullptr && std::strcmp(trace_env, "1") == 0) {
+    input_router.set_coordinate_trace_hook(
+        [&log](const core::CoordinateTrace& t) {
+          log.write(LogLevel::Info, "input.trace",
+                    {{"window", t.window_id},
+                     {"kind", t.kind},
+                     {"button", t.button},
+                     {"wire_x", std::to_string(t.wire_x)},
+                     {"wire_y", std::to_string(t.wire_y)},
+                     {"rec_x", std::to_string(t.rec_x)},
+                     {"rec_y", std::to_string(t.rec_y)},
+                     {"rec_w", std::to_string(t.rec_width_px)},
+                     {"rec_h", std::to_string(t.rec_height_px)},
+                     {"dpi", std::to_string(t.dpi_scale_percent)},
+                     {"cloaked", t.cloaked ? "1" : "0"},
+                     {"vs_x", std::to_string(t.vs_x)},
+                     {"vs_y", std::to_string(t.vs_y)},
+                     {"vs_w", std::to_string(t.vs_width)},
+                     {"vs_h", std::to_string(t.vs_height)},
+                     {"screen_x", std::to_string(t.screen_x)},
+                     {"screen_y", std::to_string(t.screen_y)},
+                     {"norm_x", std::to_string(t.norm_x)},
+                     {"norm_y", std::to_string(t.norm_y)},
+                     {"front", t.brought_to_front ? "1" : "0"},
+                     {"inject", t.inject_ok ? "1" : "0"}});
+        });
+  }
   // RW-H-019 (H-WINDOWS, Stage 3A source-side dismissal): paired-client
   // window_action handling. The portable service (core/window_control.
   // hpp) resolves window_id -> live registry record (never a wild

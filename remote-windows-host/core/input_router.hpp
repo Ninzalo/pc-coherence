@@ -62,6 +62,57 @@ enum class InputRouteResult {
 
 const char* inputRouteResultName(InputRouteResult r);
 
+// ------------------------------------------------------ diagnostic trace
+//
+// P3c DIAGNOSTIC (branch diag/p3c-coordinate-trace): an OPTIONAL,
+// per-mouse-event coordinate trace for the input-mapping defect
+// investigation (foreground clicks inject but produce no remote
+// effect). The hook is invoked EXACTLY ONCE per routed mouse event
+// whose window record resolves, AFTER the injection attempt, carrying
+// every coordinate the mapping chain produced. Diagnostic ONLY: the
+// hook cannot influence routing/mapping/injection (void return,
+// invoked after the outcome is decided), and with no hook installed
+// (the default) route() runs the unchanged path. Content policy:
+// coordinates/geometry/window-ids/flags ONLY — never window contents,
+// typed text, or secrets (structured-logs rule; the debug gate is the
+// explicit permission for coordinate values).
+//
+// The hook runs while the router mutex is held — it MUST NOT call back
+// into the router (the production hook only writes to the app Logger).
+
+struct CoordinateTrace {
+  std::string window_id;
+  const char* kind = "";    // protocol::mouseKindName
+  const char* button = "";  // protocol::mouseButtonName
+  // Wire payload as received (client logical client-space coords).
+  int32_t wire_x = 0;
+  int32_t wire_y = 0;
+  // Registry record snapshot at route time.
+  int32_t rec_x = 0;
+  int32_t rec_y = 0;
+  uint32_t rec_width_px = 0;
+  uint32_t rec_height_px = 0;
+  uint32_t dpi_scale_percent = 0;
+  bool cloaked = false;
+  // Virtual-screen box used for the normalization.
+  int32_t vs_x = 0;
+  int32_t vs_y = 0;
+  int32_t vs_width = 0;
+  int32_t vs_height = 0;
+  // Mapping outcome — same pure helpers mapPoint uses (the injected
+  // mouse actions carry exactly these normalized values; the Win32
+  // sink passes norm_x/norm_y to SendInput unchanged).
+  int32_t screen_x = 0;
+  int32_t screen_y = 0;
+  int32_t norm_x = 0;  // final SendInput dx (0..65535)
+  int32_t norm_y = 0;  // final SendInput dy (0..65535)
+  // Sink outcomes.
+  bool brought_to_front = false;
+  bool inject_ok = false;  // every action injected
+};
+
+using CoordinateTraceHook = std::function<void(const CoordinateTrace&)>;
+
 // -------------------------------------------------------------- InputRouter
 
 class InputRouter {
@@ -114,6 +165,12 @@ class InputRouter {
   // Whether the session currently tracks any pressed key or button.
   bool hasTrackedState(SessionKey session) const;
 
+  // P3c DIAGNOSTIC: install (or clear, with an empty function) the
+  // per-mouse-event coordinate-trace hook. Default: none installed.
+  // The hook fires once per routed MOUSE event whose window record
+  // resolves, after injection; it never affects the route outcome.
+  void set_coordinate_trace_hook(CoordinateTraceHook hook);
+
  private:
   struct SessionInputState {
     KeyStateTracker keys;  // keys (press order) + mouse buttons
@@ -136,6 +193,9 @@ class InputRouter {
   const WindowRegistry* registry_;
   ISendInputSink* sink_;
   std::function<VirtualScreen()> virtual_screen_;
+  // P3c DIAGNOSTIC: optional per-mouse-event coordinate trace hook
+  // (empty by default = trace off; set via set_coordinate_trace_hook).
+  CoordinateTraceHook trace_hook_;
   mutable std::mutex mu_;
   std::map<SessionKey, SessionInputState> states_;
 };

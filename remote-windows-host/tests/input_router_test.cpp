@@ -523,3 +523,159 @@ TEST(InputSessionDispatch, HelloAdvertisesInputAndResize) {
   EXPECT_TRUE(has_resize);     // RW-H-020: resize_request is now handled
   EXPECT_TRUE(has_multi);      // unchanged (RW-H-017)
 }
+
+// ------------------------------------------------- P3c DIAGNOSTIC traces
+
+// P3c DIAGNOSTIC (branch diag/p3c-coordinate-trace): the coordinate
+// trace hook must fire EXACTLY ONCE per routed MOUSE event carrying
+// the FULL mapping chain, and must not fire for keyboard events or
+// when no hook is installed. These tests pin the traced values with
+// the SAME hand-verified literals the mapping tests use, so a future
+// change to the trace (or to the mapping it mirrors) cannot silently
+// diverge.
+
+namespace {
+
+// Records every CoordinateTrace the router fires.
+struct TraceRecorder {
+  std::vector<core::CoordinateTrace> traces;
+  core::CoordinateTraceHook hook() {
+    return [this](const core::CoordinateTrace& t) { traces.push_back(t); };
+  }
+};
+
+}  // namespace
+
+TEST(InputRouterTrace, FiresOncePerMouseEventWithFullCoordinateChain) {
+  core::WindowRegistry reg;
+  const std::string wid =
+      createWindow(reg, "0x2001", 42, 100, 200, 800, 600, 150);
+  ASSERT_FALSE(wid.empty());
+  FakeSink sink;
+  core::VirtualScreen vs{0, 0, 1920, 1080};
+  core::InputRouter router(&reg, &sink, [&vs] { return vs; });
+  TraceRecorder rec;
+  router.set_coordinate_trace_hook(rec.hook());
+
+  // A mouse MOVE: one trace, full chain.
+  proto::InputEvent ev;
+  ev.window_id = wid;
+  ev.input = mouse(proto::MouseKind::MOVE, 100, 100);
+  EXPECT_EQ(router.route(&sink, ev), core::InputRouteResult::Injected);
+  ASSERT_EQ(rec.traces.size(), 1u);
+  const core::CoordinateTrace& t = rec.traces[0];
+  EXPECT_EQ(t.window_id, wid);
+  EXPECT_STREQ(t.kind, "move");
+  // The test helper's `mouse()` defaults the button to LEFT — the
+  // trace faithfully reports the WIRE payload's button field.
+  EXPECT_STREQ(t.button, "left");
+  EXPECT_EQ(t.wire_x, 100);
+  EXPECT_EQ(t.wire_y, 100);
+  EXPECT_EQ(t.rec_x, 100);
+  EXPECT_EQ(t.rec_y, 200);
+  EXPECT_EQ(t.rec_width_px, 800u);
+  EXPECT_EQ(t.rec_height_px, 600u);
+  EXPECT_EQ(t.dpi_scale_percent, 150u);
+  EXPECT_FALSE(t.cloaked);
+  EXPECT_EQ(t.vs_x, 0);
+  EXPECT_EQ(t.vs_y, 0);
+  EXPECT_EQ(t.vs_width, 1920);
+  EXPECT_EQ(t.vs_height, 1080);
+  // 100,100 @ 150% -> physical offset (150,150) -> screen (250,350):
+  //   x: 250*65535/1919 = 8537.65  -> 8538
+  //   y: 350*65535/1079 = 21257.88 -> 21258
+  EXPECT_EQ(t.screen_x, 250);
+  EXPECT_EQ(t.screen_y, 350);
+  EXPECT_EQ(t.norm_x, 8538);
+  EXPECT_EQ(t.norm_y, 21258);
+  EXPECT_TRUE(t.brought_to_front);
+  EXPECT_TRUE(t.inject_ok);
+  // The traced normalized pair must EQUAL what was actually injected
+  // (the trace mirrors the mapping, it does not replace it).
+  ASSERT_EQ(sink.actions.size(), 1u);
+  EXPECT_EQ(sink.actions[0].norm_x, t.norm_x);
+  EXPECT_EQ(sink.actions[0].norm_y, t.norm_y);
+
+  // A mouse DOWN (left): a SECOND trace (one per event), button left.
+  proto::InputEvent ev2;
+  ev2.window_id = wid;
+  ev2.input = mouse(proto::MouseKind::DOWN, 50, 60);
+  EXPECT_EQ(router.route(&sink, ev2), core::InputRouteResult::Injected);
+  ASSERT_EQ(rec.traces.size(), 2u);
+  EXPECT_STREQ(rec.traces[1].kind, "down");
+  EXPECT_STREQ(rec.traces[1].button, "left");
+  EXPECT_EQ(rec.traces[1].wire_x, 50);
+  EXPECT_EQ(rec.traces[1].wire_y, 60);
+}
+
+TEST(InputRouterTrace, MultiMonitorNegativeOriginChain) {
+  // The defect scenario's shape: a window on a SECONDARY monitor at a
+  // negative origin, 150% DPI, virtual screen spanning both monitors.
+  core::WindowRegistry reg;
+  const std::string wid =
+      createWindow(reg, "0x2002", 42, -1920, 0, 1920, 1080, 150);
+  ASSERT_FALSE(wid.empty());
+  FakeSink sink;
+  core::VirtualScreen vs{-1920, 0, 3840, 1080};
+  core::InputRouter router(&reg, &sink, [&vs] { return vs; });
+  TraceRecorder rec;
+  router.set_coordinate_trace_hook(rec.hook());
+
+  proto::InputEvent ev;
+  ev.window_id = wid;
+  ev.input = mouse(proto::MouseKind::DOWN, 640, 360);
+  EXPECT_EQ(router.route(&sink, ev), core::InputRouteResult::Injected);
+  ASSERT_EQ(rec.traces.size(), 1u);
+  const core::CoordinateTrace& t = rec.traces[0];
+  EXPECT_EQ(t.rec_x, -1920);
+  EXPECT_EQ(t.rec_y, 0);
+  EXPECT_EQ(t.dpi_scale_percent, 150u);
+  EXPECT_EQ(t.vs_x, -1920);
+  EXPECT_EQ(t.vs_width, 3840);
+  // 640,360 @ 150% -> physical offset (960,540) -> screen (-960,540):
+  //   x: (-960 - (-1920))*65535/3839 = 960*65535/3839 = 16388.02 -> 16388
+  //   y: 540*65535/1079 = 32797.87 -> 32798
+  EXPECT_EQ(t.screen_x, -960);
+  EXPECT_EQ(t.screen_y, 540);
+  EXPECT_EQ(t.norm_x, 16388);
+  EXPECT_EQ(t.norm_y, 32798);
+  ASSERT_EQ(sink.actions.size(), 1u);
+  EXPECT_EQ(sink.actions[0].norm_x, t.norm_x);
+  EXPECT_EQ(sink.actions[0].norm_y, t.norm_y);
+}
+
+TEST(InputRouterTrace, SilentWithoutHookAndForKeysAndUnknownWindow) {
+  core::WindowRegistry reg;
+  const std::string wid =
+      createWindow(reg, "0x2003", 42, 0, 0, 800, 600, 100);
+  ASSERT_FALSE(wid.empty());
+  FakeSink sink;
+  core::VirtualScreen vs{0, 0, 1920, 1080};
+
+  // No hook installed: routing works exactly as before (trace off).
+  {
+    core::InputRouter router(&reg, &sink, [&vs] { return vs; });
+    proto::InputEvent ev;
+    ev.window_id = wid;
+    ev.input = mouse(proto::MouseKind::MOVE, 10, 10);
+    EXPECT_EQ(router.route(&sink, ev), core::InputRouteResult::Injected);
+  }
+
+  // Hook installed: KEY events must NOT trace (mouse-only), and an
+  // UNKNOWN window must NOT trace (the record never resolved).
+  core::InputRouter router(&reg, &sink, [&vs] { return vs; });
+  TraceRecorder rec;
+  router.set_coordinate_trace_hook(rec.hook());
+
+  proto::InputEvent kev;
+  kev.window_id = wid;
+  kev.input = key(0x41, true);  // 'A' down
+  EXPECT_EQ(router.route(&sink, kev), core::InputRouteResult::Injected);
+
+  proto::InputEvent uev;
+  uev.window_id = "no-such-window";
+  uev.input = mouse(proto::MouseKind::MOVE, 1, 1);
+  EXPECT_EQ(router.route(&sink, uev), core::InputRouteResult::UnknownWindow);
+
+  EXPECT_TRUE(rec.traces.empty());
+}
