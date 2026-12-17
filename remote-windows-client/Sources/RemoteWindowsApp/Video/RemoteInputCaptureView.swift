@@ -117,10 +117,19 @@ final class RemoteInputCaptureView: NSView {
         // Issues #7/#8 (HI-BOX-CLIENT-INPUT-FPS-FIX): the coordinate
         // is inverse-mapped through the render's CURRENT letterbox fit
         // rect (the surface's render state, supplied per event).
-        onInput?(RemoteInputMapper.inputEvent(
+        // P3c DIAGNOSTIC: the geometry snapshot is read ONCE into a
+        // local (identical to the previous inline provider call — the
+        // mapper still sees exactly the same geometry) so the trace
+        // can log the SAME snapshot IN USE next to the wire payload.
+        let geometry = inputGeometryProvider?()
+        let input = RemoteInputMapper.inputEvent(
             windowID: windowID, mouse: kind, button: button,
             point: point, viewSize: bounds.size,
-            geometry: inputGeometryProvider?(), wheelDelta: wheelDelta))
+            geometry: geometry, wheelDelta: wheelDelta)
+        InputTrace.logMouse(windowID: windowID, kind: kind, button: button,
+                            viewPoint: point, viewSize: bounds.size,
+                            geometry: geometry, input: input)
+        onInput?(input)
     }
 
     override func mouseMoved(with event: NSEvent) {

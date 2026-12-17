@@ -2460,7 +2460,21 @@ final class AppController: NSObject, NSWindowDelegate,
     private func routeInput(from windowID: String, input: InputEvent) {
         guard client.state == .paired,
               let plan = currentPlan,
-              plan.inputDecision(for: windowID) == .route else { return }
+              plan.inputDecision(for: windowID) == .route else {
+            // P3c DIAGNOSTIC: a mouse event the routing gate DROPPED
+            // (unpaired / no plan / modally blocked) — rules the client
+            // out when the Host shows no `input.trace` line for a
+            // captured event. Mouse-only inside the helper; no behavior
+            // change (the gate still drops).
+            InputTrace.logDrop(windowID: windowID, input: input,
+                               paired: client.state == .paired,
+                               decision: currentPlan?.inputDecision(for: windowID))
+            return
+        }
+        // P3c DIAGNOSTIC: the wire payload ACTUALLY SENT — the client
+        // half of the end-to-end correlation with the Host's
+        // `input.trace` line (same window id + same wire x/y).
+        InputTrace.logSend(windowID: windowID, input: input)
         client.sendInput(input)
     }
 

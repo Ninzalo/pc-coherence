@@ -449,6 +449,13 @@ final class VideoSurfaceView: VideoFrameSink {
             // loss + reposition) and corrupting the exit transition.
             // The title above is geometry-free and still applies.
             if let geometryReframeGuard, !geometryReframeGuard() {
+                // P3c DIAGNOSTIC: the re-announce reframe was BLOCKED
+                // by the guard — the window keeps its CURRENT frame
+                // while the Host may believe it moved (stale-geometry
+                // suspect for the coordinate defect). No behavior
+                // change: the guard still returns without reframing.
+                InputTrace.logReframe(windowID: windowID, target: frame,
+                                      blocked: true)
                 return
             }
             let contentRect = NSRect(origin: frame.origin,
@@ -459,6 +466,14 @@ final class VideoSurfaceView: VideoFrameSink {
             // the Host-side size.
             window.setFrame(window.frameRect(forContentRect: contentRect),
                             display: true)
+            // P3c DIAGNOSTIC: the reframe APPLIED — log the target AND
+            // the window's actual post-setFrame content rect (a
+            // reframe toward primary-screen geometry while the window
+            // lives on another display is the stale-geometry suspect).
+            // Pure read after the (unchanged) setFrame.
+            InputTrace.logReframe(windowID: windowID, target: frame,
+                                  blocked: false,
+                                  actualContent: window.contentRect(forFrameRect: window.frame))
         }
     }
 
