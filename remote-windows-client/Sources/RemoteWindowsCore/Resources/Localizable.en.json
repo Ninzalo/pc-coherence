@@ -89,6 +89,8 @@
   "video.fullscreen.button": "Full Screen",
   "video.fullscreen.exitButton": "Exit Full Screen",
   "video.fullscreen.unavailable": "No remote window to full-screen",
+  "video.crop.button": "Crop to Fill",
+  "video.crop.unavailable": "No remote window to crop",
   "shortcuts.section.title": "Keyboard Shortcuts",
   "shortcuts.master.toggle": "Adapt macOS shortcuts for Windows",
   "shortcuts.interception.note": "macOS system-reserved shortcuts (for example ⌘Tab) may be intercepted by macOS before the Client receives them and stay local — the Client only adapts the keys it actually receives.",

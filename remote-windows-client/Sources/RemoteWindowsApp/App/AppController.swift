@@ -213,11 +213,26 @@ final class AppController: NSObject, NSWindowDelegate,
     // every resize via `redrawLastFrame`). The Host's announced
     // geometry stays the window's RESTING size (the RW-C-007
     // re-announce / window_update path re-tracks the NSWindow).
+    // P7 (Area 8): the per-window CROP presentation mode (centered
+    // aspect-fill, CLIENT presentation only) is toggled by the crop
+    // checkbox in the "Remote Window Size" section — the Host is
+    // untouched (no packet is sent; the Host HWND geometry stays
+    // constant while crop is on).
     private var resizeModel: RemoteWindowResizeController!
     private var fullScreenState: [String: WindowFullScreenState] = [:]
     private var videoSizeSection: NSStackView!
     private var resizeButton: NSButton!
     private var fullscreenButton: NSButton!
+    /// P7 (Area 8): the per-window CROP toggle — a real NSButton
+    /// checkbox (keyboard/AX reachable). CLIENT-PRESENTATION ONLY: it
+    /// switches the target surface between the aspect-fit letterbox
+    /// (default) and the centered aspect-fill crop; the Host is
+    /// untouched (no packet is sent, the Host HWND geometry stays
+    /// constant — the synchronized-resize button remains the only
+    /// resize path). The surface owns the per-window state
+    /// (`VideoSurfaceView.cropEnabled`); `refreshVideoSizeUI` syncs
+    /// the checkbox to the target window.
+    private var cropButton: NSButton!
     private var videoSizeStatusLabel: NSTextField!
 
     // Dynamic frame rate (task RW-C-012, role C-MEDIA, FR-06 client;
@@ -847,14 +862,16 @@ final class AppController: NSObject, NSWindowDelegate,
 
     // MARK: Remote Window Size section (task RW-C-011, FR-04 client)
 
-    /// "Remote Window Size" header + hint + the two affordances
-    /// ("Resize Remote Window" + "Full Screen") + the status line
-    /// (the applied post-clamp size / resize state / full-screen
-    /// availability). HIDDEN while unpaired or while no remote window
-    /// is presented (`refreshVideoSizeUI`); the resize button is
-    /// additionally gated on the Host's RESIZE capability (RW-H-020 —
-    /// without it, NO packet is ever sent, the model is the backstop).
-    /// Code-reviewed AppKit (headless CLT, no display).
+    /// "Remote Window Size" header + hint + the three affordances
+    /// ("Resize Remote Window" + "Full Screen" + "Crop to Fill") +
+    /// the status line (the applied post-clamp size / resize state /
+    /// full-screen / crop availability). HIDDEN while unpaired or
+    /// while no remote window is presented (`refreshVideoSizeUI`);
+    /// the resize button is additionally gated on the Host's RESIZE
+    /// capability (RW-H-020 — without it, NO packet is ever sent, the
+    /// model is the backstop). The crop toggle (P7, Area 8) is
+    /// CLIENT-PRESENTATION ONLY — it sends NO packet (the Host is
+    /// untouched). Code-reviewed AppKit (headless CLT, no display).
     private func makeVideoSizeSection() -> NSStackView {
         let headerLabel = makeLabel(L10n.t("video.resize.title"), bold: true)
         let hintLabel = makeLabel(L10n.t("video.resize.hint"))
@@ -871,7 +888,16 @@ final class AppController: NSObject, NSWindowDelegate,
                                   action: #selector(resizeRemoteWindowAction))
         fullscreenButton = makeButton(L10n.t("video.fullscreen.button"),
                                       action: #selector(fullscreenAction))
-        let buttonsRow = NSStackView(views: [resizeButton, fullscreenButton])
+        // P7 (Area 8): the per-window CROP toggle — a real NSButton
+        // checkbox (keyboard/AX reachable), client presentation only:
+        // it switches the target surface between the aspect-fit
+        // letterbox (default) and the centered aspect-fill crop (the
+        // Host is untouched; no packet is sent).
+        cropButton = NSButton(checkboxWithTitle: L10n.t("video.crop.button"),
+                              target: self,
+                              action: #selector(cropToggleAction))
+        let buttonsRow = NSStackView(views: [resizeButton, fullscreenButton,
+                                             cropButton])
         buttonsRow.orientation = .horizontal
         buttonsRow.spacing = 8
         videoSizeStatusLabel = makeLabel("")
@@ -1595,6 +1621,29 @@ final class AppController: NSObject, NSWindowDelegate,
         videoSizeStatusLabel.stringValue = ""
     }
 
+    /// "Crop to Fill" (P7, Area 8): toggle the TARGET video window's
+    /// CROP presentation — the CENTERED aspect-fill crop (the frame
+    /// FILLS the content rect; the symmetric overflow is cropped in
+    /// the CLIENT presentation only). CLIENT-PRESENTATION ONLY: no
+    /// host pixels are cropped, the Host window is never resized, and
+    /// NO packet is sent (the Host HWND geometry stays constant; the
+    /// synchronized-resize button remains the only resize path). The
+    /// toggle re-renders the retained last frame under the new
+    /// transform (`VideoSurfaceView.setCropMode`). Gated outcomes (no
+    /// target window) are surfaced, never silent (rule 6).
+    @objc private func cropToggleAction() {
+        guard let (windowID, _) = targetVideoWindow(),
+              let surface = surfaces[windowID] else {
+            videoSizeStatusLabel.stringValue =
+                L10n.t("video.crop.unavailable")
+            NSSound.beep()
+            cropButton.state = .off
+            return
+        }
+        surface.setCropMode(cropButton.state == .on)
+        videoSizeStatusLabel.stringValue = ""
+    }
+
     /// Host `resize_ack` (the typed reply to our `resize_request`;
     /// previously dropped by the `SignalingClient`'s `default:`
     /// branch): apply it to the model + report the APPLIED (post-clamp)
@@ -1622,7 +1671,9 @@ final class AppController: NSObject, NSWindowDelegate,
     /// the resize button enabled iff the model's gate holds (paired +
     /// the Host advertised RESIZE) and no request is in flight; the
     /// full-screen button's title/state follow the TARGET window's
-    /// `WindowFullScreenState`.
+    /// `WindowFullScreenState`; the crop checkbox (P7, Area 8) follows
+    /// the TARGET window's crop mode (the surface owns the per-window
+    /// state — presentation-only, the Host is untouched).
     private func refreshVideoSizeUI() {
         let paired = client.state == .paired
         let visible = paired && !surfaces.isEmpty
@@ -1639,6 +1690,12 @@ final class AppController: NSObject, NSWindowDelegate,
         } else {
             fullscreenButton.isEnabled = false
             fullscreenButton.title = L10n.t("video.fullscreen.button")
+        }
+        if let (windowID, _) = targetVideoWindow(),
+           let surface = surfaces[windowID] {
+            cropButton.state = surface.cropEnabled ? .on : .off
+        } else {
+            cropButton.state = .off
         }
     }
 
@@ -2115,6 +2172,11 @@ final class AppController: NSObject, NSWindowDelegate,
         fpsPopupIDs = []
         fpsStatusLabel.stringValue = ""
         surfaces.removeAll()
+        // P7 (Area 8): the crop checkbox follows the (now gone)
+        // per-window surface state — reset to the default OFF (the
+        // section hides on the next refresh, but a stale checked box
+        // would misrepresent the next session's default).
+        cropButton.state = .off
     }
 
     // MARK: Multi-window presentation (RW-C-007, role C-WINDOWS)

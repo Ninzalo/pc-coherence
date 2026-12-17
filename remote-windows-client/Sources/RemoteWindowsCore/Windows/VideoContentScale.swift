@@ -115,15 +115,32 @@ public enum VideoContentScale {
     ///
     /// Returns `nil` for a non-positive frame or content size (the
     /// same contract as `aspectFit`).
-    ///
-    /// P7 SEAM (RED): this seam currently DELEGATES to `aspectFit` —
-    /// the pre-fix behavior (crop not offered: the client only ever
-    /// letterboxed). The fix commit replaces the body with the real
-    /// centered aspect-fill math; the `VideoCropModeSuite` tests fail
-    /// against the delegation for exactly that symptom.
     public static func aspectFill(frameSize: CGSize,
                                   contentSize: CGSize) -> ContentFit? {
-        return aspectFit(frameSize: frameSize, contentSize: contentSize)
+        guard frameSize.width > 0, frameSize.height > 0,
+              contentSize.width > 0, contentSize.height > 0 else {
+            return nil
+        }
+        let scale = max(contentSize.width / frameSize.width,
+                        contentSize.height / frameSize.height)
+        // The CENTERED visible source sub-rectangle (frame physical
+        // px, bottom-left origin): the content rect shows this part of
+        // the frame scaled by `scale`; the symmetric overflow is
+        // cropped away. Because the sub-rect is centered, its origin
+        // is the same offset measured from either edge (the input
+        // inverse mapping's y-flip invariant).
+        let visible = CGSize(width: contentSize.width / scale,
+                             height: contentSize.height / scale)
+        let sourceOrigin = CGPoint(
+            x: (frameSize.width - visible.width) / 2.0,
+            y: (frameSize.height - visible.height) / 2.0)
+        // The presentation quad FILLS the content rect (no letterbox
+        // bars — the crop happens in the sampled source sub-rect, not
+        // in the quad).
+        return ContentFit(fitRect: CGRect(origin: .zero, size: contentSize),
+                          scaleFactor: scale,
+                          sourceRect: CGRect(origin: sourceOrigin,
+                                             size: visible))
     }
 
     /// The normalized SOURCE-texture rectangle (0...1, TOP-LEFT origin

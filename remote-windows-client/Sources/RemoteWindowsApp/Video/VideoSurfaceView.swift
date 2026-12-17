@@ -61,22 +61,33 @@ final class VideoSurfaceView: VideoFrameSink {
     /// modal dialog is open (RW-C-007); `nil` when unblocked.
     private var interactionBlocker: ModalInteractionBlockerView?
 
-    /// Minimal letterboxed-quad shader (FR-04): the full-quad corners
-    /// are mapped to the ASPECT-FIT rect (a uniform, computed on the
-    /// CPU by the pure `VideoContentScale.aspectFit` transform — the
-    /// same transform that fits fresh frames and the stale frame
-    /// during a resize transition). The fit rect is in DRAWABLE
-    /// PIXELS with a TOP-LEFT origin (Metal texture coordinates).
+    /// Minimal presentation-quad shader (FR-04 + P7): the full-quad
+    /// corners are mapped to the fit rect (a uniform, computed on the
+    /// CPU by the pure `VideoContentScale` transform — `aspectFit`
+    /// letterbox or `aspectFill` crop; the same transform fits fresh
+    /// frames and the stale frame during a resize transition), and the
+    /// quad samples the SOURCE UV sub-rect (`sourceUV` — the centered
+    /// visible crop; (0,0,1,1) = the full frame, letterbox sampling
+    /// unchanged). The fit rect is in DRAWABLE PIXELS with a TOP-LEFT
+    /// origin (Metal texture coordinates).
     private static let mslSource = """
     #include <metal_stdlib>
     using namespace metal;
 
     struct VideoUniforms {
         // Fit rect in drawable pixels, top-left origin: x, y, width,
-        // height (the pure aspect-fit letterbox transform, FR-04).
+        // height (the pure aspect-fit letterbox transform, FR-04; for
+        // the P7 crop transform this is the FULL content rect — the
+        // quad fills the view).
         float4 fitRectPx;
         // Drawable size in pixels (width, height).
         float2 drawablePx;
+        // P7 (Area 8) crop: the SOURCE sub-rect the quad samples,
+        // normalized (u, v origin + size), top-left origin (Metal
+        // texture space). (0, 0, 1, 1) = the FULL frame — the
+        // aspect-fit letterbox samples bit-identically to the pre-P7
+        // `uv = corner` path.
+        float4 sourceUV;
     };
 
     struct VSOut {
@@ -96,7 +107,10 @@ final class VideoSurfaceView: VideoFrameSink {
         out.position = float4(px.x * (2.0 / u.drawablePx.x) - 1.0,
                               1.0 - px.y * (2.0 / u.drawablePx.y),
                               0.0, 1.0);
-        out.uv = corner;
+        // P7 crop: sample the centered SOURCE sub-rect; for the
+        // letterbox fit sourceUV == (0,0,1,1) → uv == corner exactly.
+        out.uv = float2(u.sourceUV.x + corner.x * u.sourceUV.z,
+                        u.sourceUV.y + corner.y * u.sourceUV.w);
         return out;
     }
 
@@ -107,14 +121,21 @@ final class VideoSurfaceView: VideoFrameSink {
     }
     """
 
-    /// CPU mirror of the shader's `VideoUniforms` (24 valid bytes:
-    /// float4 + float2 — written into a fresh `MTLBuffer` per frame via
-    /// `makeBuffer(bytes:length:options:)`; the redesigned SDK 27.2
-    /// Metal overlay has no `setBytes`, so the buffer is bound with
-    /// `setVertexBuffers(_:offsets:range:)`).
+    /// CPU mirror of the shader's `VideoUniforms` (40 valid bytes:
+    /// float4 + float2 + float4 — `sourceUV` sits at offset 32 because
+    /// of the float4's 16-byte alignment; stride 48 — written into a
+    /// fresh `MTLBuffer` per frame via `makeBuffer(bytes:length:
+    /// options:)`; the redesigned SDK 27.2 Metal overlay has no
+    /// `setBytes`, so the buffer is bound with
+    /// `setVertexBuffers(_:offsets:range:)`). The MSL struct has the
+    /// SAME layout (float4 @0, float2 @16, float4 @32 — C alignment
+    /// rules), so the byte-for-byte mirror holds.
     private struct VideoUniforms {
         var fitRectPx: SIMD4<Float>
         var drawablePx: SIMD2<Float>
+        /// P7 (Area 8): the sampled source sub-rect (u0, v0, du, dv),
+        /// normalized, top-left origin; (0,0,1,1) = the full frame.
+        var sourceUV: SIMD4<Float>
     }
 
     /// The LAST decoded frame (task RW-C-011, FR-04 stale-frame
@@ -128,11 +149,13 @@ final class VideoSurfaceView: VideoFrameSink {
     /// Test/inspection surface for the stale-frame path.
     var hasLastFrame: Bool { lastPixelBuffer != nil }
     var lastDecodedFrameSize: CGSize { lastFrameSize }
-    /// The renderer's CURRENT aspect-fit letterbox fit (issues #7/#8,
-    /// HI-BOX-CLIENT-INPUT-FPS-FIX): set by every successful `render`
-    /// — the input path inverse-maps captured coordinates through the
-    /// SAME rect the frame is drawn into. Nil until the first frame
-    /// (the mapper falls back to the full-bounds mapping).
+    /// The renderer's CURRENT fit (issues #7/#8, HI-BOX-CLIENT-INPUT-
+    /// FPS-FIX; P7 Area 8: the aspect-fit letterbox, or the centered
+    /// CROP transform carrying the visible source sub-rect when crop
+    /// mode is on): set by every successful `render` — the input path
+    /// inverse-maps captured coordinates through the SAME rect the
+    /// frame is drawn into. Nil until the first frame (the mapper
+    /// falls back to the full-bounds mapping).
     private(set) var lastContentFit: ContentFit?
     /// The window's effective DPI in percent (the host window record's
     /// `dpiScalePercent`; the AppController sets it at creation and on
@@ -147,6 +170,31 @@ final class VideoSurfaceView: VideoFrameSink {
         InputRenderGeometry(contentFit: lastContentFit,
                             frameSize: lastFrameSize,
                             dpiScalePercent: dpiScalePercent)
+    }
+    /// P7 (Area 8) crop mode: the per-window presentation-transform
+    /// selector. `false` (DEFAULT) = the aspect-fit letterbox (FR-04 —
+    /// the pre-P7 presentation, unchanged); `true` = the CENTERED
+    /// aspect-fill CROP — the frame FILLS the content rect and the
+    /// symmetric overflow is cropped in the CLIENT presentation only
+    /// (the shader samples the centered source sub-rect via
+    /// `ContentFit.sourceRect`; the input inverse-mapping follows the
+    /// SAME transform). CLIENT-PRESENTATION ONLY: the crop never crops
+    /// host pixels, never resizes the host window, and sends NO
+    /// protocol packet — the host window/HWND geometry stays constant
+    /// while crop is on (the synchronized-resize affordance remains
+    /// the only resize path). Toggled by the AppController's "Crop to
+    /// Fill" checkbox (`setCropMode`).
+    var cropEnabled = false
+
+    /// Toggle the crop presentation and re-render the RETAINED last
+    /// frame under the new transform (the stale-frame path, FR-04) —
+    /// the toggle takes effect immediately, no new frame required, no
+    /// black flash. Idempotent (a no-op when the mode is unchanged).
+    /// Presentation-only: NOTHING is sent to the Windows Host.
+    func setCropMode(_ enabled: Bool) {
+        guard cropEnabled != enabled else { return }
+        cropEnabled = enabled
+        redrawLastFrame()
     }
     /// The window's current content size (points) — the fit transform's
     /// content input (the capture view IS the content view).
@@ -339,8 +387,17 @@ final class VideoSurfaceView: VideoFrameSink {
         let frameSize = CGSize(width: CVPixelBufferGetWidth(pixelBuffer),
                                height: CVPixelBufferGetHeight(pixelBuffer))
         let contentPt = contentPointSize
-        guard let fit = VideoContentScale.aspectFit(frameSize: frameSize,
-                                                    contentSize: contentPt) else {
+        // P7 (Area 8): the presentation transform — the aspect-fit
+        // letterbox by DEFAULT (FR-04, unchanged), or the CENTERED
+        // aspect-fill CROP when the window's crop mode is on. Crop is
+        // CLIENT-PRESENTATION ONLY: no host pixels are cropped, the
+        // host window is never resized, and no packet is sent.
+        let fit = cropEnabled
+            ? VideoContentScale.aspectFill(frameSize: frameSize,
+                                           contentSize: contentPt)
+            : VideoContentScale.aspectFit(frameSize: frameSize,
+                                          contentSize: contentPt)
+        guard let fit else {
             // The content is not laid out (zero-sized) yet: nothing to
             // fit. The next frame or redraw presents it — never a
             // distorted one. (V7: logged at debug — a benign transient
@@ -357,13 +414,23 @@ final class VideoSurfaceView: VideoFrameSink {
         let drawablePx = layer.drawableSize
         let rx = contentPt.width > 0 ? drawablePx.width / contentPt.width : 1
         let ry = contentPt.height > 0 ? drawablePx.height / contentPt.height : 1
+        // P7 (Area 8): the SOURCE UV rect the quad samples — the
+        // centered visible sub-rect of the crop transform, normalized
+        // + y-flipped into Metal texture space (top-left origin).
+        // `sourceRect == nil` (aspect-fit letterbox) = the FULL
+        // texture (0,0,1,1): sampling stays bit-identical to the
+        // pre-P7 `uv = corner` path.
+        let uvRect = VideoContentScale.sourceUVRect(of: fit,
+                                                    frameSize: frameSize)
         var uniforms = VideoUniforms(
             fitRectPx: SIMD4(Float(fit.fitRect.minX * rx),
                              Float((contentPt.height - fit.fitRect.maxY) * ry),
                              Float(fit.fitRect.width * rx),
                              Float(fit.fitRect.height * ry)),
             drawablePx: SIMD2(Float(drawablePx.width),
-                              Float(drawablePx.height)))
+                              Float(drawablePx.height)),
+            sourceUV: SIMD4(Float(uvRect.minX), Float(uvRect.minY),
+                            Float(uvRect.width), Float(uvRect.height)))
         guard let device else {
             Self.log.error("render: frame dropped — device nil (window=\(self.windowID, privacy: .public))")
             return

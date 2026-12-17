@@ -41,10 +41,13 @@ import CoreGraphics
 /// (`VideoSurfaceView.currentInputGeometry`).
 public struct InputRenderGeometry: Equatable {
     /// The renderer's CURRENT fit (`VideoContentScale.aspectFit` of
-    /// the last presented frame into the content size) — the SAME
-    /// rect the frame is drawn into (content points, bottom-left
-    /// origin). `nil` = no frame presented yet (the mapper falls
-    /// back to the full-bounds mapping).
+    /// the last presented frame into the content size — or, P7 (Area
+    /// 8), the centered `aspectFill` CROP transform when the window's
+    /// crop mode is on; the fit carries the visible source sub-rect
+    /// in `sourceRect` when cropped) — the SAME rect the frame is
+    /// drawn into (content points, bottom-left origin). `nil` = no
+    /// frame presented yet (the mapper falls back to the full-bounds
+    /// mapping).
     public let contentFit: ContentFit?
     /// The last presented frame's size (physical px) — the space the
     /// fit rect scales out of; the wire's LOGICAL coordinates are
@@ -128,17 +131,21 @@ public enum RemoteInputMapper {
     /// bottom-left origin, points) → integer CLIENT-area coordinates
     /// with TOP-LEFT origin for the wire.
     ///
-    /// WITH render state (`geometry` — the renderer's CURRENT
-    /// aspect-fit letterbox fit, issues #7/#8), the point is
-    /// INVERSE-mapped through the SAME fit rect the frame is drawn
-    /// into: the wire coordinate is the point's position within the
-    /// fitted frame, converted to LOGICAL client coordinates (the
-    /// frame is physical px; the host multiplies by
-    /// `dpiScalePercent / 100` — `input_router.cpp` `mapPoint`). The
-    /// y axis is flipped in frame space (AppKit bottom-left → wire
-    /// top-left). Points inside a letterbox bar extrapolate outside
-    /// the client area — preserved, NOT clamped (the existing
-    /// no-clamp contract; the host does not clamp).
+    /// WITH render state (`geometry` — the renderer's CURRENT fit:
+    /// the aspect-fit letterbox, or — P7 (Area 8) — the centered
+    /// aspect-fill CROP transform whose `sourceRect` carries the
+    /// visible source sub-rect), the point is INVERSE-mapped through
+    /// the SAME fit the frame is drawn into: the wire coordinate is
+    /// the point's position within the fitted frame, converted to
+    /// LOGICAL client coordinates (the frame is physical px; the
+    /// host multiplies by `dpiScalePercent / 100` — `input_router.cpp`
+    /// `mapPoint`). In CROP mode the visible source sub-rect's origin
+    /// is added, so a click maps to the correct VISIBLE source
+    /// location (the cropped-away columns/bands are unreachable from
+    /// inside the view). The y axis is flipped in frame space (AppKit
+    /// bottom-left → wire top-left). Points inside a letterbox bar
+    /// extrapolate outside the client area — preserved, NOT clamped
+    /// (the existing no-clamp contract; the host does not clamp).
     ///
     /// WITHOUT render state (nothing presented yet — or a degenerate
     /// fit/frame size), the legacy full-bounds mapping applies: only
@@ -162,9 +169,29 @@ public enum RemoteInputMapper {
         // (the host multiplies by dpi/100 — input_router.cpp mapPoint).
         let dpiRatio: CGFloat = g.dpiScalePercent == 0
             ? 1.0 : CGFloat(g.dpiScalePercent) / 100.0
-        // View point → frame physical px (the fit rect's own space).
-        let frameX = (point.x - fit.fitRect.minX) / fit.scaleFactor
-        let frameY = (point.y - fit.fitRect.minY) / fit.scaleFactor
+        // P7 (Area 8) crop mode: the fit may carry the CENTERED visible
+        // source sub-rectangle (`ContentFit.sourceRect` — frame physical
+        // px, bottom-left origin) of the aspect-fill crop transform: the
+        // SAME transform the frame is drawn with. The additive origin
+        // translates the view point into the sub-rect's frame space, so
+        // a click maps to the correct VISIBLE source location (the
+        // cropped-away columns/bands are unreachable from inside the
+        // view; points outside the view keep extrapolating per the
+        // no-clamp contract below). `sourceRect == nil` (the aspect-fit
+        // letterbox — the pre-P7 presentation) adds ZERO: the explicit
+        // branch keeps that path byte-identical to the pre-P7 formula.
+        let frameX: CGFloat
+        let frameY: CGFloat
+        if let sourceRect = fit.sourceRect {
+            frameX = (point.x - fit.fitRect.minX) / fit.scaleFactor
+                + sourceRect.minX
+            frameY = (point.y - fit.fitRect.minY) / fit.scaleFactor
+                + sourceRect.minY
+        } else {
+            // View point → frame physical px (the fit rect's own space).
+            frameX = (point.x - fit.fitRect.minX) / fit.scaleFactor
+            frameY = (point.y - fit.fitRect.minY) / fit.scaleFactor
+        }
         // Frame physical px → wire logical client coordinates, y-flipped
         // (AppKit bottom-left → wire top-left). Points in a letterbox
         // bar extrapolate outside the client area — preserved, NOT
