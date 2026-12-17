@@ -1,8 +1,8 @@
 
 // RW-H-020 (H-WINDOWS, plan FR-04 host half): the portable
 // window-resize service. See core/resize_service.hpp for the
-// documented SIZE-ONLY / CLAMP / bounds / minimized / maximized /
-// emission semantics.
+// documented SIZE-ONLY / CLAMP / ack-truthfulness (P4a) / bounds /
+// minimized / maximized / emission semantics.
 
 #include "core/resize_service.hpp"
 
@@ -109,9 +109,33 @@ protocol::ResizeAck WindowResizeService::handle(
     r.error_code = "resize_failed";
     return r;
   }
+
+  // P4a (D1d secondary finding — ACK TRUTHFULNESS): report the rect
+  // the window ACTUALLY has, RE-READ through the seam after the
+  // platform resize — NOT a tautological echo of the clamped request.
+  // The window's own state is the source of truth (the same principle
+  // the registry geometry observation follows, RW-H-017): a
+  // WM_WINDOWPOSCHANGING veto or a platform constraint snap makes the
+  // applied rect differ from the request, and the client must be told
+  // the truth (the proto contract: actual_* = "Actual source
+  // dimensions after the operation"). Post-DPI-fix (Per-Monitor v2
+  // manifest) the re-read is in PHYSICAL pixels — the space the wire
+  // request lives in and the space the client expects on
+  // actual_width_px / actual_height_px (no conversion; a conversion
+  // would re-break the DPI fix).
+  // A FAILED re-read (platform query failure) falls back to the
+  // clamped request: the resize call itself succeeded, so the ack
+  // never turns a successful resize into a failure — and the
+  // re-announce remains the client's authoritative geometry source.
+  uint32_t applied_w = w;
+  uint32_t applied_h = h;
+  if (!control_->queryAppliedSize(rec->hwnd, applied_w, applied_h)) {
+    applied_w = w;  // documented fallback (outputs are untouched on
+    applied_h = h;  // failure by contract — defensive re-set)
+  }
   r.ok = true;
-  r.actual_width_px = w;
-  r.actual_height_px = h;
+  r.actual_width_px = applied_w;
+  r.actual_height_px = applied_h;
   return r;
 }
 

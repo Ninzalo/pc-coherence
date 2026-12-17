@@ -20,16 +20,26 @@
 //     client's presentation resize.
 //   * CLAMP (the chosen documented behavior — clamp, not reject): a
 //     requested size outside [min, max] is clamped to the bounds and
-//     the clamp result is what gets applied AND what the ack reports
-//     in actual_width_px / actual_height_px. Rationale: a presentation
-//     resize that exceeds the source's possible range should land at
-//     the closest possible source size (the client then follows the
-//     re-announced source geometry, RW-H-017) rather than hard-fail;
-//     the ack always tells the client the size that was actually
-//     applied. A ZERO dimension is rejected (typed "invalid_size",
-//     nothing executed) — the wire validation (invalid_dimensions)
-//     already drops such requests; the check is defensive for direct
-//     service calls.
+//     the clamp result is what gets APPLIED (the platform call).
+//     Rationale: a presentation resize that exceeds the source's
+//     possible range should land at the closest possible source size
+//     (the client then follows the re-announced source geometry,
+//     RW-H-017) rather than hard-fail. A ZERO dimension is rejected
+//     (typed "invalid_size", nothing executed) — the wire validation
+//     (invalid_dimensions) already drops such requests; the check is
+//     defensive for direct service calls.
+//   * ACK TRUTHFULNESS (P4a, D1d secondary finding): the ack does NOT
+//     echo the clamped request — after the platform resize the service
+//     RE-READS the window's actually-applied rect through the seam
+//     (queryAppliedSize) and reports THAT in actual_width_px /
+//     actual_height_px ("Actual source dimensions after the
+//     operation"). The window's own state is the source of truth: a
+//     WM_WINDOWPOSCHANGING veto or a platform constraint snap is
+//     honestly reported (the client then follows the re-announced
+//     geometry, RW-H-017). In the normal case the re-read equals the
+//     clamp result; a FAILED re-read falls back to the clamped request
+//     (documented in handle() — a successful resize is never turned
+//     into a reported failure by an unverifiable re-read).
 //   * BOUNDS: min = max(the window's minimum tracking size as the
 //     platform reports it, the documented 64x64 floor); max = min(the
 //     work area of the monitor containing the window as the platform
@@ -161,7 +171,13 @@ class WindowResizeService {
   // executed). Returns the typed ResizeAck to send back (window_id
   // echoed). Result semantics:
   //   ok          -> ok=true, error_code empty, actual_width_px /
-  //                  actual_height_px = the APPLIED (post-clamp) size
+  //                  actual_height_px = the ACTUALLY-APPLIED size
+  //                  (re-read through the seam after the platform
+  //                  resize — P4a ack truthfulness; normally the
+  //                  post-clamp size, the real rect when the window
+  //                  kept a different one; the clamped request only
+  //                  as the documented fallback when the re-read
+  //                  fails)
   //   not_paired  -> ok=false, error_code "not_paired"
   //   invalid     -> ok=false, error_code "invalid_size" (a zero
   //                  dimension — defensive; the wire validation

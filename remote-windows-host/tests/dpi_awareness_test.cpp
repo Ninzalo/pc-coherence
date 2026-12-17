@@ -343,17 +343,43 @@ TEST(DpiAwareness, ProtectedGeometryContractsUnchanged) {
                 "enc->start(record.width_px, record.height_px, cfg.fps_hint)"),
             std::string::npos);
 
-  // (e) Resize bounds / clamp + the P4a ack echo — core/resize_service.cpp
-  //     /.hpp (the ack echo stays a SEPARATE packet; pinning it here keeps
-  //     it from being bundled into this fix silently).
+  // (e) Resize bounds / clamp + ack truthfulness (P4a) —
+  //     core/resize_service.cpp/.hpp. The clamp math + the floor/
+  //     ceiling constants stay FROZEN (the DPI fix's no-change guard;
+  //     D1d fix shape: P4a must not touch the clamp math). The ack
+  //     echo pins (r.actual_width_px = w / r.actual_height_px = h)
+  //     were removed DELIBERATELY by P4a — the separate packet this
+  //     pin existed to guard for (pre-P4a note: "the ack echo stays
+  //     a SEPARATE packet; pinning it here keeps it from being
+  //     bundled into this fix silently"). The ack now reports the
+  //     rect RE-READ through the seam after the platform resize (the
+  //     actually-applied rect, not the tautological clamped-request
+  //     echo; D1d secondary finding). These pins guard the post-P4a
+  //     contract.
   const std::string rs = ReadHostSource("core/resize_service.cpp");
   EXPECT_NE(rs.find("std::clamp(req.client_width_px, min_w, max_w)"),
             std::string::npos);
   EXPECT_NE(rs.find("std::clamp(req.client_height_px, min_h, max_h)"),
             std::string::npos);
-  EXPECT_NE(rs.find("r.actual_width_px = w;"), std::string::npos);
-  EXPECT_NE(rs.find("r.actual_height_px = h;"), std::string::npos);
+  // P4a (D1d secondary): the re-read goes through the seam AFTER the
+  // platform resize and the ack carries the re-read rect; a failed
+  // re-read falls back to the clamped request (documented).
+  EXPECT_NE(rs.find("control_->queryAppliedSize(rec->hwnd, applied_w, "
+                    "applied_h)"),
+            std::string::npos);
+  EXPECT_NE(rs.find("r.actual_width_px = applied_w;"), std::string::npos);
+  EXPECT_NE(rs.find("r.actual_height_px = applied_h;"), std::string::npos);
+  // The echo shape is GONE: the ack must NOT be built from the
+  // clamped-request variables (the tautology P4a removes).
+  EXPECT_EQ(rs.find("r.actual_width_px = w;"), std::string::npos);
+  EXPECT_EQ(rs.find("r.actual_height_px = h;"), std::string::npos);
   const std::string rsh = ReadHostSource("core/resize_service.hpp");
   EXPECT_NE(rsh.find("floor_min_width_px(64)"), std::string::npos);
   EXPECT_NE(rsh.find("ceiling_max_width_px(38400)"), std::string::npos);
+  // P4a seam: the applied-rect re-read is part of the portable seam
+  // contract (physical pixels; NO DPI conversion — the DPI fix's
+  // coordinate behavior is untouched).
+  EXPECT_NE(rsh.find("virtual bool queryAppliedSize(const std::string& "
+                     "hwnd_key,"),
+            std::string::npos);
 }
