@@ -35,7 +35,18 @@
 //                   longer terminal — it falls through to the
 //                   exit-wait (the authoritative "did the app
 //                   actually exit?" check), so a slow-closing window
-//                   whose process exits within the budget reports ok
+//                   whose process exits within the budget reports ok.
+//                   FIX-P6-RESUME-ON-REFUSAL (2026-12-17): for the
+//                   PACKAGED (no-retained-handle) class, a first
+//                   attempt ending WITHOUT an observed exit is
+//                   followed by ONE bounded resume-then-close second
+//                   attempt (one registry-resolved-window activate +
+//                   a bounded settle + a re-post + the SAME bounded
+//                   exit-wait); close_refused is returned only if the
+//                   app STILL has not exited after both bounded
+//                   attempts. Healthy closes never see the resume
+//                   step; handle-retained classic launches are
+//                   unchanged.
 //   close_failed  - internal failure while performing the close (no
 //                   live window to close, WM_CLOSE post failed)
 //
@@ -54,6 +65,14 @@
 //     MAIN-window stop-streaming policy is a different, unchanged
 //     behavior of WindowActionService and is NOT used here:
 //     close_app ALWAYS asks the application to quit.
+//     FIX-P6-RESUME-ON-REFUSAL (2026-12-17): the resume-on-refusal
+//     second attempt for the degraded PACKAGED class also uses this
+//     seam — IWindowControl::activate (ONE bounded attempt on the
+//     registry-resolved session window; the result is ADVISORY: the
+//     documented foreground-lock limitation must not abort the
+//     bounded second attempt). Full design + the recorded foreground
+//     product decision + the mechanism-A follow-up seam + the
+//     reliability caveat: the FIX-P6 block in core/app_close_service.cpp.
 //   - IProcessWaiter performs the bounded process-exit wait (the
 //     "did the app actually exit?" decision behind ok = true).
 //     FIX-CLOSEAPP-WAIT (2026-12-13): AppCloseService consumes this
@@ -192,6 +211,27 @@ class AppCloseService {
                                   bool paired) const;
 
  private:
+  // FIX-P6-RESUME-ON-REFUSAL: resolve the session's target window
+  // through the LIVE registry (the same rules as the initial
+  // resolution in handle(): MAIN-role preference, session-member
+  // fallback). Used by the resume-on-refusal step so the activate /
+  // re-post only ever target a window the registry STILL tracks —
+  // never the pre-attempt snapshot token (a destroyed window's HWND
+  // value can be recycled by Windows for an unrelated window;
+  // posting to it would be a blind post — plan Forbidden).
+  std::optional<WindowRecord> resolveSessionWindow(
+      const LaunchSession& session) const;
+  // FIX-P6-RESUME-ON-REFUSAL: the bounded exit-wait polling loop
+  // (the FIX-CLOSEAPP-WAIT / FIX-CLOSEAPP-PACKAGED-PID shape),
+  // extracted so the resume second attempt runs the IDENTICAL
+  // bounded loop — same call-count cap, same slice cap, same budget
+  // (the budgets are UN-INFLATED: close_wait_ms / exit_wait_budget_ms
+  // / exit_poll_interval_ms unchanged; the P6 probe's budget finding
+  // forbids inflation). Returns StillRunning when no waiter is wired
+  // (an unverified exit is never ok).
+  ProcessExitWait boundedExitWait(uint32_t wait_pid,
+                                  void* process_handle) const;
+
   const LaunchService* launch_;
   const WindowRegistry* registry_;
   IWindowControl* control_;

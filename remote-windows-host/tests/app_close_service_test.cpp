@@ -638,7 +638,13 @@ TEST(AppCloseService, CloseRefusedWhenProcessSurvivesTheWait) {
   EXPECT_EQ(r.error_code, "close_refused");
   EXPECT_FALSE(r.ok);
   EXPECT_FALSE(r.safe_message.empty());
-  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  // FIX-P6-RESUME-ON-REFUSAL pin co-change: this harness session
+  // retains NO process handle (FakeLauncher default), so the first
+  // attempt ending without an observed exit triggers the bounded
+  // resume second attempt (activate + re-post): the close is posted
+  // TWICE (once per bounded attempt). The refusal OUTCOME is
+  // unchanged: a process that never exits is refused.
+  ASSERT_EQ(h.control.close_posts.size(), 2u);
   // FIX-CLOSEAPP-WAIT: the process-exit wait is now a bounded
   // polling loop, so the seam is consulted repeatedly up to the exit
   // budget (the exact bounded shape — call cap, slice cap, total
@@ -663,7 +669,11 @@ TEST(AppCloseService, CloseRefusedWhenWindowDecisionRefused) {
   auto r = h.service.handle(h.req(), /*paired=*/true);
   EXPECT_EQ(r.error_code, "close_refused");
   EXPECT_FALSE(r.safe_message.empty());
-  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  // FIX-P6-RESUME-ON-REFUSAL pin co-change: this harness session
+  // retains NO process handle, so the Refused + no-exit first
+  // attempt triggers the bounded resume second attempt (re-post):
+  // two close posts. The refusal outcome is unchanged.
+  ASSERT_EQ(h.control.close_posts.size(), 2u);
   // The process-exit wait IS consulted now (pre-fix it was skipped on
   // the Refused path — the false-negative source).
   EXPECT_FALSE(h.waiter.waits.empty());
@@ -801,7 +811,10 @@ TEST(AppCloseService, EarlyExitReturnsPromptlyWithoutDrainingBudget) {
 // (which also models a seam error-returning instantly) cannot spin —
 // the loop is call-count capped (ceil(4000/200) = 20), every slice
 // is capped at the poll interval, and the total requested wait never
-// exceeds the exit budget.
+// exceeds the exit budget. FIX-P6-RESUME-ON-REFUSAL: this harness
+// session retains NO handle, so the stuck process also triggers the
+// bounded resume second attempt — 20 slices + 1 settle + 20 slices
+// (the SAME per-attempt bounds, twice; the budgets are un-inflated).
 TEST(AppCloseService, StuckProcessIsRefusedAfterBoundedPolling) {
   CloseHarness h;
   h.waiter.result = core::ProcessExitWait::StillRunning;
@@ -809,17 +822,18 @@ TEST(AppCloseService, StuckProcessIsRefusedAfterBoundedPolling) {
   EXPECT_EQ(r.error_code, "close_refused");
   EXPECT_FALSE(r.ok);
   EXPECT_FALSE(r.safe_message.empty());
-  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  ASSERT_EQ(h.control.close_posts.size(), 2u);  // FIX-P6: one per attempt
   // Bounded polling, default budget 4000 ms / interval 200 ms:
-  // at most 20 slice waits, each <= 200 ms, total <= 4000 ms.
+  // at most 20 + 1 settle + 20 slice waits, each <= 200 ms, total
+  // <= 8200 ms (two bounded attempts — budgets un-inflated).
   ASSERT_FALSE(h.waiter.waits.empty());
-  EXPECT_LE(h.waiter.waits.size(), 20u);
+  EXPECT_LE(h.waiter.waits.size(), 41u);
   uint64_t total_ms = 0;
   for (const auto& w : h.waiter.waits) {
     EXPECT_LE(w.timeout_ms, 200u);
     total_ms += w.timeout_ms;
   }
-  EXPECT_LE(total_ms, 4000u);
+  EXPECT_LE(total_ms, 8200u);
 }
 
 // ------------------------------------- FIX-CLOSEAPP-DECISION-WAIT (RED)
@@ -874,6 +888,10 @@ TEST(AppCloseService, WindowRefusedButProcessExitsWithinBudgetIsOk) {
 // (close_wait_ms=300, unchanged) + exit-wait (<= exit_wait_budget_ms=
 // 4000) => <= ~4.3 s worst case for BOTH decision outcomes. The polling
 // stays bounded: <= 20 slice waits, each <= 200 ms, total <= 4000 ms.
+// FIX-P6-RESUME-ON-REFUSAL: this harness session retains NO handle, so
+// the stuck window + process also trigger the bounded resume second
+// attempt — 20 slices + 1 settle + 20 slices, total <= 8200 ms (the
+// SAME per-attempt bounds, twice; the budgets are un-inflated).
 TEST(AppCloseService, StuckWindowIsRefusedAfterBoundedExitPolling) {
   CloseHarness h;
   h.control.close_outcome = core::WindowCloseOutcome::Refused;
@@ -882,19 +900,21 @@ TEST(AppCloseService, StuckWindowIsRefusedAfterBoundedExitPolling) {
   EXPECT_EQ(r.error_code, "close_refused");
   EXPECT_FALSE(r.ok);
   EXPECT_FALSE(r.safe_message.empty());
-  // The window-decision slice is unchanged (300 ms).
-  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  // The window-decision slice is unchanged (300 ms); FIX-P6: the
+  // close is posted twice (once per bounded attempt, same slice).
+  ASSERT_EQ(h.control.close_posts.size(), 2u);
   EXPECT_EQ(h.control.close_posts[0].wait_ms, 300u);
+  EXPECT_EQ(h.control.close_posts[1].wait_ms, 300u);
   // The exit-wait RAN (pre-fix it was unreachable on the Refused path)
-  // and stayed bounded.
+  // and stayed bounded — twice (20 + 1 settle + 20 slices).
   ASSERT_FALSE(h.waiter.waits.empty());
-  EXPECT_LE(h.waiter.waits.size(), 20u);
+  EXPECT_LE(h.waiter.waits.size(), 41u);
   uint64_t total_ms = 0;
   for (const auto& w : h.waiter.waits) {
     EXPECT_LE(w.timeout_ms, 200u);
     total_ms += w.timeout_ms;
   }
-  EXPECT_LE(total_ms, 4000u);
+  EXPECT_LE(total_ms, 8200u);
 }
 
 // Prompt resolution on the new path: if the process has ALREADY exited
@@ -1029,7 +1049,11 @@ TEST(AppCloseService, PackagedAppFastCloseUsesCapturedWindowOwnerPid) {
 // polling stays bounded: <= 20 slice waits, each <= 200 ms, total
 // <= 4000 ms. (Pre-fix this test ALSO refuses, but on the blind broker
 // pid — the pid assertion below is what makes it a true regression
-// guard for the fix.)
+// guard for the fix.) FIX-P6-RESUME-ON-REFUSAL: the stuck packaged
+// close (no retained handle + no observed exit) now ALSO runs the
+// bounded resume second attempt — 20 slices + 1 settle + 20 slices,
+// total <= 8200 ms (the SAME per-attempt bounds, twice; the budgets
+// are un-inflated) — and the refusal stays honest.
 TEST(AppCloseService, PackagedAppStuckRealProcessIsRefusedAfterBoundedBudget) {
   PackagedCloseHarness h;
   h.control.close_outcome = core::WindowCloseOutcome::Refused;
@@ -1047,16 +1071,18 @@ TEST(AppCloseService, PackagedAppStuckRealProcessIsRefusedAfterBoundedBudget) {
   ASSERT_FALSE(waiter.waits.empty());
   for (const auto& w : waiter.waits)
     EXPECT_EQ(w.pid, PackagedCloseHarness::kRealPid);
-  EXPECT_LE(waiter.waits.size(), 20u);
+  EXPECT_LE(waiter.waits.size(), 41u);  // FIX-P6: 20 + 1 settle + 20
   uint64_t total_ms = 0;
   for (const auto& w : waiter.waits) {
     EXPECT_LE(w.timeout_ms, 200u);
     total_ms += w.timeout_ms;
   }
-  EXPECT_LE(total_ms, 4000u);
-  // The window-decision slice is unchanged (300 ms).
-  ASSERT_EQ(h.control.close_posts.size(), 1u);
+  EXPECT_LE(total_ms, 8200u);  // FIX-P6: two bounded attempts
+  // The window-decision slice is unchanged (300 ms); FIX-P6: the
+  // close is posted twice (once per bounded attempt, same slice).
+  ASSERT_EQ(h.control.close_posts.size(), 2u);
   EXPECT_EQ(h.control.close_posts[0].wait_ms, 300u);
+  EXPECT_EQ(h.control.close_posts[1].wait_ms, 300u);
 }
 
 // ------------------------- FIX-P6-RESUME-ON-REFUSAL (RED, 2026-12-17)
