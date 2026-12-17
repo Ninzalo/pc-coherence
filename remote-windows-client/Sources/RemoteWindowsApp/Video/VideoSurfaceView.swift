@@ -48,6 +48,15 @@ final class VideoSurfaceView: VideoFrameSink {
         get { captureView.shortcutInputDecision }
         set { captureView.shortcutInputDecision = newValue }
     }
+    /// P5 (D1e): the geometry-reframe guard, supplied by the
+    /// AppController at surface creation — it returns false while this
+    /// window's `WindowFullScreenState` is `.fullScreen` or a
+    /// transition is in progress. Then `update(frame:)` must NOT
+    /// setFrame: `frameRect(forContentRect:)` returns the bare content
+    /// rect against a borderless/full-screen window (titlebar loss +
+    /// reposition), which is the fullscreen-exit degradation. `nil` =
+    /// no guard (reframe allowed — no state machine for this window).
+    var geometryReframeGuard: (() -> Bool)?
     /// Interaction blocker over the content view while a Host-side
     /// modal dialog is open (RW-C-007); `nil` when unblocked.
     private var interactionBlocker: ModalInteractionBlockerView?
@@ -433,6 +442,15 @@ final class VideoSurfaceView: VideoFrameSink {
     func update(title: String? = nil, frame: NSRect? = nil) {
         if let title { window.title = title }
         if let frame {
+            // P5 (D1e) reframe guard: never reframe while the window
+            // is full-screen or mid-transition — frameRect(
+            // forContentRect:) returns the bare content rect against a
+            // borderless/full-screen window, resetting it (titlebar
+            // loss + reposition) and corrupting the exit transition.
+            // The title above is geometry-free and still applies.
+            if let geometryReframeGuard, !geometryReframeGuard() {
+                return
+            }
             let contentRect = NSRect(origin: frame.origin,
                                      size: NSSize(width: max(frame.width, 320),
                                                   height: max(frame.height, 240)))

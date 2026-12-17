@@ -38,6 +38,19 @@
 // pinned by the cases added with the fix — the Core API they exercise
 // did not exist pre-fix, so a behavioral RED in a COMPILING
 // configuration is not possible for this App-target defect.
+//
+// CASES (1-4 are the pre-fix source-shape discriminators; 5-6 are the
+// behavioral contract guards through the real Core type, added with
+// the fix):
+// 1. fullscreenEnterSavesThePreFullScreenWindow — capture half.
+// 2. fullscreenExitRestoresTheSavedPreFullScreenWindow — assert half.
+// 3. geometryReframeIsGuardedAgainstFullScreenState — the reframe guard.
+// 4. reframeGuardIsWiredToThePerWindowFullScreenState — the wiring.
+// 5. exitRestoreContractRoundTripsTheSavedSnapshot — behavioral: the
+//    state captured on enter is EXACTLY what gets re-asserted on exit
+//    (first-save-wins, consume-on-exit, fresh capture next episode).
+// 6. reframeGuardBlocksFullScreenAndTransitionStates — behavioral: the
+//    guard truth table (allowed ONLY when windowed) + reset hygiene.
 #if DEBUG
 import Foundation
 @testable import RemoteWindowsCore
@@ -229,6 +242,84 @@ enum FullScreenExitRestoreSuite {
                 "the wired guard must consult the window's fullscreen "
                 + "state (allowsGeometryReframe: false while .fullScreen "
                 + "or in transition)")
+        },
+        .case("exitRestoreContractRoundTripsTheSavedSnapshot") {
+            // Behavioral contract through the REAL WindowFullScreenState
+            // (P5/D1e): the state captured on enter is EXACTLY what gets
+            // re-asserted on exit — the exit-restore contract itself.
+            let fs = WindowFullScreenState()
+            // The pre-fullscreen window state (the D1e window shape:
+            // 678×531 content + the 28pt titlebar = the 559 frame).
+            let pre = PreFullScreenSnapshot(
+                frame: CGRect(x: 100, y: 200, width: 678, height: 559),
+                styleMaskRawValue: 0b1111,
+                titlebarVisible: true)
+            // ENTER: capture, then the delegate-fed transitions.
+            fs.savePreFullScreen(pre)
+            fs.willEnterFullScreen()
+            fs.didEnterFullScreen()
+            // A duplicate/out-of-band willEnter DURING the episode must
+            // NOT overwrite the saved snapshot with the transitioning
+            // (full-screen-sized) frame — first-save-wins.
+            fs.savePreFullScreen(PreFullScreenSnapshot(
+                frame: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+                styleMaskRawValue: 0,
+                titlebarVisible: false))
+            // EXIT: the delegate-fed transitions, then the restore is
+            // consumed — and it is EXACTLY the pre-fullscreen snapshot.
+            fs.willExitFullScreen()
+            fs.didExitFullScreen()
+            let restored = fs.takePreFullScreenRestore()
+            harness.expectEqual(restored, pre,
+                "the exit re-asserts EXACTLY the pre-fullscreen snapshot "
+                + "captured on enter (frame + styleMask + titlebar); a "
+                + "duplicate willEnter must not corrupt the restore target")
+            harness.expectEqual(restored?.frame, pre.frame,
+                "the restored frame rect is the saved (titlebar-included) frame")
+            harness.expectEqual(restored?.titlebarVisible, true,
+                "the restored snapshot records the titlebar as visible")
+            harness.expect(fs.takePreFullScreenRestore() == nil,
+                "the snapshot is CONSUMED on exit — no stale restore target")
+            // A fresh enter episode captures a fresh windowed state.
+            let pre2 = PreFullScreenSnapshot(
+                frame: CGRect(x: 50, y: 60, width: 800, height: 628),
+                styleMaskRawValue: 0b1111,
+                titlebarVisible: true)
+            fs.savePreFullScreen(pre2)
+            harness.expectEqual(fs.takePreFullScreenRestore(), pre2,
+                "the next enter captures the next windowed state")
+        },
+        .case("reframeGuardBlocksFullScreenAndTransitionStates") {
+            // Behavioral contract through the REAL WindowFullScreenState
+            // (P5/D1e): the geometry-reframe guard — the host-geometry
+            // reframe path must NOT setFrame while the window is
+            // full-screen or mid-transition (the unguarded setFrame IS
+            // the degradation), and must be allowed when windowed.
+            let fs = WindowFullScreenState()
+            harness.expectEqual(fs.allowsGeometryReframe, true,
+                "windowed → reframe allowed")
+            fs.willEnterFullScreen()
+            harness.expectEqual(fs.allowsGeometryReframe, false,
+                "enteringFullScreen → reframe BLOCKED")
+            fs.didEnterFullScreen()
+            harness.expectEqual(fs.allowsGeometryReframe, false,
+                "fullScreen → reframe BLOCKED")
+            fs.willExitFullScreen()
+            harness.expectEqual(fs.allowsGeometryReframe, false,
+                "exitingFullScreen → reframe BLOCKED")
+            fs.didExitFullScreen()
+            harness.expectEqual(fs.allowsGeometryReframe, true,
+                "windowed after exit → reframe allowed again")
+            // Teardown hygiene: reset (window removal / session
+            // teardown) clears the pending restore too — no state
+            // outlives the window it describes.
+            fs.savePreFullScreen(PreFullScreenSnapshot(
+                frame: .zero, styleMaskRawValue: 0b1111, titlebarVisible: true))
+            fs.reset()
+            harness.expect(fs.takePreFullScreenRestore() == nil,
+                "reset clears the pending restore (no state outlives the window)")
+            harness.expectEqual(fs.allowsGeometryReframe, true,
+                "reset → windowed → reframe allowed")
         },
     ]
 }

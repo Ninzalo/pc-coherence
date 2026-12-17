@@ -2244,6 +2244,17 @@ final class AppController: NSObject, NSWindowDelegate,
             // machine (the toggle decision; the AppController feeds it
             // the NSWindow full-screen delegate notifications).
             fullScreenState[id] = WindowFullScreenState()
+            // P5 (D1e): the geometry-reframe guard — while this window
+            // is full-screen or mid-transition, the host-geometry
+            // reframe (surface.update(frame:), driven by re-announces /
+            // window_update / applyPresentationPlan) must NOT setFrame
+            // (frameRect(forContentRect:) returns the bare content rect
+            // against a borderless window → titlebar loss + reposition
+            // + a corrupted exit transition). The guard reads the SAME
+            // per-window machine the delegate notifications feed.
+            surface.geometryReframeGuard = { [weak self, id] in
+                self?.fullScreenState[id]?.allowsGeometryReframe ?? true
+            }
             // FR-06 (task RW-C-012): the window's frame-rate state
             // (its own target — the current global default — its own
             // auto policy; while paired the default is sent for it).
@@ -2657,9 +2668,13 @@ final class AppController: NSObject, NSWindowDelegate,
     /// per-window `WindowFullScreenState` machine (the toggle decision
     /// — the AppKit enter/exit is what triggered these) and keep the
     /// "Full Screen" / "Exit Full Screen" affordance in sync. Only the
-    /// VIDEO windows reach these methods' effect (the main window's
-    /// full-screening is disabled by its style mask — it has no
-    /// `.resizable`, so AppKit offers no full-screen for it).
+    /// VIDEO windows reach these methods' effect: the main window is
+    /// never a full-screen target — `targetVideoWindow` never returns
+    /// it, and its `collectionBehavior` carries no `.fullScreenPrimary`
+    /// (only the video surfaces set that — `VideoSurfaceView`). (P5 doc
+    /// correction: the main window IS `.resizable` — `showMainWindow`
+    /// creates it with `.resizable`; full-screen availability is
+    /// governed by `collectionBehavior`, not the style mask.)
     private func fullScreenState(for window: NSWindow) -> WindowFullScreenState? {
         surfaces.values.first { $0.window === window }
             .flatMap { fullScreenState[$0.windowID] }
@@ -2668,6 +2683,15 @@ final class AppController: NSObject, NSWindowDelegate,
     func windowWillEnterFullScreen(_ notification: Notification) {
         guard let win = notification.object as? NSWindow,
               let state = fullScreenState(for: win) else { return }
+        // P5 (D1e) exit-restore contract, CAPTURE half: record the
+        // window's CURRENT (pre-fullscreen) frame + style mask +
+        // titlebar visibility — the window is still windowed here.
+        // windowDidExitFullScreen re-asserts exactly this, so the exit
+        // no longer depends 100% on AppKit's internal restore.
+        state.savePreFullScreen(PreFullScreenSnapshot(
+            frame: win.frame,
+            styleMaskRawValue: win.styleMask.rawValue,
+            titlebarVisible: win.styleMask.contains(.titled)))
         state.willEnterFullScreen()
         refreshVideoSizeUI()
     }
@@ -2688,9 +2712,25 @@ final class AppController: NSObject, NSWindowDelegate,
 
     func windowDidExitFullScreen(_ notification: Notification) {
         guard let win = notification.object as? NSWindow,
+              let surface = surfaces.values.first(where: { $0.window === win }),
               let state = fullScreenState(for: win) else { return }
         state.didExitFullScreen()
+        // P5 (D1e) exit-restore contract, ASSERT half: re-assert the
+        // saved pre-fullscreen frame + style mask (titled chrome) so
+        // the window returns to its normal titled, correctly-sized
+        // form — DETERMINISTIC, whether or not AppKit's own restore
+        // survived the transition. Style mask FIRST (restore the
+        // chrome), then the frame rect (titlebar included).
+        if let snapshot = state.takePreFullScreenRestore() {
+            win.styleMask = NSWindow.StyleMask(rawValue: snapshot.styleMaskRawValue)
+            win.setFrame(snapshot.frame, display: true)
+        }
+        // Reconcile the affordance from the converged (windowed) state,
+        // then ONE clean re-render at the restored content size (P5
+        // render hygiene — the surface must not show a stale/partial
+        // transition frame).
         refreshVideoSizeUI()
+        surface.redrawLastFrame()
     }
 
     // MARK: View helpers
