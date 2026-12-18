@@ -288,7 +288,10 @@ enum MediaDeliveryStatsSuite {
                                                        windowID: windowA))
             var stream2 = Data()
             for (i, seq) in [UInt32(0), UInt32(1)].enumerated() {
-                let plaintext = Data((0..<32).map { UInt8(($0 &* 11) &+ i) })
+                // &* 3 (NOT &* 11): the payload byte expression must
+                // stay within UInt8 (31*3+1 = 94) — the house pattern's
+                // overflow bound.
+                let plaintext = Data((0..<32).map { UInt8(($0 &* 3) &+ i) })
                 let ct = try cipherA2.seal(plaintext)
                 let header = MediaHeader(
                     streamId: MediaFraming.streamID(forWindowID: windowA),

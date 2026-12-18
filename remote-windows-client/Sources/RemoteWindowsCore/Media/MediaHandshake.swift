@@ -342,6 +342,27 @@ public final class MediaChannel {
 
     private func failConnection(_ reason: ClosedReason) {
         guard state != .closed else { return }
+        // P8b (design note §5/§9 — Lane C): the §9.6 integrity family
+        // is COUNTED, not lost — the typed close reason still fires
+        // (unchanged), and the matching integrity counter increments,
+        // kept DISTINCT from the gap/received families (anti-
+        // conflation: never merged into a "packet loss" number; §3).
+        // The guard above makes this fire at most once per connection
+        // epoch (every integrity error ends the epoch). The remaining
+        // reasons are connection/handshake epoch boundaries — NOT
+        // integrity errors, never counted here (criterion: 0 per
+        // interval, Lane C).
+        switch reason {
+        case .authenticationFailed:
+            deliveryStats.noteGcmAuthFailure()
+        case .malformedHeader:
+            deliveryStats.noteMalformedHeader()
+        case .unknownStream:
+            deliveryStats.noteUnknownStream()
+        case .connectFailed, .handshakeRejected, .malformedHandshake,
+             .connectionClosed:
+            break
+        }
         state = .closed
         connection?.cancel()
         connection = nil

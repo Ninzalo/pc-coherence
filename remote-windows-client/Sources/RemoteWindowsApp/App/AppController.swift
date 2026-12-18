@@ -1,4 +1,5 @@
 import AppKit
+import os.log
 import RemoteWindowsCore
 
 /// Owns the main application window and the connection/pairing/catalog UI
@@ -264,6 +265,22 @@ final class AppController: NSObject, NSWindowDelegate,
     private var fpsPopupIDs: [String] = []
     /// The 1 Hz readout / automatic-policy tick (FR-06).
     private var fpsTimer: Timer?
+
+    // MARK: P8b media delivery telemetry (os_log — the client's ONLY
+    // log surface; no client file log — client_diag/README.md).
+    // BOUNDED cadence (design note §9 item 4): one `media.delivery_stats`
+    // line per ~2 s while a channel is open + the final
+    // `media.channel_close` summary at close (never a per-frame log).
+    // Counters + machine-readable IDs ONLY (content policy — never
+    // keys/nonces/payloads/window titles). Epoch attribution:
+    // `media.channel_open` / `media.channel_close` bracket each
+    // connection epoch (anti-conflation rule 3: the client logs channel
+    // open/close with the typed reason); the counters are per epoch
+    // (a reconnect resets them — design note §9 item 5).
+    private static let mediaLog = Logger(subsystem: "com.pc-coherence.remotewindows",
+                                         category: "MediaDelivery")
+    private var mediaStatsTimer: Timer?
+    private weak var mediaStatsChannel: MediaChannel?
 
     // Remembered hosts (task RW-C-014, role C-SEC — FR-10 / Stage-11
     // security, client half): the model is `RememberedHostsModel` over
@@ -2082,6 +2099,13 @@ final class AppController: NSObject, NSWindowDelegate,
         channel.onOpen = { [weak self] in
             DispatchQueue.main.async {
                 self?.mediaReconnect.noteChannelOpen(channel: channel)
+                // P8b: the epoch-start marker + the BOUNDED delivery-
+                // stats sampling (design note §5 rule 3 / §9 item 4):
+                // `media.channel_open` / `media.channel_close` bracket
+                // the connection epoch so the stats lines are
+                // attributable to it (the counters reset per epoch).
+                AppController.mediaLog.info("media.channel_open")
+                self?.startMediaStatsSampling(channel: channel)
                 // The §9.2 handshake succeeded: the channel is OPEN.
                 // noteChannelOpen only restarts the attempt budget (it
                 // fires no state change and onStateChange is not wired),
@@ -2115,6 +2139,22 @@ final class AppController: NSObject, NSWindowDelegate,
         }
         channel.onClosed = { [weak self] reason in
             DispatchQueue.main.async {
+                // P8b: the epoch-end telemetry — the FINAL delivery +
+                // integrity summary with the typed close reason (design
+                // note §5 rule 3: the client logs channel open/close
+                // with the typed reason). The reason's associated values
+                // are machine-level by construction (framing detail /
+                // transport error text / stream ids) — content policy:
+                // counters + machine IDs ONLY, never keys/nonces/
+                // payloads/window titles. The channel's own snapshot
+                // survives the close (the channel retains its stream
+                // state). Logged exactly once per channel (the channel's
+                // `reportClosed` fires at most once).
+                let detail = channel.deliverySnapshot().logDetail
+                let reasonText = reason.map { String(describing: $0) } ?? "clean"
+                AppController.mediaLog.info(
+                    "media.channel_close reason=\(reasonText, privacy: .public) \(detail, privacy: .public)")
+                self?.stopMediaStatsSampling(for: channel)
                 self?.handleMediaChannelClosed(channel: channel,
                                                reason: reason)
             }
@@ -2145,6 +2185,55 @@ final class AppController: NSObject, NSWindowDelegate,
                                              reason: reason)
         }
         refreshMediaLabel()
+    }
+
+    // MARK: P8b media delivery telemetry (os_log — the client's only
+    // log surface; design note §5/§9 item 4)
+
+    /// Start the BOUNDED delivery-stats sampling for a channel that
+    /// just opened: one `media.delivery_stats` line per ~2 s (the
+    /// design note §9 item 4 cadence bound — never a per-frame log).
+    /// The sampler is PER-CHANNEL: a stale sampler for a previous
+    /// channel is replaced (the reconnect path builds a fresh channel
+    /// per attempt), and the close event stops it (with the final
+    /// `media.channel_close` summary — logged by the channel wiring).
+    private func startMediaStatsSampling(channel: MediaChannel) {
+        mediaStatsTimer?.invalidate()
+        mediaStatsChannel = channel
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self, weak channel] _ in
+            guard let self, let channel, channel.state == .open else {
+                // The sampled channel closed (or went away) between
+                // ticks — the close event owns the final summary; stop
+                // this sampler quietly (a replaced sampler was already
+                // invalidated by startMediaStatsSampling).
+                self?.mediaStatsTimer?.invalidate()
+                self?.mediaStatsTimer = nil
+                self?.mediaStatsChannel = nil
+                return
+            }
+            // Counters + machine-readable IDs ONLY (content policy):
+            // the snapshot detail is bounded (<= 8 per-stream entries +
+            // the capped marker) and carries no keys/nonces/payloads/
+            // window titles.
+            let detail = channel.deliverySnapshot().logDetail
+            AppController.mediaLog.info("media.delivery_stats \(detail, privacy: .public)")
+        }
+        // .common: keeps ticking during live resize / tracking (the
+        // fpsTimer house pattern).
+        RunLoop.main.add(timer, forMode: .common)
+        mediaStatsTimer = timer
+    }
+
+    /// Stop the sampling when the SAMPLED channel closes (identity-
+    /// guarded: a stale channel's close must never stop a newer
+    /// channel's sampler — the re-pairing race). The final
+    /// `media.channel_close` summary is logged by the channel wiring
+    /// (the channel's own snapshot survives the close). Idempotent.
+    private func stopMediaStatsSampling(for channel: MediaChannel) {
+        guard mediaStatsChannel === channel else { return }
+        mediaStatsChannel = nil
+        mediaStatsTimer?.invalidate()
+        mediaStatsTimer = nil
     }
 
     private func stopMediaChannel() {

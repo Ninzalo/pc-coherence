@@ -157,6 +157,24 @@ public final class MediaStreamState {
         return byWindowID.keys.sorted()
     }
 
+    /// P8b (design note §2.3/§5/§9 — CLIENT delivery telemetry): the
+    /// per-stream delivery counters snapshot — the EXISTING
+    /// `frameCount`/`gapCount` EXPOSED (additive observability: no
+    /// receive-path change; `packetCounter` — the GCM nonce driver —
+    /// is deliberately NOT exposed here and MUST NOT be repurposed as
+    /// a loss counter). Read under the same lock as the receive path
+    /// (a consistent point-in-time copy); sorted by windowID for the
+    /// deterministic log surface.
+    public func deliveryCounters() -> [MediaDeliveryStats.StreamCounters] {
+        lock.lock(); defer { lock.unlock() }
+        return byWindowID.values
+            .map { MediaDeliveryStats.StreamCounters(windowID: $0.windowID,
+                                                     streamID: $0.streamID,
+                                                     framesReceived: $0.frameCount,
+                                                     gaps: $0.gapCount) }
+            .sorted { $0.windowID < $1.windowID }
+    }
+
     /// Receive-path frame handling under the lock: decrypt the payload
     /// with the stream's cipher (counter = the stream's per-connection
     /// `packetCounter`, NOT the header `frameSeq`), increment that

@@ -144,25 +144,22 @@ public final class MediaDeliveryStats {
 
     /// This epoch's snapshot: the per-stream delivery counters (the
     /// EXISTING `frameCount`/`gapCount`, read under the stream state's
-    /// lock via `deliveryCounters()`) + the integrity counters above.
+    /// lock via `deliveryCounters()` — exposed, not duplicated; no
+    /// receive-path change) + the integrity counters above.
     ///
-    /// P8b SEAM (RED — the house seam-then-flip): the pre-fix behavior
-    /// is that the per-stream delivery counters are NEVER EXPOSED
-    /// (`streams` is empty) and the integrity counters are NEVER FED
-    /// (`MediaChannel` does not yet count the §9.6 integrity errors —
-    /// the typed reasons close the channel uncounted). The API surface
-    /// exists so the suite COMPILES (house rule: RED in a compiling
-    /// configuration — a test pinning a not-yet-existing API would
-    /// fail to compile, which is NOT a valid RED); the T5/T6 cases
-    /// fail at RUNTIME for exactly that symptom. The GREEN commit
-    /// wires both.
+    /// P8b GREEN (the seam-then-flip): the exposure + the counting are
+    /// wired — the per-stream delivery counters come from the stream
+    /// state, the integrity counters are fed by `MediaChannel`'s §9.6
+    /// close sites (`failConnection`). Value-type snapshot: a
+    /// consistent point-in-time copy for the os_log surface (the live
+    /// counters keep their own locks).
     public func snapshot(streamState: MediaStreamState) -> Snapshot {
         lock.lock()
         let g = gcmAuthFailures
         let m = malformedHeaders
         let u = unknownStreams
         lock.unlock()
-        return Snapshot(streams: [],
+        return Snapshot(streams: streamState.deliveryCounters(),
                         integrityGcmAuthFailures: g,
                         integrityMalformedHeaders: m,
                         integrityUnknownStreams: u)
