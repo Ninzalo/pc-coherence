@@ -59,7 +59,39 @@ public final class MediaTelemetryLog {
     /// channel's main-queue open/close closures); the lock makes direct and
     /// test use safe too.
     public func log(_ event: String) {
-        // RED SEAM (pre-fix behavior): no-op. GREEN replaces this body.
-        _ = event
+        appendLine("\(Self.timestampFormatter.string(from: Date())) \(event)\n")
+    }
+
+    // MARK: GREEN implementation (packet P8b-file-channel)
+
+    private static let timestampFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]   // "2026-12-18T13:06:53Z" (UTC), matches host.log
+        return f
+    }()
+
+    private func appendLine(_ line: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        rotateIfNeeded()
+        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        guard let data = line.data(using: .utf8) else { return }
+        if let handle = try? FileHandle(forWritingTo: fileURL) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        } else {
+            try? data.write(to: fileURL)
+        }
+    }
+
+    private func rotateIfNeeded() {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let size = (attrs[.size] as? NSNumber)?.intValue,
+              size >= maxSizeBytes else { return }
+        let rotated = URL(fileURLWithPath: fileURL.path + ".1")
+        try? FileManager.default.removeItem(at: rotated)
+        try? FileManager.default.moveItem(at: fileURL, to: rotated)
     }
 }

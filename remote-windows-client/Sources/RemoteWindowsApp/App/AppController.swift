@@ -279,6 +279,10 @@ final class AppController: NSObject, NSWindowDelegate,
     // (a reconnect resets them — design note §9 item 5).
     private static let mediaLog = Logger(subsystem: "com.pc-coherence.remotewindows",
                                          category: "MediaDelivery")
+    /// P8b alternate channel (acceptance 2026-12-18): the SAME bounded events are also persisted
+    /// to a local file so they stay observable on machines where logd drops os_log info/notice.
+    /// ADDITIVE — the os_log channel above is unchanged. (MediaTelemetryLog, Core/Media.)
+    private static let mediaTelemetryLog = MediaTelemetryLog()
     private var mediaStatsTimer: Timer?
     private weak var mediaStatsChannel: MediaChannel?
 
@@ -2105,6 +2109,7 @@ final class AppController: NSObject, NSWindowDelegate,
                 // the connection epoch so the stats lines are
                 // attributable to it (the counters reset per epoch).
                 AppController.mediaLog.info("media.channel_open")
+                AppController.mediaTelemetryLog.log("media.channel_open")
                 self?.startMediaStatsSampling(channel: channel)
                 // The §9.2 handshake succeeded: the channel is OPEN.
                 // noteChannelOpen only restarts the attempt budget (it
@@ -2154,6 +2159,7 @@ final class AppController: NSObject, NSWindowDelegate,
                 let reasonText = reason.map { String(describing: $0) } ?? "clean"
                 AppController.mediaLog.info(
                     "media.channel_close reason=\(reasonText, privacy: .public) \(detail, privacy: .public)")
+                AppController.mediaTelemetryLog.log("media.channel_close reason=\(reasonText) \(detail)")
                 self?.stopMediaStatsSampling(for: channel)
                 self?.handleMediaChannelClosed(channel: channel,
                                                reason: reason)
@@ -2217,6 +2223,7 @@ final class AppController: NSObject, NSWindowDelegate,
             // window titles.
             let detail = channel.deliverySnapshot().logDetail
             AppController.mediaLog.info("media.delivery_stats \(detail, privacy: .public)")
+            AppController.mediaTelemetryLog.log("media.delivery_stats \(detail)")
         }
         // .common: keeps ticking during live resize / tracking (the
         // fpsTimer house pattern).
