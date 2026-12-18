@@ -237,6 +237,14 @@ class MediaServer {
  private:
   struct ConnStream {
     uint32_t packet_counter = 0;  // §9.4 nonce counter, per connection
+    // P8a (H-NET, design note §5 Lane A): per-connection, per-stream
+    // count of §9.4 packets actually handed to TCP (sendPacket
+    // success) — the multi-stream E2E attribution counter (packets_ is
+    // server-global). NEVER confused with packet_counter above (the
+    // §9.4 GCM nonce driver — never repurposed as a delivery counter)
+    // or with the obsolete-drop family. Emitted in media_stats as
+    // stream_sent.<window_id>=<n> (cumulative per connection epoch).
+    uint64_t sent = 0;
     uint32_t last_sent = 0;
     bool has_sent = false;
     // HI-BOX-NO-VIDEO-FIX-V6 (Fix 2): edge-trigger for the
@@ -351,6 +359,12 @@ class MediaServer {
   // rotation, so this cadence is deliberately conservative (~8 MB/day
   // only while a media connection is up) — tune here if it grows.
   static constexpr uint32_t kStatsIntervalMs = 2000;
+  // P8a (H-NET, design note §9): bounded per-stream entries in the
+  // media_stats event — the stats buffer must FIT the new fields
+  // (bounded, structured, no secrets). Production shared sets are 1-4
+  // windows; the cap + stream_sent_capped marker keep a pathological
+  // shared set from overflowing the buffer.
+  static constexpr int kMaxPerStreamStats = 8;
 };
 
 }  // namespace remotewindows::net

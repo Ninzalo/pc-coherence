@@ -994,6 +994,13 @@ TEST(MediaServerTest, MediaStatsEventReportsDeliveryCounters) {
   EXPECT_NE(detail.find("obsolete_drops="), std::string::npos);
   EXPECT_NE(detail.find("keyframes_sent="), std::string::npos);
   EXPECT_NE(detail.find("delivered_fps="), std::string::npos);
+  // P8a (design note §6.1 T3): the new per-stream (Lane A) + transport
+  // (Lane B) families are present ALONGSIDE the Fix-3 fields (the
+  // assertions above are the regression guard — old fields intact).
+  // With the default (unavailable) seam the transport family is the
+  // honest NOT-OBSERVABLE marker (T1 pins the exact NA semantics).
+  EXPECT_NE(detail.find("stream_sent."), std::string::npos);
+  EXPECT_NE(detail.find("tcp_retransmits="), std::string::npos);
   // Secret-free: the session key must NEVER appear (house log rules).
   EXPECT_EQ(detail.find(TestKeys::kKey), std::string::npos);
   // The existing handshake_accept event still fires (EventSink intact).

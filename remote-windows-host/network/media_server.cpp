@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 
@@ -368,6 +369,12 @@ void MediaServer::pushLoop(std::shared_ptr<Conn> conn) {
   auto stats_time = std::chrono::steady_clock::now();
   uint64_t stats_packets = packets_.load();
   uint64_t stats_drops = obsolete_drops_.load();
+  // P8a (H-NET, Lane B): transport-counter epoch baselines (==
+  // pushLoop start, the same pattern as stats_packets/stats_drops —
+  // the first emission deltas from the connection-epoch start; later
+  // emissions delta from the previous one).
+  uint64_t tcp_prev_retrans = 0;
+  uint64_t tcp_prev_segs = 0;
   while (running_.load()) {
     // HI-BOX-NO-VIDEO-FIX-V6 (Fix 1): capture the store generation
     // BEFORE reading frames; the iteration ends in waitForFrame(gen),
@@ -412,7 +419,14 @@ void MediaServer::pushLoop(std::shared_ptr<Conn> conn) {
         const uint64_t dr_d = dr - stats_drops;
         const double fps = static_cast<double>(pk_d) * 1000.0 /
                            static_cast<double>(elapsed_ms);
-        char buf[384];
+        // P8a (H-NET, design note §9): the stats buffer is sized for
+        // the new per-stream (Lane A) + transport (Lane B) fields —
+        // BOUNDED: <= kMaxPerStreamStats per-stream entries (sorted
+        // window_id order) + a cap marker + the transport fields; the
+        // worst case fits 1536 with margin (the pre-P8a 384 fit the
+        // Fix-3 fields only). Counters/rates ONLY — never frame
+        // content, keys, nonces, or window titles (house log rules).
+        char buf[1536];
         std::snprintf(buf, sizeof(buf),
                       "frames_stored=%llu packets_sent=%llu "
                       "packets_delta=%llu obsolete_drops=%llu "
@@ -426,6 +440,93 @@ void MediaServer::pushLoop(std::shared_ptr<Conn> conn) {
                       static_cast<unsigned long long>(dr_d),
                       static_cast<unsigned long long>(kf), fps,
                       static_cast<unsigned long long>(streamsRegistered()));
+        size_t used = std::strlen(buf);
+        // P8a Lane A (design note §5): per-stream §9.4 sent counters —
+        // the multi-stream E2E attribution Lane A needs (packets_sent
+        // is server-global). Cumulative per connection epoch
+        // (ConnStream::sent starts at 0 on every connection; the
+        // harness diffs across events). BOUNDED: at most
+        // kMaxPerStreamStats entries + a cap marker — a pathological
+        // shared set can never overflow the buffer. conn->streams is
+        // push-loop-worker-local (no lock: the same thread performs
+        // the sends that mutate it).
+        int stream_entries = 0;
+        for (const auto& kv : conn->streams) {
+          if (stream_entries >= kMaxPerStreamStats) break;
+          if (kv.first.size() > 64) continue;  // pathological id: the streams= count still covers it
+          char entry[128];
+          std::snprintf(entry, sizeof(entry), " stream_sent.%s=%llu",
+                        kv.first.c_str(),
+                        static_cast<unsigned long long>(kv.second.sent));
+          const size_t elen = std::strlen(entry);
+          if (used + elen + 1 >= sizeof(buf)) break;
+          std::memcpy(buf + used, entry, elen + 1);
+          used += elen;
+          stream_entries++;
+        }
+        if (conn->streams.size() > static_cast<size_t>(stream_entries)) {
+          char cap[64];
+          std::snprintf(cap, sizeof(cap), " stream_sent_capped=%zu",
+                        conn->streams.size());
+          const size_t clen = std::strlen(cap);
+          if (used + clen + 1 < sizeof(buf)) {
+            std::memcpy(buf + used, cap, clen + 1);
+            used += clen;
+          }
+        }
+        // P8a Lane B (design note §5): transport retransmit counters
+        // from the seam — a DISTINCT family from obsolete_drops (anti-
+        // conflation rule 2: never merged into one "packet loss"
+        // number). The seam reports available=false when the platform
+        // cannot read per-connection transport counters (T4 probe
+        // verdict 2026-12-18: unusable for the non-elevated session-1
+        // host process -> NOT OBSERVABLE); the honest NA marker is
+        // emitted then — NEVER a fabricated zero.
+        uint64_t tcp_retrans = 0;
+        uint64_t tcp_segs = 0;
+        bool tcp_ok = false;
+        {
+          // peerName() is "ip:port" for the IPv4 LAN channel; split at
+          // the LAST colon (the dotted-quad address contains none).
+          const std::string peer = conn->socket.peerName();
+          const size_t colon = peer.rfind(':');
+          std::string qerr;
+          if (colon != std::string::npos && tcp_stats_) {
+            const TcpConnectionStats ts = tcp_stats_->query(
+                listener_.localPort(qerr), peer.substr(0, colon),
+                static_cast<uint16_t>(std::strtoul(
+                    peer.c_str() + colon + 1, nullptr, 10)));
+            tcp_ok = ts.available;
+            tcp_retrans = ts.retransmit_count;
+            tcp_segs = ts.segments_sent;
+          }
+        }
+        char tf[256];
+        if (tcp_ok) {
+          const uint64_t d_retrans = tcp_retrans >= tcp_prev_retrans
+                                         ? tcp_retrans - tcp_prev_retrans
+                                         : 0;
+          const uint64_t d_segs =
+              tcp_segs >= tcp_prev_segs ? tcp_segs - tcp_prev_segs : 0;
+          tcp_prev_retrans = tcp_retrans;
+          tcp_prev_segs = tcp_segs;
+          std::snprintf(tf, sizeof(tf),
+                        " tcp_retransmits=%llu tcp_retransmits_delta=%llu "
+                        "tcp_segments_sent=%llu tcp_segments_sent_delta=%llu",
+                        static_cast<unsigned long long>(tcp_retrans),
+                        static_cast<unsigned long long>(d_retrans),
+                        static_cast<unsigned long long>(tcp_segs),
+                        static_cast<unsigned long long>(d_segs));
+        } else {
+          std::snprintf(tf, sizeof(tf),
+                        " tcp_retransmits=NA tcp_segments_sent=NA");
+        }
+        {
+          const size_t tlen = std::strlen(tf);
+          if (used + tlen + 1 < sizeof(buf)) {
+            std::memcpy(buf + used, tf, tlen + 1);
+          }
+        }
         on_event_("media_stats", buf);
         stats_time = now;
         stats_packets = pk;
@@ -578,6 +679,11 @@ bool MediaServer::sendPacket(Conn& conn, const media::MediaStream& ms,
   st.last_sent = frame.frame_seq;
   st.has_sent = true;
   packets_++;
+  // P8a (H-NET, design note §5 Lane A): per-stream §9.4 sent counter —
+  // the multi-stream E2E attribution counter (packets_ is
+  // server-global). NEVER confused with st.packet_counter (the §9.4
+  // GCM nonce driver — never repurposed as a delivery counter).
+  st.sent++;
   // HI-BOX-NO-VIDEO-FIX-V6 (Fix 3): delivery-observability counter
   // (the starvation signature is keyframes_sent tracking the ~2s GOP
   // while packets_sent stalls).
