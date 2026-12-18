@@ -80,6 +80,31 @@ public final class MediaChannel {
     /// drop incident (the bounded attempt budget restarts).
     public var onOpen: (() -> Void)?
 
+    /// P8b (design note §2.3/§5/§9 — CLIENT delivery + integrity
+    /// telemetry): this connection epoch's delivery + integrity
+    /// counters. `frames_received`/`gaps` expose the EXISTING
+    /// per-stream `MediaStreamState` `frameCount`/`gapCount`; the
+    /// integrity counters are the NEW §9.6 typed-close family (GCM-auth
+    /// failures, malformed headers, unknown streams — pre-fix: typed
+    /// close reasons only, uncounted). ONE instance per channel = per
+    /// epoch: a reconnect builds a FRESH channel + FRESH stats, so
+    /// every counter restarts at 0 and deltas align to epoch boundaries
+    /// (mirrors the Host's per-Conn reset — RW-H-023 / the per-epoch
+    /// `media_stats` baselines). ADDITIVE observability — no
+    /// receive-path behavior, wire, or nonce/seq semantics change
+    /// (`packetCounter` — the GCM nonce driver — is not exposed here
+    /// and is not repurposed).
+    public let deliveryStats = MediaDeliveryStats()
+
+    /// This epoch's delivery + integrity snapshot — counters +
+    /// machine-readable IDs ONLY (content policy: never keys/nonces/
+    /// payloads/window titles); the os_log surface (design note §9
+    /// item 4). Survives the close (the channel retains its stream
+    /// state) — the final summary is read at close.
+    public func deliverySnapshot() -> MediaDeliveryStats.Snapshot {
+        deliveryStats.snapshot(streamState: streamState)
+    }
+
     private let host: String
     private let port: Int
     private let rawSessionKey: Data   // 32 raw bytes — never logged
