@@ -101,7 +101,7 @@ struct WindowRecord {
   uint32_t tid = 0;
   std::string title;
   std::string window_class;  // internal only (role heuristics); not on the wire
-  // Client-area geometry (the WGC capture surface), physical pixels.
+  // Window-rect geometry (the WGC capture surface is the window rect, title bar included), physical pixels.
   int32_t x = 0;
   int32_t y = 0;
   uint32_t width_px = 0;
