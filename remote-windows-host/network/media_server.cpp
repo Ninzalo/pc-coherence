@@ -50,7 +50,10 @@ MediaServer::MediaServer(const media::IAead& aead, media::StreamRegistry& stream
       keys_(keys),
       shared_(shared),
       nonce_(std::move(nonce_source)),
-      on_event_(std::move(on_event)) {}
+      on_event_(std::move(on_event)),
+      // P8a (H-NET): the default transport-stats seam (unavailable on
+      // every platform — T4 probe verdict; see tcp_connection_stats.hpp).
+      tcp_stats_(makeDefaultTcpConnectionStats()) {}
 
 MediaServer::~MediaServer() { stop(); }
 

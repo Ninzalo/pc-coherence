@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -39,6 +40,7 @@
 #include "media/media_framing.hpp"
 #include "media/stream_registry.hpp"
 #include "network/media_server.hpp"
+#include "network/tcp_connection_stats.hpp"
 #include "network/tcp_socket.hpp"
 
 #include <gtest/gtest.h>
@@ -1149,4 +1151,251 @@ TEST(PairedKeyStoreTest, RefcountsAndTransitions) {
   EXPECT_TRUE(store.empty());
 
   EXPECT_EQ(new_keys, (std::vector<std::string>{k1, k2}));  // only 0->1
+}
+
+// ------------------------------------------------------------------ P8a
+
+// P8a (H-NET, design note §6.1 T1): the media_stats event must carry
+// the NEW Lane-A per-stream sent counters and the Lane-B transport
+// retransmit fields as DISTINCT named families (anti-conflation rule
+// 2: never one merged "packet loss" number). With the DEFAULT seam
+// (unavailable on every platform — the T4 probe verdict: the Win32
+// eStats path is unusable for the non-elevated session-1 host
+// process), Lane B is honestly NOT OBSERVABLE: the event carries
+// tcp_retransmits=NA, NEVER a fabricated zero.
+//
+// STRING-ONLY assertions (design §6.1): this test has NO compile
+// dependency on the new APIs — it compiles against current production
+// and FAILS AT RUNTIME pre-fix because the fields do not exist (the
+// sharp RED for P8a).
+TEST(MediaServerTest, MediaStatsEventCarriesTransportAndPerStreamCounters) {
+  media::StreamRegistry streams;
+  FixedShared shared;
+  app::LatestFrameStore store;
+  TestKeys keys;
+  FakeAead aead;
+  std::mutex ev_mu;
+  std::vector<std::pair<std::string, std::string>> events;
+  net::MediaServer server(aead, streams, store, keys, shared, testNonce(),
+                          [&](const std::string& event,
+                              const std::string& detail) {
+                            std::lock_guard<std::mutex> lk(ev_mu);
+                            events.push_back({event, detail});
+                          });
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err));
+  const uint16_t port = server.port(err);
+
+  MediaClient c;
+  ASSERT_TRUE(c.connect(port, err));
+  ASSERT_EQ(c.handshake(), 0x01);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));  // register
+
+  // Feed a few frames so the per-stream sent counters advance.
+  for (uint32_t seq = 0; seq < 5; seq++) {
+    store.onEncodedFrame(frame(seq, seq == 0, 'a'));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  // Bounded wait for the media_stats event (periodic ~2s).
+  bool found = false;
+  std::string detail;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(8);
+  while (!found && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::lock_guard<std::mutex> lk(ev_mu);
+    for (const auto& ev : events) {
+      if (ev.first == "media_stats") {
+        found = true;
+        detail = ev.second;
+        break;
+      }
+    }
+  }
+  ASSERT_TRUE(found)
+      << "no media_stats event within 8s (the Fix-3 event regressed)";
+
+  // Lane A (design §5): the per-stream §9.4 sent counter family is
+  // present — the multi-stream E2E attribution Lane A requires
+  // (packets_sent alone is server-global).
+  EXPECT_NE(detail.find("stream_sent."), std::string::npos)
+      << "the per-stream sent counter family is missing from "
+         "media_stats (P8a Lane A regressed)";
+  EXPECT_NE(detail.find("stream_sent.test-win="), std::string::npos)
+      << "the per-stream counter for the shared window is missing "
+         "(P8a Lane A regressed)";
+
+  // Lane B (design §5): the transport family is present as a DISTINCT
+  // name. With the default (unavailable) seam it is the honest
+  // NOT-OBSERVABLE marker NA — never a fabricated zero (T4 verdict).
+  EXPECT_NE(detail.find("tcp_retransmits="), std::string::npos)
+      << "the transport retransmit family is missing from media_stats "
+         "(P8a Lane B regressed)";
+  EXPECT_NE(detail.find("tcp_retransmits=NA"), std::string::npos)
+      << "with the default (unavailable) seam the transport family "
+         "must be the honest NOT-OBSERVABLE marker NA, never a "
+         "fabricated zero (P8a T4 verdict)";
+
+  // The Fix-3 fields are intact (regression guard).
+  EXPECT_NE(detail.find("frames_stored="), std::string::npos);
+  EXPECT_NE(detail.find("packets_sent="), std::string::npos);
+  EXPECT_NE(detail.find("obsolete_drops="), std::string::npos);
+  EXPECT_NE(detail.find("keyframes_sent="), std::string::npos);
+  EXPECT_NE(detail.find("delivered_fps="), std::string::npos);
+
+  // Secret-free (house log rules): the session key must NEVER appear,
+  // and no payload/tag bytes may leak. FakeAead's 0xA5 tag bytes are
+  // non-printable — any payload leak into the detail string fails the
+  // printability check below.
+  EXPECT_EQ(detail.find(TestKeys::kKey), std::string::npos);
+  for (char ch : detail) {
+    EXPECT_TRUE(ch == ' ' || (ch >= 0x21 && ch <= 0x7E))
+        << "media_stats detail contains a non-printable byte — "
+           "payload leak (house log rules)";
+  }
+  server.stop();
+}
+
+// P8a (H-NET, design note §6.1 T2): the deliberate obsolete-drop
+// family and the transport retransmit family are DISTINCT counters —
+// app-layer FR-06 drops are counted as obsolete_drops, the transport
+// reports its own counters (zero on clean loopback — §6.4: loopback
+// genuinely cannot induce loss), and the E2E wire balance holds (what
+// the host handed to TCP, the test client read off the wire).
+//
+// Fault: the proven batch-burst overwrite mechanism
+// (SeqResetBurstStarvesStreamMechanism): a seq-reset burst lands in
+// the REAL drop-obsolete store faster than the push loop drains it ->
+// genuine FR-06 gap drops (obsolete_drops > 0) while the injected
+// FAKE transport seam reports zero retransmits. This test needs the
+// P8a seam scaffolding to compile; its RED is RUNTIME (the new event
+// fields are missing pre-fix — the T1 mechanism) plus the per-stream
+// balance assertion.
+TEST(MediaServerTest,
+     DeliberateObsoleteDropsCountedSeparatelyFromTransport) {
+  media::StreamRegistry streams;
+  FixedShared shared;
+  app::LatestFrameStore store;  // the REAL drop-obsolete store
+  TestKeys keys;
+  FakeAead aead;
+
+  // The fake transport seam: clean loopback TCP (no retransmits —
+  // design §6.4: the fake pins the counter SEMANTICS + seam plumbing;
+  // real retransmission behavior is evidenced by the runner probe +
+  // the live LAN run only).
+  auto tcp_stats = std::make_shared<net::FakeTcpConnectionStats>();
+  tcp_stats->next.available = true;
+  tcp_stats->next.retransmit_count = 0;
+  tcp_stats->next.segments_sent = 0;
+
+  std::mutex ev_mu;
+  std::vector<std::pair<std::string, std::string>> events;
+  net::MediaServer server(aead, streams, store, keys, shared, testNonce(),
+                          [&](const std::string& event,
+                              const std::string& detail) {
+                            std::lock_guard<std::mutex> lk(ev_mu);
+                            events.push_back({event, detail});
+                          });
+  server.setTcpConnectionStats(tcp_stats);
+
+  std::string err;
+  ASSERT_TRUE(server.start("127.0.0.1", 0, err));
+  const uint16_t port = server.port(err);
+
+  // Batch 1 (pre-client, as in production): an 8-frame burst; the
+  // stream starts on the retained §9.5 anchor keyframe.
+  for (uint32_t seq = 0; seq < 8; seq++) {
+    store.onEncodedFrame(frame(seq, seq == 0, 'a'));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
+
+  MediaClient c;
+  ASSERT_TRUE(c.connect(port, err));
+  ASSERT_EQ(c.handshake(), 0x01);
+
+  // The anchor keyframe reaches the wire (the stream is established;
+  // wire packet #1).
+  media::MediaHeader h;
+  std::vector<uint8_t> pt;
+  ASSERT_TRUE(c.readPacket(h, pt))
+      << "the §9.5 anchor never reached the wire";
+  EXPECT_TRUE((h.flags & media::kFlagKeyframe) != 0);
+
+  // Batch 2 (the proven overwrite fault): frame_seq RESTARTS and the
+  // burst outruns the push loop -> the drop-obsolete slot ends on a
+  // non-keyframe with a seq gap -> genuine FR-06 gap drops accumulate
+  // (obsolete_drops > 0) while the transport reports zero.
+  for (uint32_t seq = 0; seq < 8; seq++) {
+    store.onEncodedFrame(frame(seq, seq == 0, 'b'));
+  }
+  uint64_t drops = 0;
+  for (int i = 0; i < 60 && drops == 0; i++) {  // up to 3s
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    drops = server.obsoleteDrops();
+  }
+  EXPECT_GT(drops, 0u)
+      << "the deliberate obsolete-drop fault did not fire — the "
+         "separation test proves nothing (P8a T2)";
+
+  // Drain the wire (bounded): what the host handed to TCP must ALL
+  // reach the test client (the E2E balance; loopback TCP neither
+  // drops nor reorders — design §6.4).
+  uint64_t wire_packets = 1;  // the anchor read above
+  const auto drain_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (std::chrono::steady_clock::now() < drain_deadline) {
+    media::MediaHeader hh;
+    std::vector<uint8_t> ptt;
+    if (!c.readPacket(hh, ptt)) break;  // channel drained
+    wire_packets++;
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));  // stragglers
+  const uint64_t sent = server.packetsSent();
+  EXPECT_EQ(wire_packets, sent)
+      << "E2E wire balance broken: the client read " << wire_packets
+      << " packets but the host counted " << sent
+      << " — obsolete drops must never corrupt the wire accounting "
+         "(P8a T2)";
+
+  // The separation: the media_stats event carries BOTH families with
+  // distinct names — the app-layer drop family (obsolete_drops, counted
+  // > 0 above) AND the transport family reporting its OWN counters
+  // (zero on clean loopback). Capture the LAST event (post-fault).
+  bool found = false;
+  std::string detail;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(8);
+  while (!found && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::lock_guard<std::mutex> lk(ev_mu);
+    for (const auto& ev : events) {
+      if (ev.first == "media_stats") {
+        found = true;
+        detail = ev.second;  // keep scanning: the LAST event wins
+      }
+    }
+  }
+  ASSERT_TRUE(found) << "no media_stats event within 8s";
+  EXPECT_NE(detail.find("obsolete_drops="), std::string::npos)
+      << "the app-layer drop family is missing from media_stats";
+  EXPECT_NE(detail.find("stream_sent.test-win="), std::string::npos)
+      << "the per-stream sent counter family is missing (P8a Lane A)";
+  EXPECT_NE(detail.find("tcp_retransmits=0"), std::string::npos)
+      << "the transport family must report its OWN counter (zero on "
+         "clean loopback) — distinct from obsolete_drops (P8a T2 "
+         "separation; anti-conflation rule 2)";
+  EXPECT_NE(detail.find("tcp_retransmits_delta=0"), std::string::npos)
+      << "the transport interval delta must be zero on clean loopback";
+
+  // The seam was actually consulted (plumbing pin) and saw the real
+  // media-connection identity (the query is per-connection, not
+  // global).
+  EXPECT_GT(tcp_stats->queryCount(), 0u)
+      << "the media_stats event never queried the transport seam";
+  EXPECT_EQ(tcp_stats->lastPeerIp(), std::string("127.0.0.1"));
+  EXPECT_GT(tcp_stats->lastPeerPort(), 0);
+  EXPECT_GT(tcp_stats->lastLocalPort(), 0);
+
+  server.stop();
 }

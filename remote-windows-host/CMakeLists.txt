@@ -49,7 +49,8 @@ add_library(rwh_network STATIC
   network/framing.cpp
   network/signaling_server.cpp
   network/signaling_client.cpp
-  network/media_server.cpp)
+  network/media_server.cpp
+  network/tcp_connection_stats.cpp)
 target_link_libraries(rwh_network PUBLIC rwh_core rwh_media)
 
 # --- portable media core (RW-H-007, PROTOCOL §9) --------------------------

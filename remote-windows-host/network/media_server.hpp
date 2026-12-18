@@ -76,6 +76,7 @@
 #include "media/aead.hpp"
 #include "media/media_framing.hpp"
 #include "media/stream_registry.hpp"
+#include "network/tcp_connection_stats.hpp"
 #include "network/tcp_socket.hpp"
 
 namespace remotewindows::net {
@@ -194,6 +195,23 @@ class MediaServer {
   void setKeyframeRequestHook(KeyframeRequestHook fn) {
     keyframe_hook_ = std::move(fn);
   }
+  // P8a (H-NET, design note §4/§5 Lane B): set the transport-stats
+  // seam BEFORE start() (same contract as setSourceIpAdmission). The
+  // media_stats event carries the seam's per-connection retransmit
+  // counters (tcp_retransmits / tcp_segments_sent + interval deltas)
+  // as a DISTINCT family from obsolete_drops (anti-conflation rule 2:
+  // never one merged "packet loss" number). Default: unavailable on
+  // EVERY platform — the T4 probe verdict (2026-12-18, Win11 build
+  // 26300.10253) shows GetPerTcpConnectionEStats returns unrelated
+  // memory unless per-connection eStats collection was enabled first
+  // via SetPerTcpConnectionEStats, which is DENIED
+  // (ERROR_ACCESS_DENIED) for the non-elevated session-1 process the
+  // host runs as -> Lane B is NOT OBSERVABLE on the production host;
+  // the event then carries the honest tcp_retransmits=NA marker
+  // (never a fabricated zero). A null argument keeps the current seam.
+  void setTcpConnectionStats(std::shared_ptr<ITcpConnectionStats> stats) {
+    if (stats) tcp_stats_ = std::move(stats);
+  }
   uint16_t port(std::string& err);
   // Stops the listener, closes every connection and JOINS the accept
   // thread and all per-connection workers (RW-H-013: no worker may
@@ -287,6 +305,10 @@ class MediaServer {
   EventSink on_event_;
   // HI-BOX-NO-VIDEO-FIX-V6 (Fix 2): keyframe-request hook (null = no-op).
   KeyframeRequestHook keyframe_hook_;
+  // P8a (H-NET): transport-stats seam (default: unavailable on every
+  // platform — see setTcpConnectionStats + the T4 probe verdict in
+  // network/tcp_connection_stats.hpp).
+  std::shared_ptr<ITcpConnectionStats> tcp_stats_;
 
   std::atomic<bool> running_{false};
   std::thread accept_thread_;
